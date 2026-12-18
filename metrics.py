@@ -21,7 +21,7 @@ from sklearn.metrics import average_precision_score, confusion_matrix, log_loss,
 _DIR_LABELS = [0, 1, 2]  # OK, TOO_LONG, TOO_SHORT
 
 
-def _safe_auc(y_binary, score, metric=roc_auc_score):
+def safe_auc(y_binary, score, metric=roc_auc_score):
     """Returns ``metric(y_binary, score)`` or NaN when only one class is present."""
     y_binary = np.asarray(y_binary)
     if np.unique(y_binary).size < 2:
@@ -99,10 +99,10 @@ def direction_metrics(dir_code, proba):
     return {
         "n": int(y.size),
         "log_loss": float(log_loss(y, proba, labels=_DIR_LABELS)),
-        "too_long_auc": _safe_auc(y == 1, proba[:, 1]),
-        "too_short_auc": _safe_auc(y == 2, proba[:, 2]),
-        "too_long_ap": _safe_auc(y == 1, proba[:, 1], average_precision_score),
-        "too_short_ap": _safe_auc(y == 2, proba[:, 2], average_precision_score),
+        "too_long_auc": safe_auc(y == 1, proba[:, 1]),
+        "too_short_auc": safe_auc(y == 2, proba[:, 2]),
+        "too_long_ap": safe_auc(y == 1, proba[:, 1], average_precision_score),
+        "too_short_ap": safe_auc(y == 2, proba[:, 2], average_precision_score),
         "ece": float(np.mean([_ece(y == 1, proba[:, 1]), _ece(y == 2, proba[:, 2])])),
         "p_ok_accuracy": float(np.mean(np.argmax(proba, axis=1) == y)),
         "confusion": confusion_matrix(y, np.argmax(proba, axis=1), labels=_DIR_LABELS).tolist(),

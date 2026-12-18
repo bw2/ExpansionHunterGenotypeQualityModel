@@ -1,19 +1,56 @@
 """Tests for accuracy_by_size.py's prediction-sharing rule.
 
 ``categorize_parquet`` itself needs a real parquet plus a real exported model, so it is exercised
-end to end by the report pipeline rather than here. What IS unit-tested is the rule that decides
+end to end by the report pipeline, apart from its fallback for parquets without
+``has_own_quality_metrics`` (with the model's predictions mocked). What IS unit-tested is the rule that decides
 which alleles get a model prediction: ExpansionHunter makes one prediction per allele it scores
 (one for a whole homozygous call), while this report keeps both genotype copies for its truth join,
 so a copy without its own quality metrics must inherit its twin's prediction rather than getting an
 independently-scored one the deployed binary would never emit.
 """
 
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+import matplotlib.figure
 import numpy as np
 import pandas as pd
 
 import accuracy_by_size as A
+
+
+def _accumulate(cat):
+    """Returns ``accumulate_all_bin_counts``' slices of ``cat``; a corrected variant without its own columns
+    takes the raw ones."""
+    acc = A.empty_bin_counts()
+    for key, _, _, gate in A.CORRECTION_VARIANTS:
+        if gate is not None and "category__" + key not in cat.columns:
+            cat = cat.assign(**{"category__" + key: cat["category"], "pok__" + key: cat["pok"]})
+    A.accumulate_all_bin_counts(cat, acc)
+    return acc
+
+
+def _reference_bin_counts(cat, category_col, homopolymer, purity_min=None, pok_stratum=None):
+    """A row-by-row tally of one ``accumulate_all_bin_counts`` slice, as the test oracle."""
+    nb = len(A.X_LABELS)
+    out = {"counts": {c: [0] * nb for c in A.CATEGORIES}, "alleles_per_bin": [0] * nb, "same": 0, "total": 0,
+           "loci": set()}
+    pok_col = "pok__" + category_col[len("category__"):] if category_col.startswith("category__") else "pok"
+    for row in cat.to_dict("records"):
+        pok = row[pok_col]
+        if ((row["motif"] == 1) != homopolymer or row[category_col] is None
+                or (purity_min is not None and not row["purity"] > purity_min)
+                or (pok_stratum is not None and not (pok < pok_stratum[1] if pok_stratum[0] == "lt"
+                                                     else pok >= pok_stratum[1]))):
+            continue
+        out["counts"][row[category_col]][row["xbin"]] += 1
+        out["alleles_per_bin"][row["xbin"]] += 1
+        out["same"] += row[category_col] == "Same"
+        out["total"] += 1
+        out["loci"].add(row["locus"])
+    return out
 
 
 class CorrectedCategoryTest(unittest.TestCase):
@@ -48,7 +85,7 @@ class TruthOrderSourceTest(unittest.TestCase):
         cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": [0, 0], "locus": ["L", "L"],
                             "category": ["Same", "Same"], "pok": [0.9, 0.1],
                             "category__p050": ["Same", "2"], "pok__p050": [0.1, 0.9]})
-        lt = A.bin_counts(cat, "category__p050", False, pok_stratum=("lt", 0.5))
+        lt = _accumulate(cat)[(False, "p050", "off", "lt050")]
         self.assertEqual(lt["total"], 1)
         self.assertEqual(sum(lt["counts"]["Same"]), 1)  # the row whose re-paired call has pOk 0.1
 
@@ -56,8 +93,8 @@ class TruthOrderSourceTest(unittest.TestCase):
         # One pOk between each pair of thresholds, plus one exactly at 0.3 to check the strict "<".
         cat = pd.DataFrame({"motif": [3] * 6, "purity": [1.0] * 6, "xbin": [0] * 6, "locus": list("ABCDEF"),
                             "category": ["Same"] * 6, "pok": [0.15, 0.25, 0.3, 0.35, 0.45, 0.6]})
-        totals = {key: A.bin_counts(cat, "category", False, pok_stratum=mode)["total"]
-                  for key, _, mode in A.POK_VARIANTS}
+        acc = _accumulate(cat)
+        totals = {key: acc[(False, "raw", "off", key)]["total"] for key, _, _ in A.POK_VARIANTS}
         self.assertEqual(totals, {"all": 6, "lt020": 1, "lt030": 2, "lt040": 4, "lt050": 5, "ge050": 1})
 
 
@@ -101,10 +138,10 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
     def test_a_different_call_at_the_same_locus_does_not_inherit(self):
         # Only genotype copies of the SAME call share a prediction; a het locus has two real alleles,
         # each of which ExpansionHunter scores on its own.
-        df = _frame(["L1", "L1"], [20.0, 97.0], [True, True])
+        df = _frame(["L1", "L1"], [20.0, 97.0], [True, False])
         lcf, pok, _ = A._share_predictions_within_locus(
             df,
-            scoreable=np.array([True, True]),
+            scoreable=np.array([True, False]),
             called=np.array([True, True]),
             lcf=np.array([1.25, np.nan]),
             pok=np.array([0.3, np.nan]),
@@ -112,18 +149,21 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
         self.assertTrue(np.isnan(pok[1]))
         self.assertTrue(np.isnan(lcf[1]))
 
-    def test_parquet_without_the_column_is_unchanged(self):
-        # Predating has_own_quality_metrics, every row is treated as scoreable, so nothing is shared.
-        df = _frame(["L1", "L1"], [20.0, 20.0])
-        lcf_in, pok_in = np.array([1.25, np.nan]), np.array([0.3, np.nan])
-        lcf, pok, _ = A._share_predictions_within_locus(
-            df,
-            scoreable=np.ones(2, dtype=bool),
-            called=np.array([True, True]),
-            lcf=lcf_in,
-            pok=pok_in,
-            non_spanning=np.zeros(2, dtype=bool))
-        self.assertTrue(np.isnan(pok[1]))
+    def test_parquet_without_the_column_scores_every_copy_on_its_own(self):
+        # Predating has_own_quality_metrics, categorize_parquet treats every row as scoreable, so both genotype
+        # copies of a homozygous call are scored and neither inherits the other's prediction.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "S.parquet")
+            pd.DataFrame({"locus_id": ["L1", "L1"], "eh": [20.0, 20.0], "true": [20.0, 21.0],
+                          "num_repeats_in_reference": [10.0, 10.0], "motif_size": [3.0, 3.0], "purity": [1.0, 1.0],
+                          "genotyping_branch": ["quick", "quick"], "spanning_at_called": [1.0, 1.0]}).to_parquet(path)
+            compiled = {"declared": {"quick": []}, "regimes": {"quick": (None, "quick", [])}}
+            proba = np.array([[0.3, 0.4, 0.3], [0.6, 0.2, 0.2]])
+            with mock.patch("features.build_matrix",
+                            side_effect=lambda df, branch, names: (np.zeros((len(df), 0)), None)), \
+                    mock.patch("model.predict_lcf_and_proba_json", return_value=(np.array([1.25, 0.8]), proba)):
+                out = A.categorize_parquet(path, None, compiled_model=compiled)
+        np.testing.assert_allclose(out["pok"], [0.3, 0.6])
 
     def test_uncalled_row_never_inherits(self):
         # A no-call allele has no eh to correct; it must stay out of the corrected panels.
@@ -137,9 +177,9 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
             non_spanning=np.zeros(2, dtype=bool))
         self.assertTrue(np.isnan(pok[1]))
 
-    def test_row_the_cap_left_unscored_is_not_filled_in(self):
-        # corrected_cap can leave a scoreable row unscored; it must stay NaN (dropped from the
-        # corrected panels) rather than borrowing a neighbour's prediction.
+    def test_scoreable_row_without_a_prediction_is_not_filled_in(self):
+        # A scoreable row without a prediction must stay NaN (left uncorrected in the corrected panels and
+        # dropped only from their pOk-filtered subsets) rather than borrowing a neighbour's prediction.
         df = _frame(["L1", "L1"], [20.0, 20.0], [True, True])
         _, pok, _ = A._share_predictions_within_locus(
             df,
@@ -149,6 +189,90 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
             pok=np.array([0.3, np.nan]),
             non_spanning=np.zeros(2, dtype=bool))
         self.assertTrue(np.isnan(pok[1]))
+
+
+class ReferenceRepeatsTest(unittest.TestCase):
+    def test_prefers_integer_truth_reference_repeats_and_floors_fallback(self):
+        df = pd.DataFrame({
+            "num_repeats_in_reference": [16.25, 37.75, 8.5],
+            "truth_reference_repeats": [16.0, np.nan, 8.0],
+        })
+        np.testing.assert_array_equal(A._reference_repeats(df), [16.0, 37.0, 8.0])
+
+    def test_without_truth_reference_repeats_floors_fractional_values(self):
+        df = pd.DataFrame({"num_repeats_in_reference": [16.25, 37.75, 8.5]})
+        np.testing.assert_array_equal(A._reference_repeats(df), [16.0, 37.0, 8.0])
+
+
+class AccumulateAllBinCountsTest(unittest.TestCase):
+    def test_matches_a_row_by_row_tally_of_every_slice(self):
+        rng = np.random.default_rng(7)
+        n = 500
+        cats = list(A.CATEGORIES) + [None]
+        df = pd.DataFrame({
+            "motif": rng.choice([1.0, 2.0, 3.0, 6.0], size=n),
+            "purity": rng.choice([0.8, 0.96, 1.0, np.nan], size=n),
+            "xbin": rng.integers(0, len(A.X_LABELS), size=n),
+            "locus": ["L%d" % i for i in rng.integers(0, 80, size=n)],
+            "category": rng.choice(cats, size=n),
+            "pok": rng.choice([0.1, 0.25, 0.35, 0.45, 0.7, np.nan], size=n),
+        })
+        for key, _, _, gate in A.CORRECTION_VARIANTS:
+            if gate is not None:
+                df["category__" + key] = rng.choice(cats, size=n)
+                df["pok__" + key] = rng.choice([0.1, 0.25, 0.35, 0.45, 0.7, np.nan], size=n)
+
+        variants = [(key, "category" if gate is None else "category__" + key)
+                    for key, _, _, gate in A.CORRECTION_VARIANTS]
+        acc = _accumulate(df)
+
+        for h in (False, True):
+            for vk, col in variants:
+                for pk, _, pmin in A.PURITY_VARIANTS:
+                    for kk, _, mode in A.POK_VARIANTS:
+                        ref = _reference_bin_counts(df, col, h, purity_min=pmin, pok_stratum=mode)
+                        got = acc[(h, vk, pk, kk)]
+                        self.assertEqual(got["same"], ref["same"])
+                        self.assertEqual(got["total"], ref["total"])
+                        self.assertEqual(got["loci"], ref["loci"])
+                        self.assertEqual(got["alleles_per_bin"].tolist(), ref["alleles_per_bin"])
+                        for c in A.CATEGORIES:
+                            self.assertEqual(got["counts"][c].tolist(), ref["counts"][c])
+
+
+
+class PlotAccuracyBySizeTest(unittest.TestCase):
+    def test_the_title_counts_one_repeat_misses_as_same_not_as_exactly_right(self):
+        # Truth 7/10 called 6/10: the 6 misses by one repeat, yet classify calls both alleles "Same".
+        true, calls = np.array([7.0, 10.0]), np.array([6.0, 10.0])
+        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 8),
+                            "locus": ["L", "L"], "pok": [np.nan, np.nan],
+                            "category": A.classify(calls - true, calls, true - 8, calls - 8, calls == 8,
+                                                   np.array([False, False]))})
+        data = dict(_accumulate(cat)[(False, "raw", "off", "all")], total_loci=1)
+        self.assertEqual(data["same"], 2)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(matplotlib.figure.Figure, "suptitle", autospec=True) as suptitle:
+            A.plot_accuracy_by_size(data, os.path.join(d, "p.png"), "EH", "HG002", "non-homopolymer")
+        title = suptitle.call_args[0][1]
+        self.assertNotIn("exactly right", title)
+        self.assertIn("got 2 out of 2 alleles (100.0%) \"Same\": within 1 repeat", title)
+
+    def test_the_title_says_a_reference_call_one_repeat_off_is_not_same(self):
+        # Reference 9, truth 10/10, called 9/10: the reference call one repeat off is Called Het Ref, not Same.
+        true, calls = np.array([10.0, 10.0]), np.array([9.0, 10.0])
+        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 9),
+                            "locus": ["L", "L"], "pok": [np.nan, np.nan],
+                            "category": A.classify(calls - true, calls, true - 9, calls - 9, calls == 9,
+                                                   np.array([False, False]))})
+        self.assertEqual(list(cat["category"]), ["Called Het Ref", "Same"])
+        data = dict(_accumulate(cat)[(False, "raw", "off", "all")], total_loci=1)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(matplotlib.figure.Figure, "suptitle", autospec=True) as suptitle:
+            A.plot_accuracy_by_size(data, os.path.join(d, "p.png"), "EH", "HG002", "non-homopolymer")
+        title = suptitle.call_args[0][1]
+        self.assertIn("got 1 out of 2 alleles (50.0%) \"Same\"", title)
+        self.assertIn("neither a reference call nor in the wrong direction", title)
 
 
 if __name__ == "__main__":

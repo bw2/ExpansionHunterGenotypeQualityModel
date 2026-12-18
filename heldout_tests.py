@@ -1,9 +1,10 @@
 """Tests for heldout.py: per-sample build wiring, gated-correction accumulation, run_eval wiring, and the refusal to
 score without the rows whose truth short reads contradict on parquets never checked against short reads.
 
-The direction/q-median model heads are mocked out everywhere here (``model.predict_lcf_json`` /
-``model.predict_proba_json``) so the gate-and-accumulate arithmetic is verified against known inputs
-without needing a trained model -- see ``model_tests.py`` for the actual head-fitting tests.
+The direction/q-median model heads are mocked out or replaced by given predictions everywhere here
+(``model.predict_lcf_and_proba_json`` / ``model.predict_proba_json``) so the gate-and-accumulate arithmetic is
+verified against known inputs without needing a trained model -- see ``model_tests.py`` for the actual
+head-fitting tests.
 """
 
 import json
@@ -16,9 +17,10 @@ import numpy as np
 import pandas as pd
 
 import dataset
-import dataset_tests  # for write_contract_parquet, so both suites build the same fixture parquet
+import dataset_tests  # for write_contract_parquet and extract_rows_through_locus_filter, so both suites share fixtures
 import features
 import heldout
+import metrics
 import model as M
 
 
@@ -44,18 +46,24 @@ class NewAccTest(unittest.TestCase):
         self.assertEqual(acc["h_n"], 0)
 
 
-class StridedTest(unittest.TestCase):
+class ViolinSampleTest(unittest.TestCase):
     def test_passthrough_when_small(self):
         a = np.array([1.0, 2.0, 3.0])
-        out = heldout._strided(a, slice(None))
+        out = heldout._sampled(a, heldout._violin_rows(a.size))
         np.testing.assert_array_equal(out, a)
         self.assertEqual(out.dtype, np.float64)
-        self.assertLess(heldout._strided(np.array([0.9]), slice(None))[0] - 0.9, 1e-12)  # stays 0.900
+        self.assertAlmostEqual(heldout._sampled(np.array([0.9]), heldout._violin_rows(1))[0], 0.9,
+                               delta=1e-12)  # stays 0.900
 
-    def test_strided_slice(self):
-        a = np.arange(10, dtype=float)
-        out = heldout._strided(a, slice(None, None, 2))
-        np.testing.assert_array_equal(out, [0, 2, 4, 6, 8])
+    def test_large_inputs_are_sampled_deterministically_from_every_part_of_the_rows(self):
+        n = 4 * heldout.VIOLIN_PER_SAMPLE + 3000  # a stride of 4 would never reach the last 3,000 rows
+        idx = heldout._violin_rows(n)
+        self.assertEqual(idx.size, heldout.VIOLIN_PER_SAMPLE)
+        self.assertEqual(np.unique(idx).size, idx.size)
+        np.testing.assert_array_equal(idx, heldout._violin_rows(n))
+        self.assertTrue(((idx >= n - 3000).sum()) > 0)
+        counts = np.bincount(idx * 10 // n, minlength=10)  # every tenth of the rows gets about a tenth of the sample
+        self.assertTrue((np.abs(counts - idx.size / 10) < 0.2 * idx.size / 10).all())
 
 
 class AccumulateTest(unittest.TestCase):
@@ -67,11 +75,8 @@ class AccumulateTest(unittest.TestCase):
 
     def _run(self):
         acc = heldout._new_acc()
-        with mock.patch.object(M, "predict_lcf_json", return_value=np.array([1.2, 1.4])), \
-             mock.patch.object(M, "predict_proba_json",
-                               return_value=np.array([[0.2, 0.7, 0.1], [0.1, 0.8, 0.1]])):
-            heldout._accumulate(acc, self._sub(), comp=None, branch="full",
-                                names=features.FULL_FEATURES, sample_name="S1")
+        heldout._accumulate_predictions(acc, self._sub(), np.array([1.2, 1.4]),
+                                        np.array([[0.2, 0.7, 0.1], [0.1, 0.8, 0.1]]), "S1")
         return acc
 
     def test_gate_decision_accuracy_and_per_sample_totals(self):
@@ -115,24 +120,22 @@ class AccumulateTest(unittest.TestCase):
     def test_all_homopolymer_rows_skip_non_homopolymer_accumulation(self):
         acc = heldout._new_acc()
         sub = pd.DataFrame([_raw_feature_row(eh=10.0, true=10.0, motif_size=1, dir_code=features.OK)])
-        with mock.patch.object(M, "predict_lcf_json", return_value=np.array([1.0])), \
-             mock.patch.object(M, "predict_proba_json", return_value=np.array([[0.9, 0.05, 0.05]])):
-            heldout._accumulate(acc, sub, comp=None, branch="full", names=features.FULL_FEATURES,
-                                sample_name="S1")
+        heldout._accumulate_predictions(acc, sub, np.array([1.0]), np.array([[0.9, 0.05, 0.05]]), "S1")
         self.assertEqual(acc["n"], 0)
+        self.assertEqual(acc["ex_eh"], 0)
         self.assertEqual(acc["h_n"], 1)
 
 
-class HomopolymerSummaryTest(unittest.TestCase):
+class StratumSummaryTest(unittest.TestCase):
     def test_empty(self):
-        self.assertEqual(heldout._homopolymer_summary(heldout._new_acc()), {"n": 0})
+        self.assertEqual(heldout._stratum_summary(heldout._new_acc(), "h_"), {"n": 0})
 
     def test_nonempty(self):
         acc = heldout._new_acc()
         acc.update(h_n=2, h_sum_db=6.0, h_sum_da=2.0, h_err_raw=[np.array([2.0, 4.0], np.float32)],
                   h_err_gated=[np.array([1.0, 1.0], np.float32)], h_n_lt=2, h_helped_lt=2, h_hurt_lt=0,
                   h_n_ge=0, h_helped_ge=0, h_hurt_ge=0)
-        summary = heldout._homopolymer_summary(acc)
+        summary = heldout._stratum_summary(acc, "h_")
         self.assertEqual(summary["n"], 2)
         self.assertAlmostEqual(summary["mae_raw"], 3.0)
         self.assertAlmostEqual(summary["mae_gated"], 1.0)
@@ -216,9 +219,10 @@ class BuildSampleTest(unittest.TestCase):
                  mock.patch.object(dataset, "_gcs_stat", return_value=("md5", 1.0)), \
                  mock.patch.object(dataset, "_json_eh_version", return_value="b1fbc23"), \
                  mock.patch.object(dataset.eh_json, "typical_read_length_in_file", return_value=150), \
-                 mock.patch.object(dataset.eh_json, "extract_rows", return_value=fake_rows), \
+                 mock.patch.object(dataset.eh_json, "extract_rows",
+                                   side_effect=dataset_tests.extract_rows_through_locus_filter(fake_rows)), \
                  mock.patch.object(dataset, "_load_truth_from_genotypes_tsv",
-                                   return_value=(fake_tsv_df, {"1-1-2-A"})):
+                                   return_value=(fake_tsv_df, {"1-1-2-A"}, None)):
                 out_path = heldout.build_sample("HG00438", d, force=True)
             merged = pd.read_parquet(out_path)
             self.assertEqual(len(merged), 1)
@@ -277,8 +281,8 @@ class AssertParquetsCarryContractTest(unittest.TestCase):
             msg = str(ctx.exception)
             # heldout.py cannot rebuild a training-combo parquet and dataset.py cannot rebuild a
             # held-out sample's, so one blanket command would send the reader to a no-op.
-            self.assertIn("heldout.py --build-only --force --samples HG00438", msg)
-            self.assertIn("dataset.py --force", msg)
+            self.assertIn("heldout.py --build-only --force --data-dir %s --samples HG00438" % os.path.realpath(d), msg)
+            self.assertIn("dataset.py --build-only --data-dir %s`" % os.path.realpath(d), msg)
 
     def test_the_command_keeps_the_hom_ref_loci_of_a_parquet_built_with_them(self):
         with tempfile.TemporaryDirectory() as d:
@@ -289,8 +293,14 @@ class AssertParquetsCarryContractTest(unittest.TestCase):
             for path in (sample, combo):
                 dataset_tests.write_contract_parquet(path).assign(variant_locus=True).to_parquet(path, index=False)
             self.assertEqual(dataset.rebuild_command_for(sample),
-                             "python3 heldout.py --build-only --force --keep-hom-ref-loci --samples HG00438")
-            self.assertEqual(dataset.rebuild_command_for(combo), "python3 dataset.py --force --keep-hom-ref-loci")
+                             "python3 heldout.py --build-only --force --data-dir %s --keep-hom-ref-loci --samples "
+                             "HG00438" % os.path.realpath(d))
+            self.assertEqual(dataset.rebuild_command_for(combo),
+                             "`python3 dataset.py --build-only --data-dir {d} --keep-hom-ref-loci`, then "
+                             "`python3 check_truth_genotypes_against_short_reads.py --mark --data-dir {d} "
+                             "--heldout-data-dir {h}` (after its measuring jobs: the same without --mark), then "
+                             "`python3 dataset.py --data-dir {d} --keep-hom-ref-loci`"
+                             .format(d=os.path.realpath(d), h=os.path.join(dataset.HERE, "data_eval_43")))
 
 
 class RunEvalTest(unittest.TestCase):
@@ -316,9 +326,8 @@ class RunEvalTest(unittest.TestCase):
             with mock.patch.object(M, "load", return_value=fake_model), \
                  mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
                  mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_json", side_effect=lambda comp, X: np.ones(len(X))), \
-                 mock.patch.object(M, "predict_proba_json",
-                                   side_effect=lambda comp, X: np.tile([0.9, 0.05, 0.05], (len(X), 1))):
+                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda comp, X: (
+                     np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1)))):
                 out = heldout.run_eval([parquet_path], "fake_model.json.gz", out_json, max_alleles=0)
 
             self.assertEqual(out["n_samples"], 1)
@@ -345,17 +354,15 @@ class RunEvalTest(unittest.TestCase):
             with mock.patch.object(M, "load", return_value=dict(fake_model, feature_names=older)), \
                  mock.patch.object(M, "fingerprint", return_value="older_model.json.gz@0"), \
                  mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_json",
-                                   side_effect=lambda comp, X: seen.append(list(X.columns)) or np.ones(len(X))), \
-                 mock.patch.object(M, "predict_proba_json",
-                                   side_effect=lambda comp, X: np.tile([0.9, 0.05, 0.05], (len(X), 1))):
+                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda comp, X: (
+                     seen.append(list(X.columns)) or np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1)))):
                 heldout.run_eval([parquet_path], "older_model.json.gz", out_json, max_alleles=0)
             self.assertEqual(sorted(map(tuple, seen)),
                              sorted([tuple(older["quick"]), tuple(older["full"]), tuple(older["full"])]))
 
 
 class AllLociEarlyWarningTest(unittest.TestCase):
-    """heldout.all_loci_early_warning on hand-made all-loci parquets; the model's pOk is read from ``depth``."""
+    """heldout.all_loci_early_warning_multi on hand-made all-loci parquets; the model's pOk is read from ``depth``."""
 
     @staticmethod
     def _locus_rows(locus_id, calls, truths, reference, pok, representative=True):
@@ -375,13 +382,11 @@ class AllLociEarlyWarningTest(unittest.TestCase):
             for name, rows in parquets.items():
                 paths.append(os.path.join(d, "%s.parquet" % name))
                 pd.DataFrame(rows).to_parquet(paths[-1])
-            names = {features.BRANCH_QUICK: features.QUICK_FEATURES, features.BRANCH_FULL: features.FULL_FEATURES}
-            with mock.patch.object(M, "load", return_value={"genotyping_regimes": {"quick": {}}}), \
-                 mock.patch.object(M, "compile_genotyping_regime", return_value=None), \
-                 mock.patch.object(M, "feature_names_of", return_value=names), \
-                 mock.patch.object(M, "predict_proba_json", side_effect=lambda comp, X: np.column_stack(
-                     [X["depth"], 1 - X["depth"], np.zeros(len(X))])):
-                return heldout.all_loci_early_warning(paths, "model.json.gz")
+            compiled = {"regimes": {features.GENOTYPING_REGIME_QUICK: (None, features.BRANCH_QUICK,
+                                                                       features.QUICK_FEATURES)}}
+            with mock.patch.object(M, "predict_proba_json", side_effect=lambda comp, X: np.column_stack(
+                    [X["depth"], 1 - X["depth"], np.zeros(len(X))])):
+                return heldout.all_loci_early_warning_multi(paths, {"m": compiled})[("m", False)]
 
     def test_per_locus_misses_auc_and_sex(self):
         rows = (self._locus_rows("1-10-40-CAG", [10, 10], [10, 15], 10, pok=0.2)      # hidden expansion: a miss
@@ -402,14 +407,70 @@ class AllLociEarlyWarningTest(unittest.TestCase):
     def test_variant_only_parquets_are_skipped(self):
         self.assertIsNone(self._run({"old": [_raw_feature_row(eh=10.0, true=12.0)]}))
 
-    def test_tie_aware_recall_and_auc(self):
-        suspicion = np.array([0.9, 0.5, 0.5, 0.5, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])
-        is_miss = np.array([True, True, False, False, False, False, False, False, False, False])
+    def test_equal_locus_pok_means_from_different_allele_pairs_tie_exactly(self):
+        df = pd.DataFrame({"locus_id": ["1-10-40-CAG", "1-10-40-CAG", "1-50-80-CAG", "1-50-80-CAG"],
+                           "truth_reference_repeats": 10.0, "eh": 10.0, "true": [10.0, 10.0, 10.0, 15.0],
+                           "n_alleles": 2})
+        self.assertNotEqual((0.001 + 0.009) / 2, (0.0 + 0.01) / 2)   # the unrounded means differ in their last bits
+        loci = heldout._loci_from_fast_path_df(df, np.array([0.001, 0.009, 0.0, 0.01]))
+        self.assertEqual(loci["pok"].tolist(), [0.005, 0.005])
+        self.assertEqual(metrics.safe_auc(loci["miss"].to_numpy(bool), 1.0 - loci["pok"].to_numpy()), 0.5)
+
+    def test_tie_aware_recall(self):
+        # 10 calls: one at 0.9 (a miss), 3 at 0.5 (one a miss), one at 0.1 and 5 at 0.0, in no particular order.
+        suspicion = np.array([0.0, 0.5, 0.9, 0.1])
+        n_calls = np.array([5, 3, 1, 1])
+        n_misses = np.array([0, 1, 1, 0])
         # 2 of 10 flagged: the 0.9 call, then 1 of the 3 tied at 0.5 (a third of a miss on average).
-        self.assertAlmostEqual(heldout._tie_aware_recall(suspicion, is_miss, 0.2), (1 + 1 / 3) / 2)
-        self.assertEqual(heldout._roc_auc(np.array([0.9, 0.1]), np.array([True, False])), 1.0)
-        self.assertEqual(heldout._roc_auc(np.array([0.5, 0.5]), np.array([True, False])), 0.5)
-        self.assertTrue(np.isnan(heldout._roc_auc(np.array([0.5]), np.array([True]))))
+        self.assertAlmostEqual(heldout._tie_aware_recall(suspicion, n_calls, n_misses, 0.2), (1 + 1 / 3) / 2)
+        self.assertTrue(np.isnan(heldout._tie_aware_recall(suspicion, n_calls, np.zeros(4, dtype=int), 0.2)))
+        self.assertTrue(np.isnan(heldout._tie_aware_recall(suspicion, n_calls, n_misses, 0.05)))
+
+    def test_pooled_recall_matches_a_per_call_computation(self):
+        rng = np.random.default_rng(0)
+        samples = {}
+        for i in range(6):
+            n = int(rng.integers(50, 400))
+            samples["s%d" % i] = pd.DataFrame({
+                "pok": rng.choice([0.0, 0.2, 0.2005, 0.5, 0.8, 0.9995, 1.0], size=n),   # many ties at every score
+                "on_chrx_or_chry": rng.random(n) < 0.2, "miss": rng.random(n) < 0.1})
+        sexes = {"s%d" % i: ("male" if i % 2 else "female") for i in range(6)}
+        pooled = [loci.groupby(["pok", "on_chrx_or_chry"])["miss"].agg(n_calls="size", n_misses="sum")
+                  .reset_index().assign(sex=sexes[s]) for s, loci in samples.items()]
+        per_sample = {s: {"auc_miss": 0.5, "share_below_half": 0.5} for s in samples}
+        recall = heldout._finalize_early_warning(per_sample, pooled)["recall"]
+
+        def per_call_recall(calls, rate):
+            suspicion, is_miss = 1.0 - calls["pok"].to_numpy(), calls["miss"].to_numpy(bool)
+            n_flag = int(rate * len(suspicion))
+            if n_flag == 0 or not is_miss.any():
+                return float("nan")
+            cutoff = np.sort(suspicion)[::-1][n_flag - 1]
+            tied = suspicion == cutoff
+            weights = (suspicion > cutoff).astype(float)
+            weights[tied] = (n_flag - weights.sum()) / tied.sum()
+            return float((weights * is_miss).sum() / is_miss.sum())
+
+        calls = pd.concat([loci.assign(sex=sexes[s]) for s, loci in samples.items()], ignore_index=True)
+        for subset_name, subset in (("all", calls), ("chrX/chrY left out", calls[~calls["on_chrx_or_chry"]]),
+                                    ("female", calls[calls["sex"] == "female"]),
+                                    ("male", calls[calls["sex"] == "male"])):
+            for rate in heldout.EARLY_WARNING_FLAG_RATES:
+                self.assertAlmostEqual(recall[subset_name][rate], per_call_recall(subset, rate), places=12,
+                                       msg="%s %s" % (subset_name, rate))
+
+
+def _full_spanning_all_loci_slices(rows):
+    """Writes ``rows`` to a held-out parquet and returns ``all_loci_full_spanning_multi``'s slices for a stub
+    full_spanning model whose pOk is each row's ``depth``."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "s1.parquet")
+        pd.DataFrame(rows).to_parquet(path)
+        compiled = {"regimes": {features.GENOTYPING_REGIME_FULL_SPANNING: (
+            None, features.BRANCH_FULL, features.FULL_FEATURES)}}
+        with mock.patch.object(M, "predict_proba_json", side_effect=lambda comp, X: np.column_stack(
+                [X["depth"], 1 - X["depth"], np.zeros(len(X))])):
+            return heldout.all_loci_full_spanning_multi([path], {"m": compiled})[("m", False)]["slices"]
 
 
 class ShortReadTruthCheckTest(unittest.TestCase):
@@ -419,10 +480,165 @@ class ShortReadTruthCheckTest(unittest.TestCase):
             pd.DataFrame([_raw_feature_row(eh=10.0, true=12.0)]).to_parquet(path)
             for score in (lambda: heldout.run_eval([path], "unused.json.gz", os.path.join(d, "out.json"), 0,
                                                    drop_truth_contradicted_by_short_reads=True),
-                          lambda: heldout.all_loci_early_warning([path], "unused.json.gz",
-                                                                 drop_truth_contradicted_by_short_reads=True)):
+                          lambda: heldout.all_loci_early_warning_multi([path], {}, drop_modes=(True,)),
+                          lambda: heldout.all_loci_full_spanning_multi([path], {}, drop_modes=(True,))):
                 with self.assertRaisesRegex(RuntimeError, "truth_contradicted_by_short_reads"):
                     score()
+
+    def test_all_loci_full_spanning_multi_scores_variant_and_hom_ref_slices(self):
+        rows = [
+            _raw_feature_row(eh=10.0, true=10.0, num_repeats_in_reference=10, variant_locus=False,
+                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.9,
+                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
+            _raw_feature_row(eh=12.0, true=10.0, num_repeats_in_reference=10, variant_locus=False,
+                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.2,
+                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
+            _raw_feature_row(eh=15.0, true=15.0, num_repeats_in_reference=10, variant_locus=True,
+                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.8,
+                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
+            _raw_feature_row(eh=10.0, true=15.0, num_repeats_in_reference=10, variant_locus=True,
+                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.1,
+                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
+        ]
+        slices = _full_spanning_all_loci_slices(rows)
+        self.assertEqual(slices["all"]["n"], 4)
+        self.assertEqual(slices["variant"]["n"], 2)
+        self.assertEqual(slices["hom_ref"]["n"], 2)
+        self.assertEqual(slices["hom_ref_exact"]["n"], 1)
+        self.assertAlmostEqual(slices["hom_ref_exact"]["mean_pok_mean"], 0.9, places=3)
+        self.assertAlmostEqual(slices["hom_ref_exact"]["share_below_half_mean"], 0.0, places=3)
+        self.assertAlmostEqual(slices["hom_ref"]["auc_err_mean"], 1.0, places=3)
+        self.assertAlmostEqual(slices["variant"]["auc_err_mean"], 1.0, places=3)
+
+
+class AllLociFullSpanningLabelsTest(unittest.TestCase):
+    """``all_loci_full_spanning_multi`` selects and labels rows the way ``dataset.label_and_filter`` does."""
+
+    @staticmethod
+    def _row(locus_id, **overrides):
+        return _raw_feature_row(**{"locus_id": locus_id, "motif_size": 1, "num_repeats_in_reference": 10,
+                                   "variant_locus": True, "genotyping_branch": features.BRANCH_FULL,
+                                   "spanning_total": 12, "depth": 0.9, "all_loci_representative": True,
+                                   "in_all_loci_pool": True, "all_loci_keep_probability": 1.0, **overrides})
+
+    def test_rows_without_spanning_reads_at_the_called_size_are_full_nonspanning(self):
+        slices = _full_spanning_all_loci_slices([self._row("1-1-2-A", eh=10.0, true=10.0),
+                                                 self._row("1-3-4-A", eh=10.0, true=10.0, spanning_at_called=0)])
+        self.assertEqual(slices["all"]["n"], 1)
+
+    def test_homozygous_call_is_labeled_by_its_dropped_twins_truth_allele(self):
+        slices = _full_spanning_all_loci_slices([
+            self._row("1-1-2-A", eh=10.0, true=10.0, allele_rank=0),
+            self._row("1-1-2-A", eh=10.0, true=50.0, allele_rank=1, has_own_quality_metrics=False)])
+        self.assertEqual(slices["all"]["n"], 1)
+        self.assertEqual(slices["all"]["err_rate_mean"], 1.0)
+
+    def test_error_target_is_the_direction_code_with_its_size_tolerance(self):
+        # 66 bp true allele -> 1 repeat of tolerance, so eh=12 on true=11 is OK, not an error.
+        slices = _full_spanning_all_loci_slices([self._row("1-1-2-AAAAAA", motif_size=6, eh=12.0, true=11.0)])
+        self.assertEqual(slices["all"]["err_rate_mean"], 0.0)
+
+    def test_hom_ref_exact_compares_to_the_truth_reference_count_not_the_fractional_reference(self):
+        slices = _full_spanning_all_loci_slices([self._row("1-1-2-A", eh=5.0, true=5.0,
+                                                           num_repeats_in_reference=5.75, variant_locus=False)])
+        self.assertEqual(slices["hom_ref_exact"]["n"], 1)
+
+
+class LoadSampledForEvalTest(unittest.TestCase):
+    def test_capped_sampling_selects_the_rows_reading_the_whole_parquet_would(self):
+        rows = []
+        for i in range(40):
+            locus = "1-%d-%d-AAA" % (10 * i, 10 * i + 5)
+            if i % 5 == 0:   # a homozygous call whose rank-1 twin carries the other truth allele
+                rows += [_raw_feature_row(locus_id=locus, eh=10.0, true=10.0, motif_size=3, allele_rank=0),
+                         _raw_feature_row(locus_id=locus, eh=10.0, true=30.0, motif_size=3, allele_rank=1,
+                                          has_own_quality_metrics=False)]
+            elif i % 7 == 0:   # ineligible: a negative-control locus, an unknown contig, no truth
+                rows += [_raw_feature_row(locus_id=locus, eh=10.0, true=12.0, motif_size=3, is_negative_locus=True),
+                         _raw_feature_row(locus_id="chrUn" + locus[1:], eh=10.0, true=12.0, motif_size=3),
+                         _raw_feature_row(locus_id=locus, eh=10.0, true=np.nan, motif_size=3, allele_rank=1)]
+            else:
+                rows.append(_raw_feature_row(locus_id=locus, eh=10.0 + i, true=12.0, motif_size=3))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "S.parquet")
+            pd.DataFrame(rows).to_parquet(path)
+            needed = set(pd.DataFrame(rows).columns)
+            capped = heldout._load_sampled_for_eval(path, needed, 12)
+            whole, _ = dataset.label_and_filter(pd.read_parquet(path, columns=sorted(needed & set(rows[0]))))
+        expected = whole.sample(12, random_state=20260616).reset_index(drop=True)
+        pd.testing.assert_frame_equal(capped[expected.columns], expected)
+
+    def test_per_regime_cap_does_not_starve_full_nonspanning_behind_quick(self):
+        rows = []
+        for i in range(30):
+            rows.append(_raw_feature_row(locus_id="1-%d-%d-AAA" % (100 + 10 * i, 105 + 10 * i),
+                                         eh=10.0, true=12.0, motif_size=3,
+                                         genotyping_branch="quick", spanning_at_called=10.0))
+        for i in range(6):
+            rows.append(_raw_feature_row(locus_id="2-%d-%d-CAG" % (100 + 10 * i, 105 + 10 * i),
+                                         eh=60.0, true=80.0, motif_size=3,
+                                         genotyping_branch="full", spanning_at_called=0.0))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "S.parquet")
+            pd.DataFrame(rows).to_parquet(path)
+            capped = heldout._load_sampled_for_eval(path, set(rows[0].keys()), 10)
+        counts = capped["genotyping_regime"].value_counts().to_dict()
+        self.assertEqual(counts["quick"], 10)
+        self.assertEqual(counts["full_nonspanning"], 6)
+
+    def test_diploid_companion_mae_accounts_for_both_alleles_of_hom_call(self):
+        # Hom 10/10 call on het 10/50 truth: relabeled row has true=50, hom_twin_true=10.
+        # Applying LCF=0.2 (pOk=0.1) shifts both copies to 50/50 -> 1-row gated error is 0,
+        # but true 2-allele diploid error is (|50-50| + |10-50|)/2 = 20.0 (same as raw (40+0)/2 = 20.0).
+        acc = heldout._new_acc()
+        sub = pd.DataFrame({"eh": [10.0], "true": [50.0], "hom_twin_true": [10.0],
+                            "motif_size": [3.0], "dir_code": [features.TOO_SHORT]})
+        lcf = np.array([0.2])
+        proba = np.array([[0.1, 0.0, 0.9]])
+        heldout._accumulate_predictions(acc, sub, lcf, proba, "S1")
+        fin = heldout._finalize(acc, 1)
+        self.assertAlmostEqual(fin["mae_raw"], 40.0)
+        self.assertAlmostEqual(fin["mae_gated"], 0.0)
+        self.assertEqual(fin["diploid_n"], 2)
+        self.assertAlmostEqual(fin["diploid_mae_raw"], 20.0)
+        self.assertAlmostEqual(fin["diploid_mae_gated"], 20.0)
+        self.assertAlmostEqual(fin["diploid_dist_reduction"], 0.0)
+
+
+class MainTest(unittest.TestCase):
+    def test_a_missing_model_is_refused_before_any_sample_is_built(self):
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch("sys.argv", ["heldout.py", "--data-dir", d, "--model", os.path.join(d, "missing.json.gz")]), \
+             mock.patch.object(heldout, "build_sample", side_effect=AssertionError("should not build")), \
+             mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            heldout.main()
+
+    def _write_handoff_fixed_parquet(self, d, sample):
+        os.makedirs(os.path.join(d, "real_43"), exist_ok=True)
+        path = os.path.join(d, "real_43", "%s.parquet" % sample)
+        open(path, "w").close()
+        open(path + dataset.HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX, "w").close()
+        return path
+
+    def test_handoff_fixed_parquets_are_evaluated_without_a_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self._write_handoff_fixed_parquet(d, "HG00438")
+            model_path = os.path.join(d, "m.json.gz")
+            open(model_path, "w").close()
+            with mock.patch("sys.argv", ["heldout.py", "--data-dir", d, "--model", model_path,
+                                         "--samples", "HG00438"]), \
+                 mock.patch.object(heldout, "build_sample", side_effect=AssertionError("should not build")), \
+                 mock.patch.object(heldout, "run_eval") as run_eval:
+                heldout.main()
+            self.assertEqual(run_eval.call_args[0][0], [path])
+
+    def test_a_plain_build_of_handoff_fixed_parquets_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write_handoff_fixed_parquet(d, "HG00438")
+            with mock.patch("sys.argv", ["heldout.py", "--data-dir", d, "--build-only", "--samples", "HG00438"]), \
+                 mock.patch.object(heldout, "build_sample", side_effect=AssertionError("should not build")), \
+                 mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                heldout.main()
 
 
 if __name__ == "__main__":

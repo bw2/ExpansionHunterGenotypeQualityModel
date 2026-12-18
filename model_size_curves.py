@@ -5,10 +5,12 @@ stopping never stops and the model size has to be chosen from curves instead. Th
 regime with ``train.fit_heads`` once, to ``--direction-iterations`` / ``--q-median-iterations``
 (default 4,000 / 8,000), keeping 10 validation people and chromosomes 1, 4, 6 and 12 out of all
 fitting, then scores the gated MAE at checkpoints along the boosting path (direction ``d`` paired with
-q-median ``2d``; the isotonic calibration is refit at each checkpoint, as ``train_direction`` would at
-that length) on three cells:
+q-median ``2d``) on three cells. At each checkpoint both heads are truncated to that length, the direction
+calibration is refit with ``model.fit_direction_calibration`` (the same calibration ``train_direction``
+fits, on the same calibration rows), and the q-median head reads that truncated direction head's raw
+probabilities, as the exported model of that size would:
 
-- ``train``: rows the direction head was actually fit on (``train.direction_training_rows``),
+- ``train``: real samples' rows the direction head was actually fit on (``train.direction_training_rows``),
   weighted back to the pool's representative mix (the fit rows are a quota sample),
 - ``val_known``: validation people on the fitted chromosomes (new people at loci the training people
   cover, which is about 99% of a new person's variant calls on this catalog),
@@ -16,19 +18,15 @@ that length) on three cells:
 
 ``--plot`` renders every result in ``--results`` as an HTML page of curves, and ``--pick`` prints the
 smallest checkpoint whose ``val_known`` gated MAE is within ``--tolerance`` of the longest fit's.
-``ITERATIONS_BY_REGIME`` was set on 2026-10-06 with ``--tolerance 0.02``, from an earlier version of
-this script that also held 5 early-stopping people out of training; quick was then cut by hand from
-that rule's 500 to 150 for ExpansionHunter runtime, so ``--pick`` does not reproduce it.
 
 Usage:
     python3 model_size_curves.py --regime full_nonspanning --results curves.jsonl
     python3 model_size_curves.py --results curves.jsonl --plot curves.html --pick --tolerance 0.02
-
-Coding rules: no type hints, Google docstrings, ``print()``.
 """
 
 import argparse
 import base64
+import copy
 import io
 import json
 import os
@@ -36,7 +34,6 @@ import time
 
 import numpy as np
 import pyarrow.parquet as pq
-from sklearn.isotonic import IsotonicRegression
 
 import dataset
 import features
@@ -52,14 +49,17 @@ CALIB_CAP = 200_000
 CELL_CAP = 100_000
 CHECKPOINTS = (100, 250, 500, 750, 1000, 1500, 2000, 3000, 4000)
 STRATA = (("nonhomo", "non-homopolymer"), ("homo", "homopolymer"))
-# Measured on the 2026-10-05 export: 18,009,180 gzipped bytes for 31,100 trees of up to 31 leaves.
-GZ_BYTES_PER_TREE = 18_009_180 / 31_100
 
 
 def load_regime(data_dir, regime):
-    """Returns the regime's whole pool (as train.py reads it) plus ``true``, ``eh`` and ``representative``."""
-    src = "quick" if regime == features.GENOTYPING_REGIME_QUICK else "full"
-    path = os.path.join(data_dir, "parquet", "%s.parquet" % src)
+    """Returns the regime's whole pool (as train.py reads it) plus ``true``, ``eh`` and ``representative``.
+
+    Exits first, as train.py does, if the branch parquet is missing, stale or off-contract
+    (``dataset.assert_parquets_up_to_date``).
+    """
+    branch = features.GENOTYPING_REGIME_BRANCH[regime]
+    dataset.assert_parquets_up_to_date(data_dir, branches=(branch,))
+    path = os.path.join(data_dir, "parquet", "%s.parquet" % branch)
     need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
             | {"t", "dir_code", "chrom", "genotyping_regime", "true", "eh", "motif_size", "individual",
                "representative"})
@@ -68,48 +68,31 @@ def load_regime(data_dir, regime):
 
 
 def split(df):
-    """Returns ``(validation, unseen, calib)`` boolean masks over ``df``'s rows (seeded).
+    """Returns ``(held_out, validation, unseen, calib)`` boolean masks over ``df``'s rows (seeded).
 
     The calibration people are drawn from the whole table, as train.py draws them (``train._calibration_people``), and
-    the validation people from the rest, never a person with spiked samples, so a validation person's reads (spiked
-    samples included, ``train._persons_of_samples``) never also train the heads.
+    the validation people from the other people, people with spiked samples included (in the shipped tables every
+    person outside calibration has them). ``held_out`` is every row of the validation people, spiked samples included
+    (``train._persons_of_samples``), so their reads never train the heads; ``validation`` is only the rows of their
+    real samples, the ones scored.
     """
     individual = df["individual"].to_numpy().astype(object)
     chrom = df["chrom"].astype(str).to_numpy().astype(object)
     people = train._calibration_people(individual, chrom, SEED)
     person = train._persons_of_samples(individual)
-    people_with_spiked_samples = set(person[individual != person].tolist())
-    candidates = sorted(set(person.tolist()) - set(train.ALWAYS_TRAIN_INDIVIDUALS) - set(people[0])
-                        - people_with_spiked_samples)
-    validation = np.isin(person, np.random.default_rng(SEED + 100).choice(
+    candidates = sorted(set(person.tolist()) - set(train.ALWAYS_TRAIN_INDIVIDUALS) - set(people[0]))
+    held_out = np.isin(person, np.random.default_rng(SEED + 100).choice(
         candidates, N_VALIDATION_PEOPLE, replace=False).tolist())
     calib = np.zeros(len(df), dtype=bool)
-    calib[~validation] = train._calib_mask(individual[~validation], chrom[~validation], SEED, people)
-    return validation, np.isin(chrom, UNSEEN_CHROMS), calib
+    calib[~held_out] = train._calib_mask(individual[~held_out], chrom[~held_out], SEED, people)
+    return held_out, held_out & (individual == person), np.isin(chrom, UNSEEN_CHROMS), calib
 
 
-def _calibrators(raw, y):
-    cals = {}
-    for i in range(M.N_CLASSES):
-        if int((y == i).sum()) in (0, y.size):
-            cals[i] = None
-            continue
-        cals[i] = IsotonicRegression(y_min=0.0, y_max=1.0, increasing=True, out_of_bounds="clip").fit(
-            raw[:, i], (y == i).astype(float))
-    return cals
-
-
-def _calibrated(cals, raw):
-    cols = [raw[:, i] if cals[i] is None else cals[i].predict(raw[:, i]) for i in range(M.N_CLASSES)]
-    cal = np.clip(np.column_stack(cols), 0.0, 1.0)
-    s = cal.sum(axis=1)
-    out = np.full_like(cal, 1.0 / M.N_CLASSES)
-    out[s > 0] = cal[s > 0] / s[s > 0, None]
+def _truncated(est, n_iter):
+    """Returns a shallow copy of a fitted HistGradientBoosting estimator keeping its first ``n_iter`` iterations."""
+    out = copy.copy(est)
+    out._predictors = est._predictors[:n_iter]
     return out
-
-
-def _staged(generator, keep):
-    return {i: np.asarray(v).copy() for i, v in enumerate(generator, start=1) if i in keep}
 
 
 def curves_for_regime(data_dir, regime, direction_iterations, q_median_iterations):
@@ -117,11 +100,11 @@ def curves_for_regime(data_dir, regime, direction_iterations, q_median_iteration
     t0 = time.time()
     df = load_regime(data_dir, regime)
     branch = features.GENOTYPING_REGIME_BRANCH[regime]
-    validation, unseen, calib = split(df)
+    held_out, validation, unseen, calib = split(df)
     rep = df["representative"].to_numpy(bool)
     individual = df["individual"].to_numpy().astype(object)
     chrom = df["chrom"].astype(str).to_numpy().astype(object)
-    train_pool = np.where(~validation & ~calib & ~unseen)[0]
+    train_pool = np.where(~held_out & ~calib & ~unseen)[0]
     calib_rows = train._cap(np.where(calib & ~unseen & rep)[0], CALIB_CAP, SEED + 2)
     qreg, dmodel, _, Xca = train.fit_heads(
         df, train_pool, calib_rows, train._fold_groups(individual, chrom), branch, TRAIN_CAP,
@@ -134,21 +117,22 @@ def curves_for_regime(data_dir, regime, direction_iterations, q_median_iteration
     # pool is never fit: the head trains on a TRAIN_CAP quota sample of it). That quota sample
     # over-represents rare, error-prone calls, so each row is weighted by 1 / (its quota cell's inclusion
     # rate among the pool's representative rows), which puts the training cell on the same
-    # representative scale as the validation cells.
+    # representative scale as the validation cells. Like them, it scores only real samples' rows: the spiked
+    # samples' rows are fit on but not scored.
+    real_rep = rep & (individual == train._persons_of_samples(individual))
     fit_rows = train.direction_training_rows(df, train_pool, TRAIN_CAP)
-    fit_rep = fit_rows[rep[fit_rows]]
+    fit_rep = fit_rows[real_rep[fit_rows]]
     motif, eh_all = df["motif_size"].to_numpy(float), df["eh"].to_numpy(float)
-    pool_cells = dataset.quota_cells(motif, eh_all, train_pool[rep[train_pool]])
+    pool_cells = dataset.quota_cells(motif, eh_all, train_pool[real_rep[train_pool]])
     fit_cells = dataset.quota_cells(motif, eh_all, fit_rep)
     inclusion = {c: (fit_cells == c).sum() / (pool_cells == c).sum() for c in np.unique(fit_cells)}
     cells = {"train": sample(fit_rep),
              "val_known": sample(np.where(validation & ~unseen & rep)[0]),
              "val_new": sample(np.where(validation & unseen & rep)[0])}
     train_weight = {"train": 1.0 / np.vectorize(inclusion.get)(dataset.quota_cells(motif, eh_all, cells["train"]))}
-    clf = dmodel["clf"]
-    raw_calib = _staged(clf.staged_predict_proba(Xca), set(checkpoints))
     y_calib = df["dir_code"].to_numpy(int)[calib_rows]
-    cals = {k: _calibrators(raw_calib[k], y_calib) for k in checkpoints}
+    heads = {k: (M.fit_direction_calibration(_truncated(dmodel["clf"], k), Xca, y_calib), _truncated(qreg, 2 * k))
+             for k in checkpoints}
     gated, log_loss, uncorrected = {}, {}, {}
     for cell, idx in cells.items():
         sub = df.iloc[idx]
@@ -157,25 +141,29 @@ def curves_for_regime(data_dir, regime, direction_iterations, q_median_iteration
         eh, true = sub["eh"].to_numpy(float), sub["true"].to_numpy(float)
         homo = sub["motif_size"].to_numpy() == 1
         w = train_weight.get(cell, np.ones(len(idx)))
-        raw = _staged(clf.staged_predict_proba(X), set(checkpoints))
-        t = _staged(qreg.staged_predict(X), {2 * k for k in checkpoints})
         for s, _ in STRATA:
             m = homo if s == "homo" else ~homo
             uncorrected.setdefault(cell, {})[s] = float(np.average(np.abs(eh - true)[m], weights=w[m]))
         for k in checkpoints:
-            proba = _calibrated(cals[k], raw[k])
+            dmodel_k, qreg_k = heads[k]
+            proba, raw = M.predict_proba_and_raw_proba(dmodel_k, X)
             p_ok = M.round_like_emitted(proba[:, 0])
-            lcf = M.round_like_emitted(np.exp(t[2 * k]))
+            lcf = M.round_like_emitted(M.predict_lcf(qreg_k, X, dir_raw_proba=raw))
             err = np.abs(np.where(p_ok < 0.5, np.round(eh / lcf), eh) - true)
             p_true = np.clip(proba[np.arange(len(y)), y], 1e-6, 1.0)
             log_loss.setdefault(cell, []).append([k, float(np.average(-np.log(p_true), weights=w))])
             for s, _ in STRATA:
                 m = homo if s == "homo" else ~homo
                 gated.setdefault(cell, {}).setdefault(s, []).append([k, float(np.average(err[m], weights=w[m]))])
+    dmodel_longest, qreg_longest = heads[checkpoints[-1]]
     return {"regime": regime, "direction_iterations": direction_iterations,
             "q_median_iterations": q_median_iterations, "regularization": {k: v for k, v in M._GBM_KWARGS.items()},
             "seconds": round(time.time() - t0), "cells_n": {c: int(len(i)) for c, i in cells.items()},
-            "gated_mae": gated, "log_loss": log_loss, "uncorrected_mae": uncorrected}
+            "gated_mae": gated, "log_loss": log_loss, "uncorrected_mae": uncorrected,
+            # The top axis's size scale: the longest checkpoint's heads serialized and gzipped as train.py writes
+            # them, per tree (3 direction trees and 2 q-median trees per direction iteration).
+            "gz_bytes_per_tree": len(M.gzipped_json(M.serialize_genotyping_regime(qreg_longest, dmodel_longest)))
+                                 / (5 * checkpoints[-1])}
 
 
 def smallest_within(result, tolerance):
@@ -206,8 +194,10 @@ def _figure(result):
         ax.set_ylabel("gated MAE (repeats)")
         ax.set_title("%s, %s" % (result["regime"], label))
         ax.grid(alpha=0.3)
-        ax.secondary_xaxis("top", functions=(lambda d: 5 * d * GZ_BYTES_PER_TREE / 1e6,
-                                             lambda mb: mb * 1e6 / GZ_BYTES_PER_TREE / 5)).set_xlabel("~MB gzipped")
+        if "gz_bytes_per_tree" in result:  # absent from results written before it was measured
+            ax.secondary_xaxis("top", functions=(lambda d: 5 * d * result["gz_bytes_per_tree"] / 1e6,
+                                                 lambda mb: mb * 1e6 / result["gz_bytes_per_tree"] / 5)
+                               ).set_xlabel("~MB gzipped")
     for cell, (cell_label, color) in styles.items():
         ks, ys = zip(*result["log_loss"][cell])
         axes[2].plot(ks, ys, "-o", ms=3, color=color, label=cell_label)

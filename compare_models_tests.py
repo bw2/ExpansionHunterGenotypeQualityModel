@@ -1,10 +1,14 @@
 """Tests for compare_models' per-sample paired comparison helpers."""
 
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
 import compare_models
+import heldout
 
 
 PREV = {"S1": {"n": 10, "sum_gated_abs_error": 20.0}, "S2": {"n": 5, "sum_gated_abs_error": 5.0},
@@ -99,6 +103,65 @@ class MotifSizeCategoryComparisonTest(unittest.TestCase):
         new, _ = self._result({"3": 1.0}, raw=2.5)
         with self.assertRaisesRegex(ValueError, "quick, motif size 3"):
             compare_models.paired_gated_mae_by_motif_size_category(prev, new, samples)
+
+
+class StaleShortReadMarksTest(unittest.TestCase):
+    def test_marks_the_check_refuses_still_leave_the_unfiltered_comparison(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "real_43"))
+            open(os.path.join(d, "real_43", "%s.parquet" % heldout.SAMPLES[0]), "w").close()
+            compiled = {"declared": {"quick": [], "full": []}}
+            with mock.patch.object(compare_models.M, "load_compiled", return_value=compiled), \
+                    mock.patch.object(compare_models.dataset, "assert_parquets_were_checked_against_short_reads",
+                                      side_effect=RuntimeError("marked with an earlier judging rule")), \
+                    mock.patch.object(compare_models.heldout, "eval_models_single_pass",
+                                      side_effect=StopIteration) as evaluate, \
+                    mock.patch("builtins.print"):
+                with self.assertRaises(StopIteration):
+                    compare_models.compare("new.json.gz", "prev.json.gz", d, 0)
+            self.assertEqual(evaluate.call_args.kwargs["drop_modes"], (False,))
+
+
+class AllLociVerdictChecksTest(unittest.TestCase):
+    def test_early_warning_and_full_spanning_all_loci_paired_checks_flag_regressions(self):
+        samples = ["S%02d" % i for i in range(12)]
+        ew_prev = {"per_sample": {s: {"auc_miss": 0.93, "recall_at_0.01": 0.34, "recall_at_0.05": 0.69}
+                                  for s in samples}}
+        ew_new = {"per_sample": {s: {"auc_miss": 0.91, "recall_at_0.01": 0.29, "recall_at_0.05": 0.69}
+                                 for s in samples}}
+        ew_rows = compare_models.paired_early_warning_comparison(ew_prev, ew_new, samples)
+        by_metric = {r["metric"]: r["winner"] for r in ew_rows}
+        self.assertEqual(by_metric["auc_miss"], "prev")
+        self.assertEqual(by_metric["recall_at_0.01"], "prev")
+        self.assertEqual(by_metric["recall_at_0.05"], "tie")
+
+        fs_prev = {"per_sample": {s: {
+            "all": {"n": 100, "nll": 0.20, "auc_err": 0.85},
+            "hom_ref_exact": {"n": 50, "share_below_half": 0.02},
+        } for s in samples}}
+        fs_new = {"per_sample": {s: {
+            "all": {"n": 100, "nll": 0.15, "auc_err": 0.88},
+            "hom_ref_exact": {"n": 50, "share_below_half": 0.52},
+        } for s in samples}}
+        fs_rows = compare_models.paired_full_spanning_all_loci_comparison(fs_prev, fs_new, samples)
+        fs_by_key = {(r["slice"], r["metric"]): r["winner"] for r in fs_rows}
+        self.assertEqual(fs_by_key[("all", "nll")], "new")
+        self.assertEqual(fs_by_key[("all", "auc_err")], "new")
+        self.assertEqual(fs_by_key[("hom_ref_exact", "share_below_half")], "prev")
+
+
+class DefaultPrevModelTest(unittest.TestCase):
+    def test_the_model_cmake_compiles_in_wins_over_a_newer_dated_file_next_to_it(self):
+        with tempfile.TemporaryDirectory() as repo:
+            data_dir = os.path.join(repo, "ehunter", "data")
+            os.makedirs(data_dir)
+            for name in ("genotype_quality_model_x.20261216.json.gz", "genotype_quality_model_x.20261217.json.gz"):
+                open(os.path.join(data_dir, name), "w").close()
+            with open(os.path.join(repo, "ehunter", "CMakeLists.txt"), "w") as f:
+                f.write("set(GQ_MODEL_FILE ${CMAKE_CURRENT_SOURCE_DIR}/data/genotype_quality_model_x.20261216.json.gz)\n")
+            with mock.patch.object(compare_models.dataset, "EXPANSIONHUNTER_BW2_REPO", repo):
+                self.assertEqual(compare_models.default_prev_model("new.json.gz"),
+                                 os.path.join(repo, "ehunter", "data", "genotype_quality_model_x.20261216.json.gz"))
 
 
 if __name__ == "__main__":

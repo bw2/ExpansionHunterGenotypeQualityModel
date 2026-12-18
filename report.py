@@ -1,7 +1,8 @@
 """5-fold chromosome-clean evaluation + the HTML training report.
 
-The deployable model (``train.py``) is fit on all real data, so it has no held-out
-set of its own. This module measures held-out accuracy honestly with 5-fold
+The deployable model (``train.py``) is fit on the whole training pool; the external panel of
+held-out HPRC samples (``heldout.py``) evaluates it unchanged on people absent from training. This
+module estimates accuracy within the training pool with 5-fold
 chromosome-clean cross-validation: the 24 chromosomes are partitioned into 5
 disjoint test groups, each genotyping_regime's heads are trained out-of-fold on the other
 chromosomes with the fitting steps of ``train.py``'s default recipe (``train.fit_heads`` with its defaults:
@@ -20,7 +21,7 @@ The report (a single standalone ``.html`` with embedded plots) shows:
   - add-one-feature ablation curves for both heads (q head scored by corrected-size
     MAE, direction head by calibrated multinomial log-loss).
 
-Coding rules: no type hints, Google docstrings, ``print()``. Determinism: ``SEED``.
+Determinism: ``SEED``.
 """
 
 import argparse
@@ -38,7 +39,7 @@ from PIL import Image
 import pandas as pd
 import pyarrow.parquet as pq
 from sklearn.inspection import permutation_importance
-from sklearn.metrics import (average_precision_score, log_loss, make_scorer, mean_pinball_loss,
+from sklearn.metrics import (average_precision_score, log_loss, mean_pinball_loss,
                              precision_recall_curve, roc_auc_score, roc_curve)
 
 import accuracy_by_size as ABS
@@ -57,13 +58,10 @@ GRAY, ORANGE = "#888888", "#F58518"
 IMPORTANCE_CAP = 30_000  # held-out rows used for permutation importance
 IMPORTANCE_REPEATS = 5   # permutation repeats per feature (both heads)
 TOP_N = 15               # features shown per importance panel
-# Max # of top features in the add-one ablation curve. Derived from the feature lists so the curve
-# always runs to "all features" as the report text claims, instead of silently truncating when a
-# feature is added.
-ABLATION_KMAX = len(features.FULL_FEATURES)
 ABLATION_TRAIN_CAP = 120_000
+ABLATION_CALIB_CAP = 50_000
 ABLATION_TEST_CAP = 150_000
-# The ablations refit a head once per prefix length (up to ABLATION_KMAX times per head), so they use
+# The ablations refit a head once per prefix length (once per feature of its branch), so they use
 # the simpler early-stopped recipe (model.EARLY_STOP_MAX_ITERATIONS ceiling, one calib set for stopping
 # and calibration, an ungated q-median head): they rank how much each added feature helps, not the
 # shipped model's accuracy.
@@ -74,7 +72,7 @@ def make_folds(n_folds=5, n_calib=2, seed=SEED):
     """Partitions the chromosomes into ``n_folds`` disjoint OOF test groups.
 
     Each fold's test group is one partition block; ``n_calib`` chromosomes are drawn
-    (seeded) from the remaining chromosomes for the isotonic-calibration set and the rest are
+    (seeded) from the remaining chromosomes for the calibration set and the rest are
     the training chromosomes. Every chromosome is a test chromosome in exactly one fold, so the
     pooled out-of-fold predictions cover the data once.
 
@@ -93,10 +91,15 @@ def make_folds(n_folds=5, n_calib=2, seed=SEED):
     return folds
 
 
-def _cap_rows(idx, cap, seed):
-    if cap and idx.size > cap:
-        idx = np.sort(np.random.default_rng(seed).choice(idx, cap, replace=False))
-    return idx
+def _real_sample_mask(df):
+    """Per-row bool: True for real (non-spiked) samples; all True if ``individual`` is absent.
+
+    CV calibration and test metrics must measure real genomes, never synthetic spiked expansions
+    (which are allowed in the training folds so CV mirrors the exported model's training pool).
+    """
+    if "individual" not in df.columns:
+        return np.ones(len(df), dtype=bool)
+    return ~df["individual"].isin([i for i in df["individual"].unique() if dataset.is_spiked_sample(i)]).to_numpy()
 
 
 def collect_oof(df, genotyping_regime, branch, folds, train_cap):
@@ -119,18 +122,18 @@ def collect_oof(df, genotyping_regime, branch, folds, train_cap):
                            "dir_code", "tol_repeats")}
     ranked = ranked_dir = None
     held_cap = max(1, train_cap // 5) if train_cap else None
-    # Test and calibration rows estimate frequencies, so only the representative rows qualify; the
-    # training-only quota top-up rows (dataset._cap_rows_per_genotyping_regime) only join training.
-    rep = df["representative"].to_numpy(bool)
+    # Test and calibration rows estimate real-genome frequencies, so only representative rows from
+    # real (non-spiked) samples qualify; quota top-up and spiked rows only join training.
+    rep_real = df["representative"].to_numpy(bool) & _real_sample_mask(df)
     for i, f in enumerate(folds):
         m_tr = chrom.isin(set(f["train"])).to_numpy()
-        m_ca = chrom.isin(set(f["calib"])).to_numpy() & rep
-        m_te = chrom.isin(set(f["test"])).to_numpy() & rep
+        m_ca = chrom.isin(set(f["calib"])).to_numpy() & rep_real
+        m_te = chrom.isin(set(f["test"])).to_numpy() & rep_real
         if not m_te.any() or not m_tr.any() or not m_ca.any():
             continue
         # train.py's default recipe (train.fit_heads with its defaults), so these metrics describe a model trained
         # without the all-loci option.
-        ca_idx = _cap_rows(np.where(m_ca)[0], held_cap, SEED + 2)
+        ca_idx = train._cap(np.where(m_ca)[0], held_cap, SEED + 2)
         # Gating folds split by chromosome too, so no test-chromosome locus is learned anywhere.
         qreg, dmodel, names, Xca = train.fit_heads(
             df, np.where(m_tr)[0], ca_idx, chrom.to_numpy(), branch, train_cap,
@@ -139,8 +142,8 @@ def collect_oof(df, genotyping_regime, branch, folds, train_cap):
         tca, yca = df["t"].to_numpy(float)[ca_idx], df["dir_code"].to_numpy(int)[ca_idx]
         eh_te = df.loc[m_te, "eh"].to_numpy(float)
 
-        t_pred = qreg.predict(Xte)
-        proba = M.predict_proba(dmodel, Xte)
+        proba, raw = M.predict_proba_and_raw_proba(dmodel, Xte)
+        t_pred = M.predict_t(qreg, Xte, dir_raw_proba=raw)
         acc["eh"].append(eh_te)
         acc["true"].append(df.loc[m_te, "true"].to_numpy(float))
         acc["true_pred"].append(eh_te / np.exp(t_pred))
@@ -159,25 +162,25 @@ def collect_oof(df, genotyping_regime, branch, folds, train_cap):
             # feature subsets whose held-out score is then reported, biasing both curves optimistically.
             # The calib chromosomes are disjoint from both train and test, so the ordering is chosen
             # without seeing a single ablation-scoring row. They are not pristine either: the direction
-            # head's isotonic calibrators are fit on them, so these bars are out-of-training but not
+            # head's calibration is fit on them, so these bars are out-of-training but not
             # out-of-sample. The report's importance note says so. The LCF head is fit and applied only
             # where the gate fires (train.fit_heads), so its importance is scored on those rows too.
             fires = M.round_like_emitted(M.predict_proba(dmodel, Xca)[:, 0]) < 0.5
-            ranked = _importance(qreg, Xca[fires], tca[fires], names)
+            ranked = _importance(qreg, Xca[fires], tca[fires], names, dmodel=dmodel)
             ranked_dir = _dir_importance(dmodel, Xca, yca, names)
     return {k: np.concatenate(v) for k, v in acc.items()}, ranked, ranked_dir
 
 
-def _importance(qreg, X, t_true, names):
+def _importance(qreg, X, t_true, names, dmodel=None):
     """Returns fold-0 q-head permutation importance (pinball-scored), most important first.
 
     ``X`` / ``t_true`` are the fold's calibration rows (see ``collect_oof``). Positive = the loss ROSE
     when the feature was permuted, so bigger is more important.
     """
-    idx = _cap_rows(np.arange(len(X)), IMPORTANCE_CAP, SEED)
+    idx = train._cap(np.arange(len(X)), IMPORTANCE_CAP, SEED)
     res = permutation_importance(
         qreg, X.iloc[idx], np.asarray(t_true, dtype=float)[idx],
-        scoring=make_scorer(mean_pinball_loss, alpha=0.5, greater_is_better=False),
+        scoring=lambda est, X_in, y: -mean_pinball_loss(y, M.predict_t(est, X_in, dmodel=dmodel), alpha=0.5),
         n_repeats=IMPORTANCE_REPEATS, random_state=SEED)
     order = np.argsort(res.importances_mean)[::-1]
     return [(names[i], float(res.importances_mean[i]), float(res.importances_std[i])) for i in order]
@@ -192,7 +195,7 @@ def _dir_importance(dmodel, X_in, y_true, names):
     """Returns fold-0 direction-head permutation importance (log-loss-scored), most important first.
 
     Hand-rolled rather than ``permutation_importance`` because the deployed direction predictor is a
-    classifier PLUS per-class isotonic calibrators (``model.predict_proba``), not a bare sklearn
+    classifier PLUS its calibration (``model.predict_proba``), not a bare sklearn
     estimator -- scoring the classifier alone would rank features against a predictor that is not the
     one shipped. Each feature's column is shuffled ``IMPORTANCE_REPEATS`` times in place and the
     importance is the mean RISE in log-loss, so the sign convention matches ``_importance``'s
@@ -201,7 +204,7 @@ def _dir_importance(dmodel, X_in, y_true, names):
     ``X_in`` / ``y_true`` are the fold's calibration rows (see ``collect_oof``); ``X_in`` is copied
     before any shuffling, so the caller's frame is never mutated.
     """
-    idx = _cap_rows(np.arange(len(X_in)), IMPORTANCE_CAP, SEED)
+    idx = train._cap(np.arange(len(X_in)), IMPORTANCE_CAP, SEED)
     X = X_in.iloc[idx].copy()
     y = np.asarray(y_true, dtype=int)[idx]
     base = _dir_log_loss(y, M.predict_proba(dmodel, X))
@@ -228,19 +231,21 @@ def _ablation_split(df, branch, fold):
     are smaller than the headline CV's because an ablation re-fits a head once per prefix length.
 
     Returns:
-        ``(Xtr, Xca, Xte, tr_idx, ca_mask, te_idx)`` -- three feature matrices carrying every
-        feature column, plus the row selectors the caller uses to slice its own labels.
+        ``(Xtr, Xca, Xte, tr_idx, ca_idx, te_idx)`` -- three feature matrices carrying every
+        feature column, plus the integer row index arrays the caller uses to slice its own labels.
     """
     chrom = df["chrom"].astype(str)
-    # Test and calibration rows must be representative (see collect_oof); training may use every row.
-    rep = df["representative"].to_numpy(bool)
-    tr_idx = _cap_rows(np.where(chrom.isin(set(fold["train"])).to_numpy())[0], ABLATION_TRAIN_CAP, SEED)
-    te_idx = _cap_rows(np.where(chrom.isin(set(fold["test"])).to_numpy() & rep)[0], ABLATION_TEST_CAP, SEED)
-    ca_mask = chrom.isin(set(fold["calib"])).to_numpy() & rep
+    # Test and calibration rows must be representative real-sample rows (see collect_oof); training
+    # may use every row.
+    rep_real = df["representative"].to_numpy(bool) & _real_sample_mask(df)
+    tr_idx = train._cap(np.where(chrom.isin(set(fold["train"])).to_numpy())[0], ABLATION_TRAIN_CAP, SEED)
+    ca_idx = train._cap(np.where(chrom.isin(set(fold["calib"])).to_numpy() & rep_real)[0],
+                       ABLATION_CALIB_CAP, SEED + 1)
+    te_idx = train._cap(np.where(chrom.isin(set(fold["test"])).to_numpy() & rep_real)[0], ABLATION_TEST_CAP, SEED)
     Xtr, _ = features.build_matrix(df.iloc[tr_idx], branch)
-    Xca, _ = features.build_matrix(df[ca_mask], branch)
+    Xca, _ = features.build_matrix(df.iloc[ca_idx], branch)
     Xte, _ = features.build_matrix(df.iloc[te_idx], branch)
-    return Xtr, Xca, Xte, tr_idx, ca_mask, te_idx
+    return Xtr, Xca, Xte, tr_idx, ca_idx, te_idx
 
 
 def _ablation_curve(df, branch, fold, order):
@@ -255,14 +260,14 @@ def _ablation_curve(df, branch, fold, order):
         A list of ``{"k", "feature", "mae"}`` dicts: ``k=0`` is the raw-EH baseline (no correction)
         on the fold-0 test rows, then one dict per prefix length ``k=1, 2, ...``.
     """
-    Xtr, Xca, Xte, tr_idx, ca_mask, te_idx = _ablation_split(df, branch, fold)
-    ttr, tca = df["t"].to_numpy(float)[tr_idx], df.loc[ca_mask, "t"].to_numpy(float)
+    Xtr, Xca, Xte, tr_idx, ca_idx, te_idx = _ablation_split(df, branch, fold)
+    ttr, tca = df["t"].to_numpy(float)[tr_idx], df["t"].to_numpy(float)[ca_idx]
     eh_te = df["eh"].to_numpy(float)[te_idx]
     true_te = df["true"].to_numpy(float)[te_idx]
     # k=0 baseline: raw-EH MAE on the SAME fold-0 capped test rows as the k>=1 points, so the curve's
     # x=0 anchor and its corrected points are on one population (not the full-pool q.mae_eh).
     curve = [{"k": 0, "feature": "(raw EH)", "mae": float(np.mean(np.abs(true_te - eh_te)))}]
-    for k in range(1, min(ABLATION_KMAX, len(order)) + 1):
+    for k in range(1, len(order) + 1):
         cols = order[:k]
         qreg = M.train_q_median(Xtr[cols], ttr, Xca[cols], tca)
         true_pred = eh_te / np.exp(qreg.predict(Xte[cols]))
@@ -275,7 +280,7 @@ def _ablation_curve(df, branch, fold, order):
 def _ranking_contract_gap(ranking, branch):
     """Returns how a cached importance ranking differs from the branch's current feature list, or None.
 
-    An ablation loop runs to ``min(ABLATION_KMAX, len(order))``, so a ranking written before a feature
+    An ablation loop runs over the cached ranking's length, so a ranking written before a feature
     was added is SHORT and its curve stops early while the report's text says it runs up to all
     features. Both consumers of a cached ranking have to know: ``--ablation-only`` recomputes curves
     from it, and ``--render-only`` re-plots the curve it already produced.
@@ -366,27 +371,27 @@ def _dir_ablation_curve(df, branch, fold, order):
     The direction-head counterpart of ``_ablation_curve``: same fold, same rows (``_ablation_split``),
     features added in this genotyping regime's own DIRECTION-head importance order, and each prefix
     scored on the calibrated ``[pOk, pTooLong, pTooShort]`` probabilities the deployed predictor emits
-    (classifier + isotonic, i.e. ``model.predict_proba``).
+    (classifier + calibration, i.e. ``model.predict_proba``).
 
     Returns:
         A list of ``{"k", "feature", <scores from _dir_ablation_scores>}`` dicts. ``k=0`` is the
-        feature-free baseline: the class prior measured on this fold's representative training rows, predicted
-        constantly for every test row -- the log-loss any feature has to beat.
+        feature-free baseline: the class prior measured on this fold's representative real-sample training rows,
+        predicted constantly for every test row -- the log-loss any feature has to beat.
     """
-    Xtr, Xca, Xte, tr_idx, ca_mask, te_idx = _ablation_split(df, branch, fold)
+    Xtr, Xca, Xte, tr_idx, ca_idx, te_idx = _ablation_split(df, branch, fold)
     ytr = df["dir_code"].to_numpy(int)[tr_idx]
-    yca = df.loc[ca_mask, "dir_code"].to_numpy(int)
+    yca = df["dir_code"].to_numpy(int)[ca_idx]
     yte = df["dir_code"].to_numpy(int)[te_idx]
 
-    # The prior is a frequency, so it is measured on the representative training rows only; the
-    # training-only quota top-up over-represents rare, error-prone calls.
-    rep_tr = df["representative"].to_numpy(bool)[tr_idx]
+    # The prior is a frequency, so it is measured on the representative real-sample training rows only; the
+    # training-only quota top-up over-represents rare, error-prone calls, and spiked samples are synthetic.
+    rep_tr = (df["representative"].to_numpy(bool) & _real_sample_mask(df))[tr_idx]
     prior = np.bincount(ytr[rep_tr], minlength=M.N_CLASSES) / rep_tr.sum()
     curve = [{"k": 0, "feature": "(class prior)",
               **_dir_ablation_scores(yte, np.tile(prior, (yte.size, 1)))}]
     print("    dir ablation k= 0 (%-25s) log_loss=%.4f" % ("class prior", curve[0]["log_loss"]),
           flush=True)
-    for k in range(1, min(ABLATION_KMAX, len(order)) + 1):
+    for k in range(1, len(order) + 1):
         cols = order[:k]
         dmodel = M.train_direction(Xtr[cols], ytr, Xca[cols], yca)
         scores = _dir_ablation_scores(yte, M.predict_proba(dmodel, Xte[cols]))
@@ -406,13 +411,20 @@ def _load_genotyping_regime_df(genotyping_regime, data_dir, homopolymers_only=Fa
     src = "quick" if genotyping_regime == features.GENOTYPING_REGIME_QUICK else "full"
     parquet = os.path.join(data_dir, "parquet", "%s.parquet" % src)
     need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
-            | {"eh", "true", "t", "dir_code", "chrom", "genotyping_regime", "tol_repeats", "representative"})
+            | {"eh", "true", "t", "dir_code", "chrom", "genotyping_regime", "tol_repeats",
+               "representative", "individual"})
     cols = [c for c in pq.ParquetFile(parquet).schema.names if c in need]
     if "representative" not in cols:
         raise SystemExit("ERROR: %s has no 'representative' column; re-assemble it with dataset.py" % parquet)
-    df = pd.read_parquet(parquet, columns=cols)
-    df = df[df["genotyping_regime"] == genotyping_regime]
-    df = df[df["motif_size"] == 1] if homopolymers_only else df[df["motif_size"] != 1]
+    row_filters = [("genotyping_regime", "=", genotyping_regime)]
+    if homopolymers_only:
+        row_filters.append(("motif_size", "=", 1))
+    df = pd.read_parquet(parquet, columns=cols, filters=row_filters)
+    if not homopolymers_only:
+        df = df[df["motif_size"] != 1]
+    for col in ("genotyping_regime", "individual", "chrom"):
+        if col in df.columns and df[col].dtype == object:
+            df[col] = df[col].astype("category")
     return df.reset_index(drop=True), branch
 
 
@@ -453,9 +465,14 @@ def evaluate_genotyping_regime(genotyping_regime, data_dir, folds, train_cap, ho
     ablation = _ablation_curve(df, branch, folds[0], order) if order else []
     print("  ablation (add-one curve, direction head) ...", flush=True)
     dir_ablation = _dir_ablation_curve(df, branch, folds[0], order_dir) if order_dir else []
+    n_rows = len(df)
+    del df
     return {
         "genotyping_regime": genotyping_regime,
-        "n_rows": len(df),
+        "n_rows": n_rows,
+        # Recorded so a re-render from this cache describes the pool it came from, whatever --data-dir it is given.
+        "pool": _pool_fingerprint(data_dir),
+        "spiked_training_samples": dataset.holds_spiked_samples(data_dir),
         "q": metrics.q_metrics(oof["eh"], oof["true"], oof["true_pred"], oof["t"], oof["t_pred"],
                                oof["tol_repeats"]),
         "direction": metrics.direction_metrics(
@@ -471,6 +488,95 @@ def evaluate_genotyping_regime(genotyping_regime, data_dir, folds, train_cap, ho
         "ablation": ablation,
         "dir_ablation": dir_ablation,
     }, oof
+
+
+def _evaluate_all_regimes_checkpointed(data_dir, folds, train_cap, out_dir, homopolymers_only=False):
+    """Runs ``evaluate_genotyping_regime`` across all regimes, checkpointing each regime to disk.
+
+    If a long CV run is interrupted after finishing one or two regimes, restarting with the same
+    ``folds``, ``train_cap`` and data pool (``_pool_fingerprint``) resumes from the per-regime checkpoint
+    files instead of recomputing completed regimes; a checkpoint written for anything else (or before
+    the pool was recorded) is stale and recomputed. Checkpoint files are removed once all regimes finish.
+    """
+    tag = "homopolymer" if homopolymers_only else "main"
+    meta_expected = {"folds": folds, "train_cap": train_cap, "homopolymers_only": bool(homopolymers_only),
+                     "pool": _pool_fingerprint(data_dir)}
+    evals = []
+    ckpt_paths = []
+    for regime in features.GENOTYPING_REGIMES:
+        json_ckpt = os.path.join(out_dir, ".cv_ckpt_%s_%s.json" % (tag, regime))
+        npz_ckpt = os.path.join(out_dir, ".cv_ckpt_%s_%s_oof.npz" % (tag, regime))
+        ckpt_paths.extend([json_ckpt, npz_ckpt])
+        loaded = None
+        if os.path.exists(json_ckpt) and os.path.exists(npz_ckpt):
+            try:
+                with open(json_ckpt) as f:
+                    payload = json.load(f)
+                if payload.get("meta") == meta_expected:
+                    with np.load(npz_ckpt) as z:
+                        oof = {k: z[k] for k in z.files}
+                    loaded = (payload["result"], oof)
+                    print("=== %s: resumed from checkpoint %s ===" % (regime, os.path.basename(json_ckpt)),
+                          flush=True)
+                else:
+                    print("=== %s: ignoring stale checkpoint %s (other folds, train cap or data pool) ==="
+                          % (regime, os.path.basename(json_ckpt)), flush=True)
+            except Exception:
+                loaded = None
+        if loaded is None:
+            res, oof = evaluate_genotyping_regime(regime, data_dir, folds, train_cap,
+                                                  homopolymers_only=homopolymers_only)
+            with open(json_ckpt, "w") as f:
+                json.dump({"meta": meta_expected, "result": res}, f)
+            np.savez_compressed(npz_ckpt, **{k: np.asarray(v) for k, v in oof.items()})
+            loaded = (res, oof)
+        evals.append(loaded)
+    return evals, ckpt_paths
+
+
+def _pool_fingerprint(data_dir):
+    """Identifies the data pool the CV reads: the resolved ``data_dir`` and, per assembled parquet, its row
+    count, size and modification time (a rebuilt parquet gets a new one)."""
+    fingerprint = {"data_dir": os.path.realpath(data_dir)}
+    for src in ("quick", "full"):
+        parquet = os.path.join(data_dir, "parquet", "%s.parquet" % src)
+        if os.path.exists(parquet):
+            stat = os.stat(parquet)
+            fingerprint[src] = [pq.ParquetFile(parquet).metadata.num_rows, stat.st_size, stat.st_mtime_ns]
+    return fingerprint
+
+
+def _trained_on_spiked_samples(results, data_dir):
+    """True when the CV of the cached ``results`` read a training folder holding spiked samples (recorded per regime,
+    ``dataset.holds_spiked_samples``); a cache from before that record falls back to ``data_dir``."""
+    return any(r.get("spiked_training_samples", dataset.holds_spiked_samples(data_dir)) for r in results)
+
+
+def _stale_homopolymer_regimes(results, homo_results, data_dir):
+    """Returns ``{regime: why}`` for the regimes whose cached homopolymer CV (``homo_results``) came from another data
+    pool than the cached main CV (``results``).
+
+    Caches that record their pool (``_pool_fingerprint``) are compared with each other, so a re-render with another
+    --data-dir does not matter. Older caches are compared by homopolymer row count with the parquets in ``data_dir``
+    (``_homopolymer_row_counts``), and pass when it has none.
+    """
+    main_pools = {r["genotyping_regime"]: r.get("pool") for r in results}
+    if all(r.get("pool") and main_pools.get(r["genotyping_regime"]) for r in homo_results):
+        return {r["genotyping_regime"]: "a data pool other than results.json's" for r in homo_results
+                if r["pool"] != main_pools[r["genotyping_regime"]]}
+    cur_counts = _homopolymer_row_counts(data_dir)
+    return {r["genotyping_regime"]: "%d rows, the current parquets %d" % (
+                r["n_rows"], cur_counts.get(r["genotyping_regime"], 0))
+            for r in homo_results if cur_counts and cur_counts.get(r["genotyping_regime"], 0) != r["n_rows"]}
+
+
+def _cleanup_checkpoints(paths):
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 def _save_dir_oof(evals, path):
@@ -534,11 +640,7 @@ def plot_mae(results, out_png, title_tag=""):
 
     lo = (0, rest * 1.15)
     hi = (biggest * 0.93, biggest * 1.04)
-    fig, (ax_hi, ax_lo) = plt.subplots(2, 1, sharex=True, figsize=(7, 4.6),
-                                       gridspec_kw={"height_ratios": [1, 3], "hspace": 0.08})
-    for ax in (ax_hi, ax_lo):
-        draw_bars(ax)
-    ax_hi.set_ylim(*hi); ax_lo.set_ylim(*lo)
+    fig, ax_hi, ax_lo = _broken_axes((7, 4.6), hi, lo, draw_bars, ylabel)
 
     def label(ax, xi, val, bold):
         rng = (hi[1] - hi[0]) if ax is ax_hi else (lo[1] - lo[0])
@@ -548,6 +650,19 @@ def plot_mae(results, out_png, title_tag=""):
         label(ax_hi if rr > lo[1] else ax_lo, i - 0.2, rr, False)
         label(ax_hi if gg > lo[1] else ax_lo, i + 0.2, gg, True)
 
+    ax_lo.set_xticks(x); ax_lo.set_xticklabels(labels)
+    ax_hi.set_title(title); ax_hi.legend(fontsize=8, loc="upper left")
+    fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
+
+
+def _broken_axes(figsize, hi, lo, draw, ylabel):
+    """Returns ``(fig, ax_hi, ax_lo)``: a two-row figure whose y-axis is broken between the ``lo`` and
+    ``hi`` ``(bottom, top)`` ranges, with ``draw(ax)`` called on both axes, break marks and a shared
+    y-label."""
+    fig, (ax_hi, ax_lo) = plt.subplots(2, 1, sharex=True, figsize=figsize,
+                                       gridspec_kw={"height_ratios": [1, 3], "hspace": 0.08})
+    draw(ax_hi); draw(ax_lo)
+    ax_hi.set_ylim(*hi); ax_lo.set_ylim(*lo)
     ax_hi.spines["bottom"].set_visible(False); ax_lo.spines["top"].set_visible(False)
     ax_hi.tick_params(bottom=False)
     d = 0.012
@@ -556,11 +671,8 @@ def plot_mae(results, out_png, title_tag=""):
     kw.update(transform=ax_lo.transAxes)
     ax_lo.plot((-d, +d), (1 - d * 3, 1 + d * 3), **kw)
     ax_lo.plot((1 - d, 1 + d), (1 - d * 3, 1 + d * 3), **kw)
-
-    ax_lo.set_xticks(x); ax_lo.set_xticklabels(labels)
-    ax_hi.set_title(title); ax_hi.legend(fontsize=8, loc="upper left")
     fig.supylabel(ylabel, fontsize=10)
-    fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
+    return fig, ax_hi, ax_lo
 
 
 def _panel_rows(results, key, top_n):
@@ -722,20 +834,8 @@ def _plot_ablation_series(series, out_png, title, xlabel, ylabel):
 
     lo = (0, rest * 1.15)
     hi = (biggest * 0.95, biggest * 1.04)
-    fig, (ax_hi, ax_lo) = plt.subplots(2, 1, sharex=True, figsize=(8, 5.4),
-                                       gridspec_kw={"height_ratios": [1, 3], "hspace": 0.08})
-    draw(ax_hi); draw(ax_lo)
-    ax_hi.set_ylim(*hi); ax_lo.set_ylim(*lo)
-    ax_hi.spines["bottom"].set_visible(False); ax_lo.spines["top"].set_visible(False)
-    ax_hi.tick_params(bottom=False)
-    d = 0.012
-    kw = dict(transform=ax_hi.transAxes, color="k", clip_on=False, lw=1)
-    ax_hi.plot((-d, +d), (-d, +d), **kw); ax_hi.plot((1 - d, 1 + d), (-d, +d), **kw)
-    kw.update(transform=ax_lo.transAxes)
-    ax_lo.plot((-d, +d), (1 - d * 3, 1 + d * 3), **kw)
-    ax_lo.plot((1 - d, 1 + d), (1 - d * 3, 1 + d * 3), **kw)
+    fig, ax_hi, ax_lo = _broken_axes((8, 5.4), hi, lo, draw, ylabel)
     ax_lo.set_xlabel(xlabel); ax_hi.set_title(title); ax_hi.legend(fontsize=9)
-    fig.supylabel(ylabel, fontsize=10)
     fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
     return "broken"
 
@@ -744,6 +844,37 @@ def _plot_ablation_series(series, out_png, title, xlabel, ylabel):
 # 1×2 precision-recall + 1×3 confusion, on the pooled 5-fold OOF probabilities. Regimes are
 # overlaid (PR) or paneled (confusion) and read straight from the dir_oof npz / results.json, so
 # they regenerate in --render-only.
+
+
+def _plot_one_vs_rest(oof, out_png, suptitle, xlabel, ylabel, legend_loc, draw_curve, chance_diagonal=False):
+    """Draws one-vs-rest curves for TOO_LONG and TOO_SHORT side by side, regimes overlaid.
+
+    Args:
+        oof: Dict of ``<genotyping_regime>__{dir_code,p_ok,p_long,p_short}`` arrays (the dir_oof npz).
+        out_png: Output path.
+        suptitle: Figure title.
+        xlabel, ylabel: Axis labels.
+        legend_loc: Matplotlib legend location.
+        draw_curve: ``draw_curve(ax, y, p, r)`` draws regime ``r``'s curve for 0/1 labels ``y`` and scores ``p``,
+            skipping labels it can't draw a curve for.
+        chance_diagonal: Whether to draw the dashed y = x chance line under the curves.
+    """
+    panels = (("TOO_LONG", "p_long", features.TOO_LONG), ("TOO_SHORT", "p_short", features.TOO_SHORT))
+    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__dir_code" % r) in oof]
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.4))
+    for ax, (cname, pkey, code) in zip(axes, panels):
+        if chance_diagonal:
+            ax.plot([0, 1], [0, 1], ls="--", color="k", lw=1, alpha=0.6)
+        for r in regs:
+            draw_curve(ax, (np.asarray(oof["%s__dir_code" % r], dtype=int) == code).astype(int),
+                       np.asarray(oof["%s__%s" % (r, pkey)], dtype=float), r)
+        ax.set_xlim(-0.02, 1.02); ax.set_ylim(-0.02, 1.02)
+        ax.set_xlabel(xlabel); ax.set_title("%s vs rest" % cname)
+        ax.grid(alpha=0.3); ax.legend(fontsize=8, loc=legend_loc)
+    axes[0].set_ylabel(ylabel)
+    fig.suptitle(suptitle, fontsize=13, weight="bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
 
 
 def plot_pr(oof, out_png, title_tag="non-homopolymer"):
@@ -759,27 +890,15 @@ def plot_pr(oof, out_png, title_tag="non-homopolymer"):
         out_png: Output path.
         title_tag: Loci-set label for the suptitle.
     """
-    panels = (("TOO_LONG", "p_long", features.TOO_LONG), ("TOO_SHORT", "p_short", features.TOO_SHORT))
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__dir_code" % r) in oof]
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5.4))
-    for ax, (cname, pkey, code) in zip(axes, panels):
-        for r in regs:
-            y = (np.asarray(oof["%s__dir_code" % r], dtype=int) == code).astype(int)
-            p = np.asarray(oof["%s__%s" % (r, pkey)], dtype=float)
-            if y.sum() == 0:
-                continue
-            prec, rec, _ = precision_recall_curve(y, p)
-            ax.plot(rec, prec, color=REGIME_COLORS[r], lw=1.6, label="%s (AP=%.3f, base=%.3f)"
-                    % (features.GENOTYPING_REGIME_DISPLAY[r], average_precision_score(y, p), y.mean()))
-            ax.axhline(y.mean(), color=REGIME_COLORS[r], lw=0.9, ls=":", alpha=0.6)
-        ax.set_xlim(-0.02, 1.02); ax.set_ylim(-0.02, 1.02)
-        ax.set_xlabel("recall"); ax.set_title("%s vs rest" % cname)
-        ax.grid(alpha=0.3); ax.legend(fontsize=8, loc="upper right")
-    axes[0].set_ylabel("precision")
-    fig.suptitle("PR-ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
-                 % title_tag, fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
+    def draw_curve(ax, y, p, r):
+        if y.sum() == 0:
+            return
+        prec, rec, _ = precision_recall_curve(y, p)
+        ax.plot(rec, prec, color=REGIME_COLORS[r], lw=1.6, label="%s (AP=%.3f, base=%.3f)"
+                % (features.GENOTYPING_REGIME_DISPLAY[r], average_precision_score(y, p), y.mean()))
+        ax.axhline(y.mean(), color=REGIME_COLORS[r], lw=0.9, ls=":", alpha=0.6)
+    _plot_one_vs_rest(oof, out_png, "PR-ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
+                      % title_tag, "recall", "precision", "upper right", draw_curve)
 
 
 def plot_roc(oof, out_png, title_tag="non-homopolymer"):
@@ -793,34 +912,18 @@ def plot_roc(oof, out_png, title_tag="non-homopolymer"):
         out_png: Output path.
         title_tag: Loci-set label for the suptitle.
     """
-    panels = (("TOO_LONG", "p_long", features.TOO_LONG), ("TOO_SHORT", "p_short", features.TOO_SHORT))
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__dir_code" % r) in oof]
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5.4))
-    for ax, (cname, pkey, code) in zip(axes, panels):
-        ax.plot([0, 1], [0, 1], ls="--", color="k", lw=1, alpha=0.6)
-        for r in regs:
-            y = (np.asarray(oof["%s__dir_code" % r], dtype=int) == code).astype(int)
-            p = np.asarray(oof["%s__%s" % (r, pkey)], dtype=float)
-            if y.sum() == 0 or y.sum() == y.size:
-                continue
-            fpr, tpr, _ = roc_curve(y, p)
-            ax.plot(fpr, tpr, color=REGIME_COLORS[r], lw=1.6, label="%s (AUC=%.3f)"
-                    % (features.GENOTYPING_REGIME_DISPLAY[r], roc_auc_score(y, p)))
-        ax.set_xlim(-0.02, 1.02); ax.set_ylim(-0.02, 1.02)
-        ax.set_xlabel("false positive rate"); ax.set_title("%s vs rest" % cname)
-        ax.grid(alpha=0.3); ax.legend(fontsize=8, loc="lower right")
-    axes[0].set_ylabel("true positive rate")
-    fig.suptitle("ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
-                 % title_tag, fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=150, bbox_inches="tight"); plt.close(fig)
+    def draw_curve(ax, y, p, r):
+        if y.sum() == 0 or y.sum() == y.size:
+            return
+        fpr, tpr, _ = roc_curve(y, p)
+        ax.plot(fpr, tpr, color=REGIME_COLORS[r], lw=1.6, label="%s (AUC=%.3f)"
+                % (features.GENOTYPING_REGIME_DISPLAY[r], roc_auc_score(y, p)))
+    _plot_one_vs_rest(oof, out_png, "ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
+                      % title_tag, "false positive rate", "true positive rate", "lower right", draw_curve,
+                      chance_diagonal=True)
 
 
-# Signed call-error bins for the prob-vs-delta violins: delta = round(eh) - round(true).
-# The 27 bins of the truth-vs-reference figure (mirrors original/size_bins.py); searchsorted on the
-# inclusive upper edges (len 26) maps delta -> bin index 0..26 (bin 13 = the no-change "0" bin).
-_DELTA_UPPER_EDGES = np.array([-31, -26, -21, -19, -17, -15, -13, -11, -9, -7, -5, -3, -1, 0,
-                               2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 25, 30], dtype=float)
+# Short x-axis labels for the 27 signed call-error bins of accuracy_by_size.xbin (bin 13 = the no-change "0" bin).
 _DELTA_BIN_LABELS = ("≤-31", "-30:-26", "-25:-21", "-20:-19", "-18:-17", "-16:-15", "-14:-13",
                      "-12:-11", "-10:-9", "-8:-7", "-6:-5", "-4:-3", "-2:-1", "0", "1:2", "3:4",
                      "5:6", "7:8", "9:10", "11:12", "13:14", "15:16", "17:18", "19:20", "21:25",
@@ -851,7 +954,7 @@ def plot_prob_violins(oof, out_png, title_tag="non-homopolymer"):
                              sharex="col", sharey=True, squeeze=False)
     for ci, r in enumerate(regs):
         delta = np.asarray(oof["%s__delta" % r], dtype=float)
-        bin_idx = np.searchsorted(_DELTA_UPPER_EDGES, delta, side="left")
+        bin_idx = ABS.xbin(delta)
         bin_idx[~np.isfinite(delta)] = -1  # keep NaN deltas out of the extreme-expansion bin
         counts = [int((bin_idx == b).sum()) for b in range(nb)]  # true (pre-cap) alleles per delta bin
         for ri, (pname, pkey) in enumerate(_PROB_ROWS):
@@ -1019,6 +1122,23 @@ def _violins_skipping_empty_bins(ax, data, colors, alpha, widths=0.85, showextre
     return vp
 
 
+def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fontsize, label_rotation, header):
+    """Draws one genotyping regime's panel of error-reduction violins, one per array in ``data``.
+
+    Adds the zero line, a 1-99th-percentile y-limit (``_violin_ylim``), ``labels`` as the x ticks, the per-violin
+    allele counts (``_violin_counts``, with its caption when ``header``), the regime as title and the y-axis label.
+    """
+    _violins_skipping_empty_bins(ax, data, colors, alpha)
+    ax.axhline(0, color="k", lw=0.9, ls="--")
+    _violin_ylim(ax, data)
+    ax.set_xticks(np.arange(1, len(data) + 1))
+    ax.set_xticklabels(labels, fontsize=label_fontsize, rotation=label_rotation)
+    _violin_counts(ax, [int(d.size) for d in data], header=header)
+    ax.set_title(features.GENOTYPING_REGIME_DISPLAY[regime], pad=_VIOLIN_COUNT_PAD)
+    ax.set_ylabel(_REDUCTION_LABEL)
+    ax.grid(axis="y", alpha=0.3)
+
+
 def plot_violins(violin, out_png, thresholds=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
                  pfx="", title_tag="non-homopolymer", dataset_label="held-out HPRC"):
     """Violins of the per-allele signed error reduction, one panel per genotyping regime.
@@ -1037,17 +1157,9 @@ def plot_violins(violin, out_png, thresholds=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3,
     for ax, r in zip(axes, regs):
         red = np.asarray(violin["%s__%sred" % (r, pfx)], dtype=float)
         pok = np.asarray(violin["%s__%spok" % (r, pfx)], dtype=float)
-        data = [red[pok < t] for t in thresholds] + [red[pok >= 0.5]]
-        counts = [int(d.size) for d in data]
-        _violin_ylim(ax, data)
-        _violins_skipping_empty_bins(ax, data, ["#4c72b0"] * len(thresholds) + ["#dd8452"], 0.65)
-        ax.axhline(0, color="k", lw=0.9, ls="--")
-        ax.set_xticks(np.arange(1, len(data) + 1))
-        ax.set_xticklabels(["pOk<%g" % t for t in thresholds] + ["pOk≥0.5"], fontsize=8, rotation=45)
-        _violin_counts(ax, counts, header=(ax is axes[0]))
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r], pad=_VIOLIN_COUNT_PAD)
-        ax.set_ylabel(_REDUCTION_LABEL)
-        ax.grid(axis="y", alpha=0.3)
+        _reduction_violin_panel(ax, r, [red[pok < t] for t in thresholds] + [red[pok >= 0.5]],
+                                ["#4c72b0"] * len(thresholds) + ["#dd8452"], 0.65,
+                                ["pOk<%g" % t for t in thresholds] + ["pOk≥0.5"], 8, 45, header=(ax is axes[0]))
     fig.suptitle("Per-allele error reduction from LCF correction (%s), by pOk stratum — %s"
                  % (dataset_label, title_tag), fontsize=13, weight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
@@ -1150,20 +1262,8 @@ def plot_violins_motif(violin, out_png, dataset_label="held-out HPRC"):
         pok = np.asarray(violin["%s__mpok" % r], dtype=float)
         mbin = _motif_bin(violin["%s__motif" % r])
         gate = pok < 0.5
-        data = [red[gate & (mbin == b)] for b in range(len(_MOTIF_BIN_LABELS))]
-        counts = [int(d.size) for d in data]
-        nonempty = [d for d in data if d.size]
-        _violins_skipping_empty_bins(ax, data, _MOTIF_BIN_COLORS, 0.65)
-        ax.axhline(0, color="k", lw=0.9, ls="--")
-        if nonempty:
-            lo, hi = np.percentile(np.concatenate(nonempty), [1, 99]); pad = max(0.5, 0.1 * (hi - lo))
-            ax.set_ylim(lo - pad, hi + pad)
-        ax.set_xticks(np.arange(1, len(data) + 1))
-        ax.set_xticklabels(_MOTIF_BIN_LABELS, fontsize=7)
-        _violin_counts(ax, counts, header=(ax is axes[0][0]))
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r], pad=_VIOLIN_COUNT_PAD)
-        ax.set_ylabel(_REDUCTION_LABEL)
-        ax.grid(axis="y", alpha=0.3)
+        _reduction_violin_panel(ax, r, [red[gate & (mbin == b)] for b in range(len(_MOTIF_BIN_LABELS))],
+                                _MOTIF_BIN_COLORS, 0.65, _MOTIF_BIN_LABELS, 7, 0, header=(ax is axes[0][0]))
     fig.suptitle("Per-allele error reduction at the pOk < 0.5 threshold, by motif size (%s)" % dataset_label,
                  fontsize=13, weight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
@@ -1189,31 +1289,32 @@ def plot_violins_pdiff(violin, out_png, pfx="", title_tag="non-homopolymer", dat
     ``pfx`` selects the per-allele arrays: ``""`` -> non-homopolymer ``{r}__red`` + ``{r}__pdiff``,
     ``"h"`` -> homopolymer-only ``{r}__hred`` + ``{r}__hpdiff``. ``title_tag`` labels the suptitle;
     ``dataset_label`` names the dataset.
+
+    The leans are differences of probabilities rounded to 3 decimals, so they are rounded to 3 decimals again
+    before binning: float subtraction would otherwise put a lean on a bin edge (e.g. 0.3 - 0.2 =
+    0.09999999999999998) into the bin below it.
     """
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%spdiff" % (r, pfx)) in violin]
-    nb = len(_PDIFF_BIN_LABELS)
+    _plot_binned_reduction_violins(
+        {k: np.round(np.asarray(v, dtype=float), 3) if k.endswith("pdiff") else v for k, v in violin.items()},
+        out_png, "pdiff", _PDIFF_BIN_EDGES[1:-1], _PDIFF_BIN_LABELS, 6,
+        "Per-allele error reduction from LCF correction (%s), by direction lean (pTooLong − pTooShort) — %s"
+        % (dataset_label, title_tag), pfx)
+
+
+def _plot_binned_reduction_violins(violin, out_png, key, interior_edges, labels, label_fontsize, title, pfx):
+    """Draws ``plot_violins_pdiff`` / ``plot_violins_lcf_bins``: one panel per genotyping regime holding one
+    violin of ``{r}__{pfx}red`` per bin of ``{r}__{pfx}{key}`` (``np.digitize`` on ``interior_edges``)."""
+    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%s%s" % (r, pfx, key)) in violin]
+    nb = len(labels)
     colors = plt.cm.coolwarm(np.linspace(0, 1, nb))
     fig, axes = plt.subplots(1, len(regs), figsize=(6.0 * len(regs), 5.8), squeeze=False)
     for ax, r in zip(axes[0], regs):
         red = np.asarray(violin["%s__%sred" % (r, pfx)], dtype=float)
-        pdiff = np.asarray(violin["%s__%spdiff" % (r, pfx)], dtype=float)
-        bin_idx = np.clip(np.digitize(pdiff, _PDIFF_BIN_EDGES[1:-1]), 0, nb - 1)
-        data = [red[bin_idx == b] for b in range(nb)]
-        counts = [int(d.size) for d in data]
-        nonempty = [d for d in data if d.size]
-        _violins_skipping_empty_bins(ax, data, colors, 0.7)
-        ax.axhline(0, color="k", lw=0.9, ls="--")
-        if nonempty:
-            lo, hi = np.percentile(np.concatenate(nonempty), [1, 99]); pad = max(0.5, 0.1 * (hi - lo))
-            ax.set_ylim(lo - pad, hi + pad)
-        ax.set_xticks(np.arange(1, nb + 1))
-        ax.set_xticklabels(_PDIFF_BIN_LABELS, fontsize=6, rotation=90)
-        _violin_counts(ax, counts, header=(ax is axes[0][0]))
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r], pad=_VIOLIN_COUNT_PAD)
-        ax.set_ylabel(_REDUCTION_LABEL)
-        ax.grid(axis="y", alpha=0.3)
-    fig.suptitle("Per-allele error reduction from LCF correction (%s), by direction lean "
-                 "(pTooLong − pTooShort) — %s" % (dataset_label, title_tag), fontsize=13, weight="bold")
+        bin_idx = np.clip(np.digitize(np.asarray(violin["%s__%s%s" % (r, pfx, key)], dtype=float), interior_edges),
+                          0, nb - 1)
+        _reduction_violin_panel(ax, r, [red[bin_idx == b] for b in range(nb)], colors, 0.7, labels, label_fontsize,
+                                90, header=(ax is axes[0][0]))
+    fig.suptitle(title, fontsize=13, weight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
 
@@ -1240,32 +1341,10 @@ def plot_violins_lcf_bins(violin, out_png, pfx="", title_tag="non-homopolymer",
     ``"h"`` -> homopolymer-only ``{r}__hred`` + ``{r}__hlcf``. ``title_tag`` labels the suptitle;
     ``dataset_label`` names the dataset.
     """
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%slcf" % (r, pfx)) in violin]
-    nb = len(_LCF_STRATA_LABELS)
-    colors = plt.cm.coolwarm(np.linspace(0, 1, nb))
-    fig, axes = plt.subplots(1, len(regs), figsize=(6.0 * len(regs), 5.8), squeeze=False)
-    for ax, r in zip(axes[0], regs):
-        red = np.asarray(violin["%s__%sred" % (r, pfx)], dtype=float)
-        lcf = np.asarray(violin["%s__%slcf" % (r, pfx)], dtype=float)
-        bin_idx = np.clip(np.digitize(lcf, _LCF_STRATA_EDGES), 0, nb - 1)
-        data = [red[bin_idx == b] for b in range(nb)]
-        counts = [int(d.size) for d in data]
-        nonempty = [d for d in data if d.size]
-        _violins_skipping_empty_bins(ax, data, colors, 0.7)
-        ax.axhline(0, color="k", lw=0.9, ls="--")
-        if nonempty:
-            lo, hi = np.percentile(np.concatenate(nonempty), [1, 99]); pad = max(0.5, 0.1 * (hi - lo))
-            ax.set_ylim(lo - pad, hi + pad)
-        ax.set_xticks(np.arange(1, nb + 1))
-        ax.set_xticklabels(_LCF_STRATA_LABELS, fontsize=7, rotation=90)
-        _violin_counts(ax, counts, header=(ax is axes[0][0]))
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r], pad=_VIOLIN_COUNT_PAD)
-        ax.set_ylabel(_REDUCTION_LABEL)
-        ax.grid(axis="y", alpha=0.3)
-    fig.suptitle("Per-allele error reduction from LCF correction (%s), by predicted LCF "
-                 "(corrected = round(eh/LCF)) — %s" % (dataset_label, title_tag), fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
+    _plot_binned_reduction_violins(
+        violin, out_png, "lcf", _LCF_STRATA_EDGES, _LCF_STRATA_LABELS, 7,
+        "Per-allele error reduction from LCF correction (%s), by predicted LCF (corrected = round(eh/LCF)) — %s"
+        % (dataset_label, title_tag), pfx)
 
 
 # --- HTML -----------------------------------------------------------------
@@ -1304,28 +1383,18 @@ def _img(path, palette=None):
 
 
 def _img_toggle(excluded_png, homopolymer_png, gid):
-    """A 'Homopolymers: [Excluded | Only Homopolymers]' pill toggle showing one plot at a time.
+    """A 'Homopolymers: [Excluded | Only Homopolymers]' pill switcher (``_pills``) showing one plot at a time.
 
-    Pure CSS (radio + sibling selectors; no JS), so it works in a saved standalone file. ``gid`` must be
-    unique per page (it names the radio group + element ids). Falls back to the excluded image alone when
-    ``homopolymer_png`` is missing (e.g. the homopolymer benchmark has not been run yet), and to an empty
+    ``gid`` must be unique per page (it names the radio group + element ids). Falls back to the excluded image
+    alone when ``homopolymer_png`` is missing (e.g. the homopolymer benchmark has not been run yet), and to an empty
     string when even ``excluded_png`` is missing (e.g. ``--render-text-only`` with no cached PNG yet).
     """
     if not excluded_png:
         return ""
     if not homopolymer_png:
         return _img(excluded_png)
-    return (
-        "<div class='htgroup'>"
-        "<span class='htlabel'>Homopolymers:</span>"
-        "<input type='radio' class='htr htr-ex' id='%s-ex' name='%s' checked>"
-        "<label class='pillseg' for='%s-ex'>Excluded</label>"
-        "<input type='radio' class='htr htr-ho' id='%s-ho' name='%s'>"
-        "<label class='pillseg' for='%s-ho'>Only Homopolymers</label>"
-        "<div class='htpanel htpanel-ex'>%s</div>"
-        "<div class='htpanel htpanel-ho'>%s</div>"
-        "</div>"
-    ) % (gid, gid, gid, gid, gid, gid, _img(excluded_png), _img(homopolymer_png))
+    return _pills(gid, [("homo", "Homopolymers", [("ex", "Excluded"), ("ho", "Only Homopolymers")])],
+                  {("ex",): _img(excluded_png), ("ho",): _img(homopolymer_png)})
 
 
 def _feature_glossary(results):
@@ -1364,15 +1433,15 @@ def _eh_output_glossary():
 # The per-allele quantities each regime model predicts: (output, head, meaning, range, use).
 # The tolerance tiers below restate features.tol_repeats, which defines OK / TOO_LONG / TOO_SHORT.
 _MODEL_OUTPUTS = (
-    ("pOk", "direction predictor (3-class classifier + per-class isotonic calibration)",
+    ("pOk", "direction predictor (calibrated 3-class classifier)",
      "probability that the EH call is correct, i.e. within a tolerance of the true allele size that "
      "depends on the true allele's length: exact (0 repeats) under 50 bp, 1 repeat for 50&ndash;120 bp, "
      "2 for 121&ndash;269 bp, 4 for 270&ndash;599 bp, 8 at 600 bp or more",
      "0&ndash;1"),
-    ("pTooLong", "direction predictor (3-class classifier + per-class isotonic calibration)",
+    ("pTooLong", "direction predictor (calibrated 3-class classifier)",
      "probability that EH called the allele longer than its true size by more than the pOk tolerance",
      "0&ndash;1"),
-    ("pTooShort", "direction predictor (3-class classifier + per-class isotonic calibration)",
+    ("pTooShort", "direction predictor (calibrated 3-class classifier)",
      "probability that EH called the allele shorter than its true size by more than the pOk tolerance",
      "0&ndash;1"),
     ("LCF", "length predictor (regression)",
@@ -1393,21 +1462,19 @@ def _model_outputs_table():
     return "<table>%s</table>" % "".join(rows)
 
 
-def _holdout_results(holdout):
-    """Builds a plot_mae-compatible results list from the 43-sample benchmark JSON."""
-    gr = holdout["genotyping_regimes"]
-    return [{"genotyping_regime": r,
-             "gated": {"mae_raw": gr[r]["mae_raw"], "mae_gated": gr[r]["mae_gated"]}}
-            for r in features.GENOTYPING_REGIMES if gr[r].get("n")]
+def _holdout_results(holdout, homopolymer=False):
+    """Builds a plot_mae-compatible results list from the held-out evaluation (eval_<key>.json).
 
-
-def _holdout_homopolymer_results(holdout):
-    """plot_mae-compatible list from the homopolymer-only sub-summary of the 43-sample benchmark."""
+    Args:
+        holdout: The held-out evaluation.
+        homopolymer: Whether to read each regime's homopolymer-only sub-summary instead of its
+            (non-homopolymer) top-level numbers.
+    """
     gr = holdout["genotyping_regimes"]
-    return [{"genotyping_regime": r,
-             "gated": {"mae_raw": gr[r]["homopolymer"]["mae_raw"],
-                       "mae_gated": gr[r]["homopolymer"]["mae_gated"]}}
-            for r in features.GENOTYPING_REGIMES if gr[r].get("homopolymer", {}).get("n")]
+    def _m(r):
+        return gr[r].get("homopolymer", {}) if homopolymer else gr[r]
+    return [{"genotyping_regime": r, "gated": {"mae_raw": _m(r)["mae_raw"], "mae_gated": _m(r)["mae_gated"]}}
+            for r in features.GENOTYPING_REGIMES if _m(r).get("n")]
 
 
 def _holdout_table(holdout):
@@ -1430,10 +1497,10 @@ def _holdout_table(holdout):
 # The held-out panel comes first (the default pill): it is the only dataset absent from training. Its
 # label gets the sample count of the artifact actually loaded (build_dataset_sections), not of
 # heldout.SAMPLES, since a partial build scores fewer samples.
+# The key under which report.py records, in each dataset's eval and stacked JSON, the input tree they were made from.
+EVAL_TREE_KEY = "eval_tree"
 DATASETS = [("heldout_hprc", "held-out HPRC"),
-            ("hg002_genome", "HG002 genome (31x, a training sample)"),
-            # ("hg002_exome", "HG002 exome (3x)"),  # disabled: input parquet unavailable, can't refresh
-            ]
+            ("hg002_genome", "HG002 genome (31x, a training sample)")]
 
 
 def _pills(gid, dims, contents):
@@ -1495,15 +1562,43 @@ def _stacked_has_every_pill_option(sd):
                for kk, _, _ in ABS.POK_VARIANTS)
 
 
+def _heldout_eval_tree_note(artifacts, heldout_eval_data_dir=""):
+    """Returns the note naming the evaluation tree the held-out artifacts were made from.
+
+    The tree is the one recorded in the artifacts (``EVAL_TREE_KEY``, written by
+    ``_maybe_regenerate_dataset_artifacts``), not the command line's, because a re-render reads cached
+    artifacts that another tree may have produced. Artifacts that predate the record are reported as of
+    unknown provenance, and a recorded tree other than ``heldout_eval_data_dir`` (when given) is warned
+    about.
+
+    Args:
+        artifacts: the held-out ``eval_heldout_hprc.json`` / ``stacked_heldout_hprc.json`` dicts present.
+        heldout_eval_data_dir: ``report.py --heldout-eval-data-dir``, or empty.
+    """
+    trees = sorted({a.get(EVAL_TREE_KEY) or "" for a in artifacts})
+    if heldout_eval_data_dir and trees != [os.path.realpath(heldout_eval_data_dir)]:
+        print("  WARNING: the held-out artifacts were made from %s, not --heldout-eval-data-dir %s"
+              % (" and ".join(t or "an unrecorded evaluation tree" for t in trees), heldout_eval_data_dir),
+              flush=True)
+    if "" in trees:
+        return ("<p class='note'>The held-out HPRC artifacts do not record which evaluation tree (one per "
+                "ExpansionHunter extraction and truth version) they were made from, so their provenance is "
+                "unknown; regenerate them with <code>report.py</code> to record it.</p>")
+    # Folder names only, never absolute paths: the report is a shareable artifact.
+    return ("<p class='note'>The held-out HPRC alleles were read from the %s evaluation tree; one such tree "
+            "is built per ExpansionHunter extraction and truth version.</p>"
+            % " and ".join("<code>%s</code>" % html.escape(os.path.basename(t)) for t in trees))
+
+
 def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval_data_dir=""):
     """Renders the per-dataset evaluation + accuracy-by-size plots and returns the report HTML.
 
     When ``regenerate`` is False (``report.py --render-text-only``) the PNGs are not re-plotted; the
     existing on-disk PNGs are embedded as-is and any that are missing are skipped.
 
-    ``heldout_eval_data_dir`` is named in the section's note, by folder name only, so the report says
-    which of the side-by-side held-out evaluation trees (one per ExpansionHunter extraction and truth
-    version) supplied the held-out alleles. Empty leaves the sentence out.
+    The section's note names, by folder name only, the held-out evaluation tree (one per ExpansionHunter
+    extraction and truth version) recorded in the held-out artifacts (``_heldout_eval_tree_note``);
+    ``heldout_eval_data_dir`` is only compared against it.
 
     Every plot carries a <b>Dataset</b> pill (the held-out HPRC samples, counted from the loaded
     artifact, / HG002 genome 31x) and the <b>Homopolymers</b> pill; the accuracy-by-size stacked-bar additionally gets an
@@ -1572,8 +1667,9 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                 "" if not eval_caps else
                 " The accuracy table and the MAE, help-vs-hurt and error-reduction charts score a seeded "
                 "random sample of at most %s alleles per sample (homopolymers included, split out "
-                "afterwards), and the error-reduction violins keep an evenly spaced subset of at most %s "
-                "of those per sample and allele size bucket, so their counts can be smaller than the "
+                "afterwards), and the error-reduction violins keep a seeded uniform random subset (without "
+                "replacement) of at most %s of those per sample, genotyping regime and motif stratum "
+                "(homopolymer or not), so their counts can be smaller than the "
                 "table's; the accuracy-by-size charts use a separate, larger seeded sample of whole loci "
                 "holding at most %s alleles per sample that ExpansionHunter scores (one per homozygous "
                 "call; the cap report.py regenerates them with), and count both copies of each "
@@ -1583,13 +1679,9 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                    format(gen_datasets.CORRECTED_CAP_DEFAULT, ",")),
                 "" if not stale else " Skipped because they are out of date: %s."
                 % html.escape(", ".join(sorted(set(stale)))))]
-    if heldout_eval_data_dir and any(k == "heldout_hprc" for k, _ in present):
-        # Folder name only, never the absolute path: the report is a shareable artifact.
-        parts.append("<p class='note'>The held-out HPRC alleles were read from the "
-                     "<code>%s</code> evaluation tree; one such tree is built per ExpansionHunter "
-                     "extraction and truth version, and this is the one this run was pointed at "
-                     "(<code>report.py --heldout-eval-data-dir</code>).</p>"
-                     % html.escape(os.path.basename(os.path.normpath(heldout_eval_data_dir))))
+    if any(k == "heldout_hprc" for k, _ in present):
+        parts.append(_heldout_eval_tree_note(
+            [store["heldout_hprc"] for store in (evals, stacked) if "heldout_hprc" in store], heldout_eval_data_dir))
 
     # --- accuracy by true allele size (str-truth-set-v2 stacked-bar replica) ---
     abs_imgs = {}
@@ -1609,10 +1701,7 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                         png = P("ds_abs_%s_%s_%s_%s_%s.png" % (key, hk, vkey, pkey, kkey))
                         try:
                             if regenerate:
-                                # Append the per-dataset no-call caveat (set only for datasets whose
-                                # parquet lacks no-call rows, e.g. the legacy exome one) to the title.
-                                ABS.plot_accuracy_by_size(data, png, sd["tool_label"],
-                                                          sd["coverage_label"] + sd.get("no_call_note", ""),
+                                ABS.plot_accuracy_by_size(data, png, sd["tool_label"], sd["coverage_label"],
                                                           hdesc, vnote)
                             abs_imgs[(key, hk, vkey, pkey, kkey)] = _img(png, palette=abs_palette)
                         except Exception as e:
@@ -1640,7 +1729,9 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                    abs_imgs),
             "<p class='note'>Each allele is colored by how the "
             "ExpansionHunter call compares to its true size (<b>Same</b> = within &plusmn;1 repeat, "
-            "widened to &plusmn;2 / &plusmn;3 / &plusmn;4 for calls longer than 120 / 240 / 360 repeats; "
+            "widened to &plusmn;2 / &plusmn;3 / &plusmn;4 for calls longer than 120 / 240 / 360 repeats, "
+            "unless it is a reference call at a non-reference truth or in the wrong direction, which take "
+            "those categories instead and are not counted as <b>Same</b> in the title; "
             "blue = under-call, orange = over-call, cyan = wrong direction, plus "
             "No&nbsp;Call / Hom&nbsp;Ref / Het&nbsp;Ref); the x-axis is true allele size minus the "
             "reference. Left panel = allele counts, right panel = fractions. <b>Same</b> is not the "
@@ -1662,15 +1753,15 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
             "pOk Filter at All, switching the correction changes only the calls. With a pOk threshold, "
             "each corrected call keeps its own <code>pOk</code> after the calls are re-paired with the true "
             "alleles by size, so which true alleles fall below the threshold can shift slightly between "
-            "corrections. A dataset whose parquet lacks "
-            "no-call rows notes so in its panel title.)</p>"]
+            "corrections.)</p>"]
 
     # --- per-dataset held-out accuracy table ---
     etab = {(k,): _holdout_table(evals[k]) for k, _ in present if k in evals}
-    parts += ["<h3>Accuracy table, non-homopolymer loci (raw EH vs pOk&lt;0.5-gated LCF)</h3>",
-              _pills("etab", [_ds_dim_for(etab, present)], etab),
-              "<p class='note'>Homopolymer (1 bp motif) alleles are left out of this table; the charts below "
-              "show them under their <b>Homopolymers</b> pill.</p>"]
+    if etab:
+        parts += ["<h3>Accuracy table, non-homopolymer loci (raw EH vs pOk&lt;0.5-gated LCF)</h3>",
+                  _pills("etab", [_ds_dim_for(etab, present)], etab),
+                  "<p class='note'>Homopolymer (1 bp motif) alleles are left out of this table; the charts below "
+                  "show them under their <b>Homopolymers</b> pill.</p>"]
 
     def homo_family(gid, h3, prefix, render, desc, datasets_with):
         imgs = {}
@@ -1689,13 +1780,14 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                     print("  [%s] %s/%s skipped: %s" % (key, prefix, hk, e), flush=True)
             if "nh" in pngs:
                 imgs[(key, "nh")] = _img(pngs["nh"])
-                imgs[(key, "ho")] = _img(pngs.get("ho", pngs["nh"]))
+                if "ho" in pngs:
+                    imgs[(key, "ho")] = _img(pngs["ho"])
         return ["<h3>%s</h3>" % h3, _pills(gid, [_ds_dim_for(imgs, present), homo_dim], imgs), desc] if imgs else []
 
     parts += homo_family(
         "dmae", "Mean absolute error: raw EH vs gated-LCF", "mae",
         lambda k, png, pfx, tag, label: plot_mae(
-            _holdout_homopolymer_results(evals[k]) if pfx == "h" else _holdout_results(evals[k]), png,
+            _holdout_results(evals[k], homopolymer=(pfx == "h")), png,
             title_tag="%s, %s" % (label, tag)),
         "<p class='note'>Raw-EH MAE vs the MAE after applying the LCF only where <code>pOk&lt;0.5</code>, "
         "per allele size bucket (repeat units).</p>", [k for k, _ in present if k in evals])
@@ -1785,8 +1877,13 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
                 confusion_homopolymer_png=None, prob_violins_homopolymer_png=None,
                 dir_importance_png=None, dir_importance_homopolymer_png=None,
                 dir_ablation_png=None, dir_ablation_homopolymer_png=None,
-                stale_contract_html="", ablation_axis="single", dataset_sections_html=""):
-    """Writes the standalone HTML report embedding every plot + metric table."""
+                stale_contract_html="", ablation_axis="single", dataset_sections_html="",
+                spiked_training_samples=False):
+    """Writes the standalone HTML report embedding every plot + metric table.
+
+    ``spiked_training_samples`` says whether the training folder holds spiked samples
+    (``dataset.holds_spiked_samples``), which the training-data description then covers.
+    """
     css = ("body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:40px;"
            "color:#222;max-width:1180px}h1{font-size:22px}h2{font-size:17px;margin-top:34px;"
            "border-bottom:1px solid #ddd;padding-bottom:4px}table{border-collapse:collapse;"
@@ -1794,17 +1891,9 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
            "th:first-child,td:first-child{text-align:left}th{background:#f4f4f4}"
            "img{max-width:100%;height:auto}.note{color:#555;font-size:14px}code{background:#f4f4f4;"
            "padding:1px 4px;border-radius:3px}"
-           # Pure-CSS pill toggle: 'Homopolymers: [Excluded | Only Homopolymers]', one plot shown at a time.
-           ".htgroup{margin:16px 0}.htr{position:absolute;left:-9999px}"
-           ".htlabel{font-size:14px;color:#555;font-weight:600;margin-right:8px;vertical-align:middle}"
+           # Generic N-pill switcher (Dataset / Homopolymers / LCF correction).
            ".pillseg{display:inline-block;padding:4px 13px;border:1px solid #bbb;border-left:none;cursor:pointer;"
            "font-size:13px;color:#444;background:#fff;vertical-align:middle;user-select:none}"
-           ".htr-ex+label.pillseg{border-radius:14px 0 0 14px;border-left:1px solid #bbb}"
-           ".htr-ho+label.pillseg{border-radius:0 14px 14px 0}"
-           ".htr:checked+label.pillseg{background:#1457b8;color:#fff;border-color:#1457b8}"
-           ".htpanel{margin-top:8px}.htpanel-ho{display:none}"
-           ".htr-ho:checked~.htpanel-ho{display:block}.htr-ho:checked~.htpanel-ex{display:none}"
-           # Generic N-pill switcher (Dataset / Homopolymers / LCF correction).
            ".pillbox{margin:18px 0}.pilldim{display:inline-block;font-size:13px;color:#555;"
            "font-weight:600;margin:6px 10px 4px 0}.pr{position:absolute;left:-9999px}"
            ".pr+label.pillseg{border-radius:13px;border-left:1px solid #bbb;margin:0 4px 4px 0}"
@@ -1825,10 +1914,11 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
     intro_homo = (
         ""
         if homo_shown else
-        "<p class='note'><b>Homopolymer (1&nbsp;bp motif) loci are excluded</b> from the plots below; only "
-        "non-homopolymer (motif &gt; 1&nbsp;bp) loci are shown. Run <code>report.py --homopolymer-cv</code> "
-        "first to add the per-plot <b>Homopolymers: [Excluded | Only Homopolymers]</b> toggle. Homopolymers "
-        "still appear in the by-motif-size violins (<code>1bp</code> bin).</p>")
+        "<p class='note'><b>Homopolymer (1&nbsp;bp motif) loci are excluded</b> from the cross-validation "
+        "plots below; they show only non-homopolymer (motif &gt; 1&nbsp;bp) loci. Run "
+        "<code>report.py --homopolymer-cv</code> first to add the per-plot <b>Homopolymers: [Excluded | Only "
+        "Homopolymers]</b> toggle to them. The per-dataset accuracy sections cover homopolymers either way, "
+        "under their own <b>Homopolymers</b> pill.</p>")
     parts = [
         "<!doctype html><html><head><meta charset='utf-8'><title>Genotype-quality model report</title>",
         "<style>%s</style></head><body>" % css,
@@ -1837,8 +1927,12 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "<p class='note'>Model file: <code>%s</code></p>" % html.escape(os.path.basename(model_path)),
         "<h2>Model Overview</h2>",
         "<p class='note'>The model scores each ExpansionHunter (EH) allele call vs the probable true "
-        "allele size. Each called allele gets a set of 4 scores (a homozygous or hemizygous call gets one "
-        "set, shared by both copies):</p>",
+        "allele size. Each called allele gets a set of 4 scores. A hemizygous call has a single allele and so "
+        "a single set. A homozygous call also gets one set, shared by both copies, and is judged against both "
+        "truth alleles: <code>pOk</code> means the homozygous genotype is right (neither truth allele is "
+        "missed), and when one truth allele is outside tolerance (e.g. a <code>10/10</code> call on a "
+        "<code>10/50</code> truth), <code>pTooShort</code>/<code>pTooLong</code> and the LCF refer to that "
+        "failing allele:</p>",
         _model_outputs_table(),
         "<p class='note'>ExpansionHunter genotyped allele sizes are split into separate buckets, each with "
         "its own predictor. In <code>--analysis-mode optimized-streaming</code>, the <b>quick</b> bucket "
@@ -1853,6 +1947,12 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "population of loci than they were trained on.</p>",
         "<p class='note'><b>Training data:</b> %s &mdash; Illumina whole-genome sequencing, genotyped by "
         "ExpansionHunter-bw2 with <code>--analysis-mode optimized-streaming</code>.</p>" % html.escape(pool),
+        "<p class='note'><b>Simulated expansions:</b> training also uses spiked samples &mdash; training people's "
+        "reads at the known disease loci with simulated reads of an expanded allele added (and lower-coverage "
+        "copies of them), because healthy genomes have almost no alleles in the pathogenic range. Their truth is "
+        "the constructed genotype, not an assembly. Spiked rows are used only to train: cross-validation "
+        "calibration and test rows, and the held-out evaluations below, come from real samples only.</p>"
+        if spiked_training_samples else "",
         "<p class='note'><b>Truth set:</b> <code>%s</code> (TRExplorer v2.1 catalog). Per-allele true "
         "repeat counts (and repeat purity) are derived from haplotype-resolved long-read genome "
         "assemblies of the same samples (HG002, CHM1&ndash;CHM13 and the HPRC samples) aligned with "
@@ -1876,12 +1976,17 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "a model it describes the default recipe, not the "
         "model's own. It approximates rather than reproduces the exported "
         "model, which trains one model per regime on homopolymer and non-homopolymer loci together "
-        "(the cross-validation fits the two panels separately) and fits its isotonic calibration on "
+        "(the cross-validation fits the two panels separately) and fits its direction calibration "
+        "(multinomial logit, or per-class isotonic for a <code>full_nonspanning</code> head trained with "
+        "too-long / too-short balancing) on "
         "%d of its training HPRC samples, kept out of tree fitting, plus one autosome each of %s "
         "(the cross-validation calibrates on chromosomes). Each cross-validation head is also fit on "
         "fewer rows: at most <code>report.py --cv-train-cap</code> rows (400,000 in "
         "<code>train_model.sh</code>, with a fifth as many calibration rows), where the exported heads "
-        "use up to <code>train.py --train-cap</code> rows (3,000,000 in <code>train_model.sh</code>), with the "
+        "use up to <code>train.py --train-cap</code> rows (3,000,000 in <code>train_model.sh</code>; the "
+        "<code>quick</code> and <code>full_spanning</code> direction heads add up to "
+        "<code>--hom-ref-locus-direction-training-rows</code> rows at loci where the truth equals the reference, "
+        "500,000 in <code>train_model.sh</code>, so up to 3,500,000), with the "
         "same iteration counts. "
         "None of the held-out HPRC samples below is used.</p>"
         % (train.N_CALIB_INDIVIDUALS, " and ".join(train.ALWAYS_TRAIN_INDIVIDUALS)),
@@ -1894,9 +1999,9 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "<p class='note'>The model features, with their <code>full_nonspanning</code> importance rank for "
         "the LCF (length) prediction (<code>#1</code> = most important there; the direction prediction "
         "that produces <code>pOk</code> ranks them differently, see its importance panel below). These "
-        "are derived (and two engineered: "
-        "<code>ci_asymmetry</code>, <code>ci_over_eh</code>) from the ExpansionHunter output fields "
-        "above.</p>",
+        "are derived from the ExpansionHunter output fields above; %d of them (marked <i>Engineered</i>) "
+        "are computed from other features rather than read from the JSON directly.</p>"
+        % len(features.ENGINEERED_FEATURES),
         stale_contract_html,
         _feature_glossary(results),
         "<h2>Mean absolute error: raw EH allele size vs allele size after LCF correction</h2>",
@@ -1954,17 +2059,18 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         _img_toggle(importance_png, importance_homopolymer_png, "imp"),
         "<p class='note'>Each feature's <code>(#n)</code> suffix is its importance rank in the "
         "<code>full_nonspanning</code> allele size bucket; the same number is reused across all three "
-        "charts so a feature can be tracked between allele size buckets. Toggle between "
-        "<b>non-homopolymer</b> loci and <b>homopolymer</b> (1&nbsp;bp motif) loci (the homopolymer panel's "
-        "<code>#</code> ranks are set by its own homopolymer full_nonspanning order). "
-        "Bars are the rise in loss when that feature's column is shuffled, divided by the largest rise in "
+        "charts so a feature can be tracked between allele size buckets. "
+        + ("Toggle between <b>non-homopolymer</b> loci and <b>homopolymer</b> (1&nbsp;bp motif) loci (the "
+           "homopolymer panel's <code>#</code> ranks are set by its own homopolymer full_nonspanning order). "
+           if importance_homopolymer_png else "")
+        + "Bars are the rise in loss when that feature's column is shuffled, divided by the largest rise in "
         "that bucket (so each bucket's top feature is 1, and bars compare features within a bucket, not "
         "across buckets), measured on fold&nbsp;0's "
         "<b>calibration</b> chromosomes &mdash; not its test chromosomes, so that the ablation curves "
         "below, which add features in this order and score on the test chromosomes, never have their "
         "feature subsets chosen using the rows they are scored on. Those calibration chromosomes are "
-        "held out of <i>training</i> but are not untouched: the direction head's isotonic "
-        "calibrators are fit on them, so read these bars as a feature "
+        "held out of <i>training</i> but are not untouched: the direction head's calibration "
+        "is fit on them, so read these bars as a feature "
         "ranking rather than as an out-of-sample effect size. The LCF prediction is fit and applied only "
         "where the <code>pOk&lt;0.5</code> gate fires, so its bars are measured on those calibration "
         "rows only.</p>",
@@ -1994,7 +2100,7 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
             "<b>direction predictor</b> (<code>pOk</code> / <code>pTooLong</code> / "
             "<code>pTooShort</code>) instead of the LCF regressor: each feature's column is shuffled "
             "and the bar is the resulting <b>rise in log-loss</b> of the calibrated probabilities "
-            "(classifier + isotonic, exactly what ExpansionHunter emits), divided by the largest rise in "
+            "(classifier + calibration, exactly what ExpansionHunter emits), divided by the largest rise in "
             "that bucket as in the panel above. The two heads are ranked "
             "separately because they answer different questions -- a feature that pins down "
             "<i>how far off</i> a call is need not be the one that says <i>whether</i> it is off. "
@@ -2053,8 +2159,36 @@ def _maybe_regenerate_dataset_artifacts(args):
             if gen_datasets.generate(key, args.model, args.out_dir, data_dir=args.data_dir,
                                      heldout_eval_data_dir=args.heldout_eval_data_dir) == 0:
                 print("  %s: no local parquets -- skipping" % label, flush=True)
+                continue
         except RuntimeError as e:
             print("  WARNING: %s skipped -- %s" % (label, e), flush=True)
+            continue
+        # Record which input tree the artifacts came from, so a later re-render names it
+        # (_heldout_eval_tree_note) rather than whatever tree that run is pointed at.
+        tree = os.path.realpath(args.heldout_eval_data_dir if key == "heldout_hprc" else args.data_dir)
+        for name in ("eval_%s.json" % key, "stacked_%s.json" % key):
+            with open(os.path.join(args.out_dir, name)) as f:
+                artifact = json.load(f)
+            artifact[EVAL_TREE_KEY] = tree
+            with open(os.path.join(args.out_dir, name), "w") as f:
+                json.dump(artifact, f)
+
+
+def _regenerated_png(out_dir, name, plot_fn, regenerate, drawn):
+    """Returns the path to ``out_dir/name``, regenerating it via ``plot_fn(path)`` when ``regenerate``
+    (``--render-text-only`` reuses the cached PNG and never calls ``plot_fn``).
+
+    Returns None when the PNG is absent, or when ``plot_fn`` returns False (nothing to draw), so its
+    report section is skipped rather than embedding a missing file or a stale one from an earlier
+    report. Each plot function's own return value is recorded in ``drawn[name]`` for callers whose
+    prose depends on it.
+    """
+    path = os.path.join(out_dir, name)
+    if regenerate:
+        drawn[name] = plot_fn(path)
+        if drawn[name] is False:
+            return None
+    return path if os.path.exists(path) else None
 
 
 def main():
@@ -2095,21 +2229,31 @@ def main():
         dataset.assert_parquets_up_to_date(args.data_dir)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    if args.homopolymer_cv:
-        folds = make_folds(n_folds=args.folds)
-        evals = [evaluate_genotyping_regime(r, args.data_dir, folds, args.cv_train_cap or None,
-                                            homopolymers_only=True)
-                 for r in features.GENOTYPING_REGIMES]
-        with open(os.path.join(args.out_dir, "results_homopolymer.json"), "w") as f:
-            json.dump([e[0] for e in evals], f)
-        _save_dir_oof(evals, os.path.join(args.out_dir, "dir_oof_homopolymer.npz"))
-        print("wrote %s/results_homopolymer.json" % args.out_dir)
-        return
     results_json = os.path.join(args.out_dir, "results.json")
-    if args.render_only or args.ablation_only:
+    if args.homopolymer_cv or not (args.render_only or args.ablation_only):
+        suffix = "_homopolymer" if args.homopolymer_cv else ""
+        folds = make_folds(n_folds=args.folds)
+        evals, ckpts = _evaluate_all_regimes_checkpointed(
+            args.data_dir, folds, args.cv_train_cap or None, args.out_dir, homopolymers_only=args.homopolymer_cv)
+        results = [e[0] for e in evals]
+        with open(os.path.join(args.out_dir, "results%s.json" % suffix), "w") as f:
+            json.dump(results, f)
+        _save_dir_oof(evals, os.path.join(args.out_dir, "dir_oof%s.npz" % suffix))
+        _cleanup_checkpoints(ckpts)
+        if args.homopolymer_cv:
+            print("wrote %s/results_homopolymer.json" % args.out_dir)
+            return
+    else:
         with open(results_json) as f:
             results = json.load(f)
         if args.ablation_only:
+            # The curves go into results.json next to the CV's rankings and metrics, so they must come from the
+            # same data pool (``_pool_fingerprint``) the CV read.
+            stale = [r["genotyping_regime"] for r in results if r.get("pool") != _pool_fingerprint(args.data_dir)]
+            if stale:
+                raise SystemExit("ERROR: the cached CV of %s in %s did not read the data pool of --data-dir %s (or "
+                                 "predates the pool record); pass the --data-dir the CV used, or re-run report.py "
+                                 "without --ablation-only" % (", ".join(stale), results_json, args.data_dir))
             folds = make_folds(n_folds=args.folds)
             for r in results:
                 regime = r["genotyping_regime"]
@@ -2132,118 +2276,70 @@ def main():
                           flush=True)
             with open(results_json, "w") as f:
                 json.dump(results, f)
-    else:
-        folds = make_folds(n_folds=args.folds)
-        evals = [evaluate_genotyping_regime(r, args.data_dir, folds, args.cv_train_cap or None)
-                 for r in features.GENOTYPING_REGIMES]
-        results = [e[0] for e in evals]
-        with open(results_json, "w") as f:
-            json.dump(results, f)
-        _save_dir_oof(evals, os.path.join(args.out_dir, "dir_oof.npz"))
 
     drawn = {}  # name -> what plot_fn returned, for the few callers that need it
 
     def _png(name, plot_fn):
-        """Path to ``out_dir/name``, regenerating it via ``plot_fn(path)`` unless ``--render-text-only``
-        (which reuses the cached PNG and never calls ``plot_fn``). Returns None when the PNG is absent,
-        so its report section is skipped rather than embedding a missing file. Each plot function's
-        own return value is recorded in ``drawn`` for callers whose prose depends on it."""
-        path = os.path.join(args.out_dir, name)
-        if not args.render_text_only:
-            drawn[name] = plot_fn(path)
-        return path if os.path.exists(path) else None
+        return _regenerated_png(args.out_dir, name, plot_fn, not args.render_text_only, drawn)
 
-    mae_png = _png("mae_raw_vs_gated.png",
-                   lambda p: plot_mae(results, p, title_tag="non-homopolymer, 5-fold held-out"))
-    importance_png = _png("feature_importance.png", lambda p: plot_importance_panel(results, p))
-    ablation_png = _png("ablation.png", lambda p: plot_ablation(results, p))
-    # plot_ablation reports whether it actually broke the y-axis. --render-text-only never redraws,
-    # so it falls back to the wording that claims nothing about the axis.
-    # Direction-head counterparts of the two panels above. Both self-skip (write nothing, so _png
-    # returns None and the section is omitted) on a cached results.json that predates them.
-    dir_importance_png = _png("feature_importance_direction.png",
-                              lambda p: plot_importance_panel(
-                                  results, p, key="importance_direction",
-                                  head_label="direction prediction",
-                                  score_label="mean log-loss rise"))
-    dir_ablation_png = _png("ablation_direction.png", lambda p: plot_dir_ablation(results, p))
+    def _cv_pngs(res, suffix, title_tag, loci_label):
+        """Draws (or reuses) one motif population's cross-validation plots from its results and
+        ``dir_oof<suffix>.npz``; returns them as render_html's ``<plot><suffix>_png`` keyword arguments."""
+        pngs = {
+            "mae": _png("mae_raw_vs_gated%s.png" % suffix,
+                        lambda p: plot_mae(res, p, title_tag=title_tag + ", 5-fold held-out")),
+            "importance": _png("feature_importance%s.png" % suffix,
+                               lambda p: plot_importance_panel(res, p, loci_label=loci_label)),
+            # plot_ablation reports whether it actually broke the y-axis. --render-text-only never redraws,
+            # so it falls back to the wording that claims nothing about the axis.
+            "ablation": _png("ablation%s.png" % suffix, lambda p: plot_ablation(res, p)),
+            # Direction-head counterparts of the two panels above. Both self-skip (write nothing, so _png
+            # returns None and the section is omitted) on a cached results.json that predates them.
+            "dir_importance": _png("feature_importance_direction%s.png" % suffix,
+                                   lambda p: plot_importance_panel(res, p, loci_label=loci_label,
+                                                                   key="importance_direction",
+                                                                   head_label="direction prediction",
+                                                                   score_label="mean log-loss rise")),
+            "dir_ablation": _png("ablation_direction%s.png" % suffix,
+                                 lambda p: plot_dir_ablation(res, p, title_tag=title_tag)),
+            # Direction-predictor accuracy plots (PR-ROC / ROC from the dir_oof npz, confusion from
+            # the results).
+            "confusion": _png("confusion%s.png" % suffix, lambda p: plot_confusion(res, p, title_tag=title_tag)),
+            "pr": None, "roc": None, "prob_violins": None}
+        oof_npz = os.path.join(args.out_dir, "dir_oof%s.npz" % suffix)
+        if args.render_text_only or os.path.exists(oof_npz):
+            oof = None if args.render_text_only else dict(np.load(oof_npz))
+            pngs["pr"] = _png("pr_curves%s.png" % suffix, lambda p: plot_pr(oof, p, title_tag=title_tag))
+            pngs["roc"] = _png("roc_curves%s.png" % suffix, lambda p: plot_roc(oof, p, title_tag=title_tag))
+            # prob-violins only exists once the delta-aware CV has been run; in text-only its PNG presence
+            # is the signal (the npz is not loaded), otherwise check the npz for the delta arrays.
+            if args.render_text_only or any(("%s__delta" % r) in oof for r in features.GENOTYPING_REGIMES):
+                pngs["prob_violins"] = _png("prob_violins%s.png" % suffix,
+                                            lambda p: plot_prob_violins(oof, p, title_tag=title_tag))
+        return {"%s%s_png" % (name, suffix): png for name, png in pngs.items()}
 
-    # Direction-predictor accuracy plots (PR-ROC / ROC from the dir_oof npz, confusion from
-    # results.json).
-    confusion_png = _png("confusion.png", lambda p: plot_confusion(results, p))
-    pr_png = roc_png = prob_violins_png = None
-    dir_oof_npz = os.path.join(args.out_dir, "dir_oof.npz")
-    if args.render_text_only or os.path.exists(dir_oof_npz):
-        oof_dir = None if args.render_text_only else dict(np.load(dir_oof_npz))
-        pr_png = _png("pr_curves.png", lambda p: plot_pr(oof_dir, p))
-        roc_png = _png("roc_curves.png", lambda p: plot_roc(oof_dir, p))
-        # prob-violins only exists once the delta-aware CV has been run; in text-only its PNG presence
-        # is the signal (the npz is not loaded), otherwise check the npz for the delta arrays.
-        if args.render_text_only or any(("%s__delta" % r) in oof_dir for r in features.GENOTYPING_REGIMES):
-            prob_violins_png = _png("prob_violins.png", lambda p: plot_prob_violins(oof_dir, p))
+    cv_pngs = _cv_pngs(results, "", "non-homopolymer", "non-homopolymer loci")
 
     # Homopolymer (1 bp motif) versions of the in-pool MAE + ablation + importance + direction-predictor
     # charts, if the homopolymer CV (report.py --homopolymer-cv) has been run.
-    htag = "homopolymer (1 bp motif)"
-    mae_homopolymer_png = ablation_homopolymer_png = importance_homopolymer_png = None
-    pr_homopolymer_png = roc_homopolymer_png = None
-    confusion_homopolymer_png = prob_violins_homopolymer_png = None
-    dir_importance_homopolymer_png = dir_ablation_homopolymer_png = None
     homo_results = None  # also read by the stale-cache check at the end of main()
     homo_json = os.path.join(args.out_dir, "results_homopolymer.json")
-    if args.render_text_only or os.path.exists(homo_json):
+    if os.path.exists(homo_json):
         # Loaded regardless of --render-text-only: that mode still EMBEDS the homopolymer panels, so
         # the stale-cache check at the end of main() has to be able to inspect their source.
-        if os.path.exists(homo_json):
-            with open(homo_json) as f:
-                homo_results = json.load(f)
+        with open(homo_json) as f:
+            homo_results = json.load(f)
         # Guard against a stale results_homopolymer.json (computed from a different data pool) being
-        # mixed into a freshly-rendered report: skip the homopolymer panels when the cached per-regime
-        # row counts disagree with the current parquets. When the parquets are absent (e.g. a pure
-        # --render-only with no data/ tree) or in --render-text-only mode (no regeneration) staleness
-        # cannot / need not be checked, so the cached PNGs are used as-is.
-        stale = {}
-        if not args.render_text_only:
-            cur_counts = _homopolymer_row_counts(args.data_dir)
-            if cur_counts:
-                stale = {r["genotyping_regime"]: (r["n_rows"], cur_counts.get(r["genotyping_regime"], 0))
-                         for r in homo_results if cur_counts.get(r["genotyping_regime"], 0) != r["n_rows"]}
-                if stale:
-                    print("  WARNING: results_homopolymer.json row counts %s (cached, current) disagree "
-                          "with the current parquets; skipping homopolymer panels -- re-run "
-                          "report.py --homopolymer-cv" % stale, flush=True)
-        if not stale:
-            mae_homopolymer_png = _png("mae_raw_vs_gated_homopolymer.png",
-                                       lambda p: plot_mae(homo_results, p,
-                                                          title_tag=htag + ", 5-fold held-out"))
-            ablation_homopolymer_png = _png("ablation_homopolymer.png",
-                                            lambda p: plot_ablation(homo_results, p))
-            importance_homopolymer_png = _png("feature_importance_homopolymer.png",
-                                              lambda p: plot_importance_panel(homo_results, p,
-                                                                              loci_label="homopolymer loci"))
-            dir_importance_homopolymer_png = _png(
-                "feature_importance_direction_homopolymer.png",
-                lambda p: plot_importance_panel(homo_results, p, loci_label="homopolymer loci",
-                                                key="importance_direction",
-                                                head_label="direction prediction",
-                                                score_label="mean log-loss rise"))
-            dir_ablation_homopolymer_png = _png(
-                "ablation_direction_homopolymer.png",
-                lambda p: plot_dir_ablation(homo_results, p, title_tag=htag))
-            confusion_homopolymer_png = _png("confusion_homopolymer.png",
-                                             lambda p: plot_confusion(homo_results, p, title_tag=htag))
-            dir_oof_homo_npz = os.path.join(args.out_dir, "dir_oof_homopolymer.npz")
-            if args.render_text_only or os.path.exists(dir_oof_homo_npz):
-                oof_dir_homo = None if args.render_text_only else dict(np.load(dir_oof_homo_npz))
-                pr_homopolymer_png = _png("pr_curves_homopolymer.png",
-                                          lambda p: plot_pr(oof_dir_homo, p, title_tag=htag))
-                roc_homopolymer_png = _png("roc_curves_homopolymer.png",
-                                           lambda p: plot_roc(oof_dir_homo, p, title_tag=htag))
-                if args.render_text_only or any(("%s__delta" % r) in oof_dir_homo
-                                                for r in features.GENOTYPING_REGIMES):
-                    prob_violins_homopolymer_png = _png("prob_violins_homopolymer.png",
-                                                        lambda p: plot_prob_violins(oof_dir_homo, p,
-                                                                                    title_tag=htag))
+        # mixed into the report: skip the homopolymer panels when it does not match the main CV's pool
+        # (``_stale_homopolymer_regimes``). Checked in --render-text-only mode too, which would otherwise
+        # embed homopolymer PNGs left from another pool.
+        stale = _stale_homopolymer_regimes(results, homo_results, args.data_dir)
+        if stale:
+            print("  WARNING: results_homopolymer.json was computed from another data pool (%s); skipping "
+                  "homopolymer panels -- re-run report.py --homopolymer-cv" % stale, flush=True)
+            homo_results = None  # its panels are left out, so the stale-cache check must not describe them
+        else:
+            cv_pngs.update(_cv_pngs(homo_results, "_homopolymer", "homopolymer (1 bp motif)", "homopolymer loci"))
 
     # Both panels sit under one toggle and each chooses its own axis, so the sentence is emitted only
     # when they agree (or only one exists); otherwise it would describe whichever panel is not shown.
@@ -2262,25 +2358,12 @@ def main():
                                                    regenerate=not args.render_text_only,
                                                    heldout_eval_data_dir=args.heldout_eval_data_dir)
 
-    render_html(results, mae_png, importance_png, ablation_png,
-                args.model or "(model not specified)",
-                os.path.join(args.out_dir, report_html_name(args.model)),
-                mae_homopolymer_png=mae_homopolymer_png,
-                ablation_homopolymer_png=ablation_homopolymer_png,
-                importance_homopolymer_png=importance_homopolymer_png,
-                pr_png=pr_png, roc_png=roc_png, confusion_png=confusion_png,
-                prob_violins_png=prob_violins_png,
-                pr_homopolymer_png=pr_homopolymer_png,
-                roc_homopolymer_png=roc_homopolymer_png,
-                confusion_homopolymer_png=confusion_homopolymer_png,
-                prob_violins_homopolymer_png=prob_violins_homopolymer_png,
-                dir_importance_png=dir_importance_png,
-                dir_importance_homopolymer_png=dir_importance_homopolymer_png,
-                dir_ablation_png=dir_ablation_png,
-                dir_ablation_homopolymer_png=dir_ablation_homopolymer_png,
+    render_html(results, model_path=args.model or "(model not specified)",
+                out_html=os.path.join(args.out_dir, report_html_name(args.model)), **cv_pngs,
                 stale_contract_html=_stale_contract_warning(results, homo_results),
                 ablation_axis=ablation_axis,
-                dataset_sections_html=dataset_sections_html)
+                dataset_sections_html=dataset_sections_html,
+                spiked_training_samples=_trained_on_spiked_samples(results, args.data_dir))
 
 
 if __name__ == "__main__":

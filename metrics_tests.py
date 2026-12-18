@@ -26,6 +26,13 @@ class QMetricsTest(unittest.TestCase):
         self.assertEqual(m["n"], 0)
 
 
+class SafeAucTest(unittest.TestCase):
+    def test_ties_count_half_and_one_class_gives_nan(self):
+        self.assertEqual(metrics.safe_auc(np.array([True, False]), np.array([0.9, 0.1])), 1.0)
+        self.assertEqual(metrics.safe_auc(np.array([True, False]), np.array([0.5, 0.5])), 0.5)
+        self.assertTrue(np.isnan(metrics.safe_auc(np.array([True]), np.array([0.5]))))
+
+
 class DirectionMetricsTest(unittest.TestCase):
     def test_confident_correct(self):
         dir_code = np.array([0, 1, 2])

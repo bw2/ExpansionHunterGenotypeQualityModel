@@ -2,13 +2,15 @@
 switchers, and the fully-wired ``render_html`` output.
 
 Plot-rendering functions (matplotlib figures) are mostly not covered here -- they have no meaningful
-assertions beyond "a PNG got written", which would just re-test matplotlib itself. The one exception is
-``plot_violins``, which has an edge case (a genotyping regime with zero alleles) that previously raised.
+assertions beyond "a PNG got written", which would just re-test matplotlib itself. Only plots with edge cases
+(empty genotyping regimes, missing rankings, bin boundaries) are tested.
 """
 
 import base64
+import contextlib
 import datetime
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -49,25 +51,6 @@ class MakeFoldsTest(unittest.TestCase):
         self.assertNotEqual(R.make_folds(seed=1), R.make_folds(seed=2))
 
 
-class CapRowsTest(unittest.TestCase):
-    def test_caps_to_requested_size(self):
-        idx = np.arange(100)
-        out = R._cap_rows(idx, 10, seed=1)
-        self.assertEqual(out.size, 10)
-        self.assertTrue(set(out).issubset(set(idx)))
-        self.assertTrue(np.array_equal(out, np.sort(out)))  # sorted
-
-    def test_deterministic_given_seed(self):
-        idx = np.arange(100)
-        np.testing.assert_array_equal(R._cap_rows(idx, 10, seed=7), R._cap_rows(idx, 10, seed=7))
-
-    def test_no_cap_or_cap_above_size_is_a_no_op(self):
-        idx = np.arange(5)
-        np.testing.assert_array_equal(R._cap_rows(idx, None, seed=1), idx)
-        np.testing.assert_array_equal(R._cap_rows(idx, 0, seed=1), idx)
-        np.testing.assert_array_equal(R._cap_rows(idx, 100, seed=1), idx)
-
-
 class MotifBinTest(unittest.TestCase):
     def test_bin_edges(self):
         motif = [1, 2, 3, 4, 5, 6, 7, 24, 25, 100, 0, np.nan]
@@ -91,7 +74,7 @@ class HoldoutResultsTest(unittest.TestCase):
         self.assertEqual(regimes, [features.GENOTYPING_REGIME_QUICK, features.GENOTYPING_REGIME_FULL_NONSPANNING])
 
     def test_homopolymer_variant_reads_the_sub_dict(self):
-        results = R._holdout_homopolymer_results(self._holdout())
+        results = R._holdout_results(self._holdout(), homopolymer=True)
         self.assertEqual([r["genotyping_regime"] for r in results], [features.GENOTYPING_REGIME_FULL_SPANNING])
         self.assertEqual(results[0]["gated"]["mae_raw"], 2.0)
 
@@ -237,6 +220,18 @@ class StackedHasEveryPillOptionTest(unittest.TestCase):
         self.assertFalse(R._stacked_has_every_pill_option(self._stacked(["all", "lt050", "ge050"])))
 
 
+class BuildDatasetSectionsTest(unittest.TestCase):
+    def test_no_accuracy_table_section_without_eval_jsons(self):
+        # Only a stacked JSON (e.g. gen_datasets.py --skip-eval): the accuracy table has no data to show.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "stacked_hg002_genome.json"), "w") as f:
+                json.dump(StackedHasEveryPillOptionTest._stacked([k for k, _, _ in ABS.POK_VARIANTS]), f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                html = R.build_dataset_sections(d, regenerate=False)
+        self.assertIn("Accuracy by dataset", html)
+        self.assertNotIn("Accuracy table", html)
+
+
 class ImgToggleTest(unittest.TestCase):
     def test_both_missing_is_empty(self):
         self.assertEqual(R._img_toggle(None, None, "g"), "")
@@ -246,7 +241,7 @@ class ImgToggleTest(unittest.TestCase):
             path = os.path.join(d, "x.png")
             _write_png(path)
             html = R._img_toggle(path, None, "g")
-            self.assertNotIn("htgroup", html)
+            self.assertNotIn("pillbox", html)
 
     def test_both_present_renders_toggle(self):
         with tempfile.TemporaryDirectory() as d:
@@ -254,7 +249,7 @@ class ImgToggleTest(unittest.TestCase):
             _write_png(ex)
             _write_png(ho)
             html = R._img_toggle(ex, ho, "mygroup")
-            self.assertIn("htgroup", html)
+            self.assertIn("pillbox", html)
             self.assertIn("mygroup", html)
 
 
@@ -299,13 +294,153 @@ class ViolinsSkippingEmptyBinsTest(unittest.TestCase):
 
 class PlotViolinsTest(unittest.TestCase):
     def test_all_empty_regime_does_not_raise(self):
-        # every threshold bin is empty for "quick" -- previously raised ValueError in _violin_ylim
-        # because it ran before the zero-fill instead of after.
+        # every threshold bin is empty for "quick"; the plot must still be written.
         violin = {"quick__red": np.zeros(0, dtype=np.float32), "quick__pok": np.zeros(0, dtype=np.float32)}
         with tempfile.TemporaryDirectory() as d:
             out_png = os.path.join(d, "violins.png")
             R.plot_violins(violin, out_png)  # must not raise
             self.assertTrue(os.path.exists(out_png))
+
+
+    def test_binned_reduction_violins_write_a_png_even_with_an_empty_regime(self):
+        rng = np.random.default_rng(0)
+        violin = {"quick__red": rng.normal(size=50), "quick__pdiff": rng.uniform(-1, 1, 50),
+                  "quick__lcf": rng.uniform(0.1, 6, 50),
+                  "full_spanning__red": np.zeros(0), "full_spanning__pdiff": np.zeros(0),
+                  "full_spanning__lcf": np.zeros(0)}
+        with tempfile.TemporaryDirectory() as d:
+            for plot in (R.plot_violins_pdiff, R.plot_violins_lcf_bins):
+                out_png = os.path.join(d, "%s.png" % plot.__name__)
+                plot(violin, out_png)
+                self.assertTrue(os.path.exists(out_png))
+
+    def test_probability_violins_write_a_png(self):
+        rng = np.random.default_rng(0)
+        oof = {"quick__delta": rng.integers(-40, 40, 200).astype(float), "quick__p_ok": rng.uniform(size=200),
+               "quick__p_long": rng.uniform(size=200), "quick__p_short": rng.uniform(size=200)}
+        with tempfile.TemporaryDirectory() as d:
+            out_png = os.path.join(d, "prob_violins.png")
+            R.plot_prob_violins(oof, out_png)
+            self.assertTrue(os.path.exists(out_png))
+
+    def test_direction_leans_on_a_bin_edge_go_into_the_bin_above_it(self):
+        from unittest import mock
+        # 0.3 - 0.2 and 0.1 - 0.4 are 0.09999999999999998 and -0.30000000000000004 in floating point.
+        violin = {"quick__red": np.array([1.0, 2.0, 3.0, 4.0]),
+                  "quick__pdiff": np.array([0.3 - 0.2, 0.1 - 0.4, -1.0, 1.0])}
+        drawn = []
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(R, "_violins_skipping_empty_bins",
+                                  side_effect=lambda ax, data, *args: drawn.append(data)):
+            R.plot_violins_pdiff(violin, os.path.join(d, "pdiff.png"))
+        self.assertEqual({R._PDIFF_BIN_LABELS[b]: d.tolist() for b, d in enumerate(drawn[0]) if d.size},
+                         {"0.1:0.2": [1.0], "-0.3:-0.2": [2.0], "-1.0:-0.9": [3.0], "0.9:1.0": [4.0]})
+
+
+class RegeneratedPngTest(unittest.TestCase):
+    def test_a_plot_with_nothing_to_draw_does_not_reuse_an_old_png(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write_png(os.path.join(d, "old.png"))
+            drawn = {}
+            self.assertIsNone(R._regenerated_png(d, "old.png", lambda p: False, True, drawn))
+            self.assertIs(drawn["old.png"], False)
+
+    def test_text_only_reuses_the_cached_png_without_plotting(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write_png(os.path.join(d, "old.png"))
+            path = R._regenerated_png(d, "old.png", lambda p: self.fail("must not plot"), False, {})
+            self.assertEqual(path, os.path.join(d, "old.png"))
+
+    def test_a_drawn_png_is_returned(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(R._regenerated_png(d, "new.png", _write_png, True, {}), os.path.join(d, "new.png"))
+
+
+class CheckpointResumeTest(unittest.TestCase):
+    @staticmethod
+    def _write_pool(data_dir, n_rows):
+        import pandas as pd
+        os.makedirs(os.path.join(data_dir, "parquet"), exist_ok=True)
+        pd.DataFrame({"x": np.arange(n_rows)}).to_parquet(os.path.join(data_dir, "parquet", "quick.parquet"))
+
+    def _run(self, data_dir, out_dir):
+        from unittest import mock
+        calls = []
+
+        def fake_evaluate(regime, *args, **kwargs):
+            calls.append(regime)
+            return {"genotyping_regime": regime}, {"eh": np.zeros(2)}
+        with mock.patch.object(R, "evaluate_genotyping_regime", fake_evaluate):
+            R._evaluate_all_regimes_checkpointed(data_dir, [{"test": ["chr1"]}], 10, out_dir)
+        return calls
+
+    def test_resumes_only_from_checkpoints_of_the_same_data_pool(self):
+        with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as out_dir:
+            self._write_pool(data_dir, 5)
+            self.assertEqual(len(self._run(data_dir, out_dir)), len(features.GENOTYPING_REGIMES))
+            self.assertEqual(self._run(data_dir, out_dir), [])
+            self._write_pool(data_dir, 6)  # the pool was rebuilt after the interrupted run
+            self.assertEqual(len(self._run(data_dir, out_dir)), len(features.GENOTYPING_REGIMES))
+
+    def test_a_checkpoint_without_a_recorded_pool_is_stale(self):
+        import json
+        with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as out_dir:
+            self._write_pool(data_dir, 5)
+            self._run(data_dir, out_dir)
+            for regime in features.GENOTYPING_REGIMES:
+                path = os.path.join(out_dir, ".cv_ckpt_main_%s.json" % regime)
+                with open(path) as f:
+                    payload = json.load(f)
+                del payload["meta"]["pool"]
+                with open(path, "w") as f:
+                    json.dump(payload, f)
+            self.assertEqual(len(self._run(data_dir, out_dir)), len(features.GENOTYPING_REGIMES))
+
+
+class RenderFromCacheTest(unittest.TestCase):
+    """Re-rendering describes the pool the cached CV came from, not the --data-dir it is given."""
+
+    def test_spiked_training_samples_come_from_the_cache(self):
+        with tempfile.TemporaryDirectory() as data_dir:  # holds no spiked samples
+            self.assertTrue(R._trained_on_spiked_samples([{"spiked_training_samples": True}], data_dir))
+            os.makedirs(os.path.join(data_dir, "real_quick"))
+            open(os.path.join(data_dir, "real_quick", "HG002_spiked_1.parquet"), "w").close()
+            self.assertFalse(R._trained_on_spiked_samples([{"spiked_training_samples": False}], data_dir))
+            # A cache from before the record falls back to the data folder.
+            self.assertTrue(R._trained_on_spiked_samples([{}], data_dir))
+
+    def test_homopolymer_cache_is_compared_with_the_main_cache_s_pool(self):
+        pool, other_pool = {"data_dir": "/a", "quick": [5, 1, 1]}, {"data_dir": "/a", "quick": [6, 1, 1]}
+        results = [{"genotyping_regime": r, "pool": pool} for r in features.GENOTYPING_REGIMES]
+        with tempfile.TemporaryDirectory() as data_dir:
+            # A --data-dir whose homopolymer row counts differ from the caches' n_rows.
+            import pandas as pd
+            os.makedirs(os.path.join(data_dir, "parquet"))
+            pd.DataFrame({"motif_size": [1, 1], "genotyping_regime": list(features.GENOTYPING_REGIMES[:2])}).to_parquet(
+                os.path.join(data_dir, "parquet", "quick.parquet"))
+            homo = [{"genotyping_regime": r, "n_rows": 5, "pool": pool} for r in features.GENOTYPING_REGIMES]
+            self.assertEqual(R._stale_homopolymer_regimes(results, homo, data_dir), {})
+            homo[0]["pool"] = other_pool
+            self.assertEqual(list(R._stale_homopolymer_regimes(results, homo, data_dir)),
+                             [features.GENOTYPING_REGIMES[0]])
+            # Caches from before the record fall back to the data folder's row counts.
+            for r in homo:
+                del r["pool"]
+            self.assertEqual(list(R._stale_homopolymer_regimes(results, homo, data_dir)),
+                             list(features.GENOTYPING_REGIMES))
+
+
+class HeldoutEvalTreeNoteTest(unittest.TestCase):
+    def test_names_the_recorded_tree_not_the_command_lines(self):
+        recorded = {R.EVAL_TREE_KEY: "/x/data_eval_43.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth"}
+        note = R._heldout_eval_tree_note([recorded, recorded], heldout_eval_data_dir="/x/data_eval_43")
+        self.assertIn("<code>data_eval_43.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth</code>", note)
+        self.assertNotIn("<code>data_eval_43</code>", note)
+        self.assertNotIn("/x/", note)
+
+    def test_artifacts_without_a_record_have_unknown_provenance(self):
+        note = R._heldout_eval_tree_note([{}, {R.EVAL_TREE_KEY: "/x/data_eval_43"}], heldout_eval_data_dir="")
+        self.assertIn("provenance is unknown", note)
 
 
 class DirAblationTest(unittest.TestCase):
@@ -374,10 +509,9 @@ class DirImportanceTest(unittest.TestCase):
     def _fitted(self):
         """Fits a small direction head where only ``depth`` carries signal.
 
-        ``model._GBM_KWARGS`` sets ``min_samples_leaf=300``, so a fixture of a few hundred rows
-        cannot split at all and fits a CONSTANT predictor -- against which permuting any feature
-        is a genuine no-op and the test would assert nothing. 4000 rows (2000 train) is the
-        smallest size tried that actually learns the rule.
+        The fixture needs enough rows to learn a non-constant predictor with a clear signal: against
+        a constant predictor, permuting any feature is a genuine no-op and the test would assert
+        nothing.
         """
         import pandas as pd
         import model as M
@@ -406,6 +540,22 @@ class DirImportanceTest(unittest.TestCase):
         first = R._dir_importance(dmodel, X, y, list(X.columns))
         second = R._dir_importance(dmodel, X, y, list(X.columns))
         self.assertEqual(first, second)
+
+
+class QImportanceTest(unittest.TestCase):
+    def test_ranks_the_informative_feature_of_a_stacked_q_head_first(self):
+        import pandas as pd
+        import model as M
+        rng = np.random.default_rng(2)
+        n = 2000
+        X = pd.DataFrame({"depth": rng.normal(size=n), "noise": rng.normal(size=n)})
+        t = 0.5 * X["depth"].to_numpy() + rng.normal(scale=0.05, size=n)
+        y = np.where(t > 0.3, features.TOO_LONG, np.where(t < -0.3, features.TOO_SHORT, features.OK)).astype(int)
+        dmodel = M.train_direction(X, y, X, y, n_iter=20)
+        qreg = M.train_q_median(X, t, n_iter=50, dir_raw_proba=M.raw_proba(dmodel, X))
+        ranked = R._importance(qreg, X, t, list(X.columns), dmodel=dmodel)
+        self.assertEqual([name for name, _, _ in ranked], ["depth", "noise"])
+        self.assertGreater(ranked[0][1], 0)
 
 
 class ImportancePanelTest(unittest.TestCase):
@@ -472,6 +622,65 @@ class RenderHtmlTest(unittest.TestCase):
             self.assertIn("Add-one-feature ablation (direction prediction)", html)
             self.assertIn("Relative feature importance (per allele size bucket, direction prediction)",
                           html)
+
+    def test_simulated_expansions_are_described_only_when_training_holds_spiked_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            png = os.path.join(d, "p.png")
+            _write_png(png)
+            out_html = os.path.join(d, "report.html")
+            for spiked in (False, True):
+                R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html, spiked_training_samples=spiked)
+                with open(out_html) as f:
+                    self.assertEqual("Simulated expansions:" in f.read(), spiked)
+
+
+class SpikedSampleExclusionAndAblationCapTest(unittest.TestCase):
+    def test_real_sample_mask_excludes_spiked_individuals(self):
+        import pandas as pd
+        df = pd.DataFrame({"individual": ["HG002", "HG002_spiked_0", "CHM1_CHM13", "HG00408_spiked_200001"]})
+        np.testing.assert_array_equal(R._real_sample_mask(df), [True, False, True, False])
+        # Frame without individual column keeps all rows.
+        np.testing.assert_array_equal(R._real_sample_mask(pd.DataFrame({"chrom": ["1", "2"]})), [True, True])
+
+    def test_ablation_split_caps_calib_and_excludes_spiked_from_calib_and_test(self):
+        import pandas as pd
+        n = 120
+        row = {c: 1.0 for c in features.QUICK_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
+        row.update({"ci_start": 1.0, "ci_end": 3.0, "representative": True})
+        rows = []
+        for i in range(n):
+            r = dict(row)
+            r["chrom"] = "1" if i < 40 else ("2" if i < 80 else "3")
+            r["individual"] = "HG002_spiked_1" if i % 2 == 0 else "HG002"
+            rows.append(r)
+        df = pd.DataFrame(rows)
+        fold = {"train": ["1"], "calib": ["2"], "test": ["3"]}
+        orig_cap = R.ABLATION_CALIB_CAP
+        try:
+            R.ABLATION_CALIB_CAP = 5
+            _, Xca, Xte, tr_idx, ca_idx, te_idx = R._ablation_split(df, features.BRANCH_QUICK, fold)
+        finally:
+            R.ABLATION_CALIB_CAP = orig_cap
+        # Training keeps spiked rows; calib and test drop them, and calib is capped to 5.
+        self.assertEqual(len(tr_idx), 40)
+        self.assertEqual(len(ca_idx), 5)
+        self.assertEqual(len(Xca), 5)
+        self.assertEqual(len(te_idx), 20)
+        self.assertTrue((df.iloc[ca_idx]["individual"] == "HG002").all())
+        self.assertTrue((df.iloc[te_idx]["individual"] == "HG002").all())
+
+    def test_dir_ablation_class_prior_leaves_out_spiked_training_rows(self):
+        import pandas as pd
+        row = {c: 1.0 for c in features.QUICK_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
+        row.update({"ci_start": 1.0, "ci_end": 3.0, "representative": True})
+        # Real rows are all OK and spiked training rows all TOO_LONG: a prior counting the spiked rows would give
+        # the OK test rows probability 0.5 instead of 1.
+        df = pd.DataFrame([dict(row, chrom=chrom, individual=individual,
+                                dir_code=features.TOO_LONG if individual.endswith("_spiked_1") else features.OK)
+                           for chrom in ("1", "2", "3") for individual in ("HG002", "HG002_spiked_1") * 5])
+        curve = R._dir_ablation_curve(df, features.BRANCH_QUICK, {"train": ["1"], "calib": ["2"], "test": ["3"]}, [])
+        self.assertEqual([point["k"] for point in curve], [0])
+        self.assertAlmostEqual(curve[0]["log_loss"], 0.0, places=3)
 
 
 if __name__ == "__main__":

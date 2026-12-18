@@ -13,12 +13,12 @@ context. The per-sample statistic and its interval are also given without
 ``heldout.FASTPATH_DIAGNOSIS_SAMPLES``, which were used during model development. The evaluated
 population is variant loci only (truth differs from the reference) and one row per emitted
 quality-metric entry; the printout says so. Held-out parquets built with
-``--keep-hom-ref-loci`` also get the all-loci early-warning section (``heldout.all_loci_early_warning``),
+``--keep-hom-ref-loci`` also get the all-loci early-warning section (``heldout.all_loci_early_warning_multi``),
 printed after the verdict and not counted in it.
 
-The "previous model" defaults to whichever model is deployed in the local ExpansionHunter-bw2 checkout
-(``$EXPANSIONHUNTER_BW2_REPO/ehunter/data/genotype_quality_model_*.json.gz`` -- i.e. the "should we
-ship the new one?" comparison), falling back to the most recent other ``model/*.json.gz`` in this repo.
+The "previous model" defaults to the model compiled into the local ExpansionHunter-bw2 checkout's binary
+(``dataset.EXPANSIONHUNTER_BW2_REPO``, ``~/code/ExpansionHunter-bw2``: the file ``ehunter/CMakeLists.txt`` sets
+``GQ_MODEL_FILE`` to -- i.e. the "should we ship the new one?" comparison), falling back to the most recent other ``model/*.json.gz`` in this repo.
 Override with ``--prev-model``.
 
 Self-skips (prints a note, exit 0) when ``--data-dir`` holds no held-out parquets or no previous model
@@ -29,11 +29,12 @@ import argparse
 import glob
 import os
 import re
-import tempfile
 
 import numpy as np
+import pandas as pd
 
 import dataset
+import eh_json
 import features
 import gen_datasets
 import heldout
@@ -45,14 +46,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def default_prev_model(new_model):
     """Returns the previous model to compare against, or None.
 
-    Prefers the model deployed in the ExpansionHunter-bw2 checkout (the one currently compiled into
-    the binary); falls back to the most recent other dated ``model/*.json.gz`` in this repo.
+    Prefers the model compiled into the ExpansionHunter-bw2 checkout's binary: the file that
+    ``ehunter/CMakeLists.txt`` sets ``GQ_MODEL_FILE`` to. Other files in ``ehunter/data`` (older models, or a
+    retrained one copied there) are not it, whatever their dates. Falls back to the most recent other dated
+    ``model/*.json.gz`` in this repo.
     """
-    deployed = sorted(glob.glob(os.path.join(
-        dataset.EXPANSIONHUNTER_BW2_REPO, "ehunter", "data", "genotype_quality_model_*.json.gz")),
-        key=_model_sort_key)
-    if deployed:
-        return deployed[-1]
+    ehunter_dir = os.path.join(dataset.EXPANSIONHUNTER_BW2_REPO, "ehunter")
+    cmake_lists_path = os.path.join(ehunter_dir, "CMakeLists.txt")
+    if os.path.isfile(cmake_lists_path):
+        with open(cmake_lists_path) as f:
+            match = re.search(r"set\(GQ_MODEL_FILE\s+\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^)\s]+)\)", f.read())
+        if match and os.path.isfile(os.path.join(ehunter_dir, match.group(1))):
+            return os.path.join(ehunter_dir, match.group(1))
     others = sorted((p for p in glob.glob(os.path.join(HERE, "model", "*.json.gz"))
                      if os.path.abspath(p) != os.path.abspath(new_model)),
                     key=_model_sort_key)
@@ -183,6 +188,191 @@ def paired_gated_mae_by_motif_size_category(prev, new, samples):
     return rows
 
 
+def _paired_metric_statistics(prev_vals, new_vals, higher_is_better):
+    """Per-sample paired bootstrap stats for an arbitrary metric array pair.
+
+    ``winner`` is "new" if the 95% bootstrap interval of ``new - prev`` is strictly on the favorable side of 0,
+    "prev" if strictly on the unfavorable side, "tie" if it includes 0, or "too few samples" below
+    ``MIN_SAMPLES_FOR_VERDICT``.
+    """
+    prev_vals = np.asarray(prev_vals, dtype=float)
+    new_vals = np.asarray(new_vals, dtype=float)
+    ok = np.isfinite(prev_vals) & np.isfinite(new_vals)
+    prev_vals, new_vals = prev_vals[ok], new_vals[ok]
+    if len(prev_vals) == 0:
+        return None
+    deltas = new_vals - prev_vals
+    low, high = _bootstrap_mean_interval(deltas)
+    if len(deltas) < MIN_SAMPLES_FOR_VERDICT:
+        winner = "too few samples"
+    elif higher_is_better:
+        winner = "new" if low > 0 else "prev" if high < 0 else "tie"
+    else:
+        winner = "new" if high < 0 else "prev" if low > 0 else "tie"
+    return {
+        "n_samples": len(deltas),
+        "prev_mean": float(prev_vals.mean()),
+        "new_mean": float(new_vals.mean()),
+        "deltas": deltas,
+        "interval": (float(low), float(high)),
+        "winner": winner,
+        "higher_is_better": higher_is_better,
+    }
+
+
+def paired_early_warning_comparison(ew_prev, ew_new, samples):
+    """Per-sample paired verdict checks for ``heldout.all_loci_early_warning_multi``."""
+    if ew_prev is None or ew_new is None:
+        return []
+    prev_ps, new_ps = ew_prev.get("per_sample", {}), ew_new.get("per_sample", {})
+    common = [s for s in samples if s in prev_ps and s in new_ps]
+    if not common:
+        return []
+    rows = []
+    for key, label, higher_is_better in (
+            ("auc_miss", "quick early-warning AUC(miss)", True),
+            ("recall_at_0.01", "quick early-warning recall@1%", True),
+            ("recall_at_0.05", "quick early-warning recall@5%", True)):
+        if not all(key in prev_ps[s] and key in new_ps[s] for s in common):
+            continue
+        stats = _paired_metric_statistics(
+            [prev_ps[s][key] for s in common], [new_ps[s][key] for s in common],
+            higher_is_better=higher_is_better)
+        if stats is not None:
+            rows.append({"metric": key, "label": label, **stats})
+    return rows
+
+
+def paired_full_spanning_all_loci_comparison(fs_prev, fs_new, samples):
+    """Per-sample paired verdict checks for ``heldout.all_loci_full_spanning_multi``."""
+    if fs_prev is None or fs_new is None:
+        return []
+    prev_ps, new_ps = fs_prev.get("per_sample", {}), fs_new.get("per_sample", {})
+    common = [s for s in samples if s in prev_ps and s in new_ps]
+    if not common:
+        return []
+    rows = []
+    for sl, key, label, higher_is_better in (
+            ("all", "nll", "full_spanning all-loci NLL", False),
+            ("all", "auc_err", "full_spanning all-loci AUC(err)", True),
+            ("hom_ref_exact", "share_below_half", "full_spanning hom-ref&eh==ref pOk<0.5", False)):
+        vals_p = [prev_ps[s][sl][key] for s in common if sl in prev_ps[s] and prev_ps[s][sl].get("n", 0) > 0]
+        vals_n = [new_ps[s][sl][key] for s in common if sl in new_ps[s] and new_ps[s][sl].get("n", 0) > 0]
+        if len(vals_p) != len(vals_n) or not vals_p:
+            continue
+        stats = _paired_metric_statistics(vals_p, vals_n, higher_is_better=higher_is_better)
+        if stats is not None:
+            rows.append({"slice": sl, "metric": key, "label": label, **stats})
+    return rows
+
+
+# Known-pathogenic-expansions clinical ship gate limits (see
+# report/genotype_quality_model_with_simulated_expansions_20261104/report.md).
+SHIP_GATE_RUNS = (("seeking_on_minicram", "seeking", 7, 12),
+                  ("optimized_streaming_on_minicram", "optimized-streaming", 6, 12))
+
+
+def default_ship_gate_paths():
+    """Returns ``(findings_tsv, minicram_results_dir)`` if both exist locally, else ``(None, None)``."""
+    jsons_dir = os.path.join(
+        dataset.EXPANSIONHUNTER_BW2_REPO, "test_local_cases_with_known_pathogenic_expansions",
+        "old_results_before_genotype_quality_model_20261028")
+    candidates = sorted(glob.glob(os.path.join(
+        HERE, "simulated_expansions", "work", "retraining_scripts", "ship_gate", "outside_tests",
+        "*", "known_expansions_scored_entries_only.known_findings.tsv")))
+    if candidates and os.path.isdir(jsons_dir):
+        return candidates[-1], jsons_dir
+    return None, None
+
+
+def _score_ship_gate_rows(rows_df, compiled_model):
+    """Scores a DataFrame of clinical minicram long-allele rows with a compiled model."""
+    out = np.full((len(rows_df), M.N_CLASSES), np.nan, dtype=np.float64)
+    regimes = np.asarray(
+        features.genotyping_regime_of(rows_df["genotyping_branch"], rows_df["spanning_at_called"]), dtype=object)
+    for regime in features.GENOTYPING_REGIMES:
+        mask = regimes == regime
+        if not mask.any():
+            continue
+        comp, branch, names = compiled_model["regimes"][regime]
+        X, _ = features.build_matrix(rows_df.iloc[mask], branch, names)
+        out[mask] = M.round_like_emitted(M.predict_proba_json(comp, X))
+    return out
+
+
+def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minicram_results_dir):
+    """Scores both models on the 30 confirmed pathogenic expansion minicram cases and checks ship-gate limits."""
+    if not findings_tsv or not minicram_results_dir:
+        return None
+    if not os.path.exists(findings_tsv) or not os.path.isdir(minicram_results_dir):
+        return None
+    findings = pd.read_csv(findings_tsv, sep="\t")
+    findings = findings[findings["finding"] == "expected expanded"]
+    if "new pOk" in findings.columns:
+        findings = findings[findings["new pOk"].notna()]
+    checks = []
+    json_cache = {}
+    for run_name, run_label, max_doubted, min_under_too_short in SHIP_GATE_RUNS:
+        sub = findings[findings["run"] == run_name]
+        extracted = []
+        meta = []
+        for rec in sub.to_dict("records"):
+            sample_id = rec["sample_id"]
+            locus_id = rec["locus_id"]
+            cache_key = (run_name, sample_id)
+            if cache_key not in json_cache:
+                jpath = os.path.join(minicram_results_dir, run_name, sample_id, "%s.json.gz" % sample_id)
+                json_cache[cache_key] = list(eh_json.extract_rows(jpath)) if os.path.exists(jpath) else []
+            locus_rows = [r for r in json_cache[cache_key]
+                          if r["locus_id"] == locus_id and r.get("has_own_quality_metrics", True)]
+            if not locus_rows:
+                continue
+            extracted.append(max(locus_rows, key=lambda r: r["eh"]))
+            meta.append(rec)
+        if not extracted:
+            continue
+        df = pd.DataFrame(extracted)
+        meta_df = pd.DataFrame(meta)
+        prev_proba = _score_ship_gate_rows(df, prev_compiled)
+        new_proba = _score_ship_gate_rows(df, new_compiled)
+
+        long_call = pd.to_numeric(meta_df["long_call"], errors="coerce")
+        pathogenic_min = pd.to_numeric(meta_df["pathogenic_min"], errors="coerce")
+        validated = pd.to_numeric(meta_df.get("validated_size", np.nan), errors="coerce")
+        certainly_short = (long_call < pathogenic_min).to_numpy(bool)
+        under_call = (certainly_short | (validated.notna() & (validated > long_call + 0.5)).to_numpy(bool))
+
+        n_cases = len(df)
+        n_under = int(under_call.sum())
+        prev_doubted = int((prev_proba[:, features.TOO_LONG] >= 0.5).sum())
+        new_doubted = int((new_proba[:, features.TOO_LONG] >= 0.5).sum())
+        prev_under_ts = int(((prev_proba[:, features.TOO_SHORT] >= 0.5) & under_call).sum())
+        new_under_ts = int(((new_proba[:, features.TOO_SHORT] >= 0.5) & under_call).sum())
+        prev_cert_doubted = int(((prev_proba[:, features.TOO_LONG] >= 0.5) & certainly_short).sum())
+        new_cert_doubted = int(((new_proba[:, features.TOO_LONG] >= 0.5) & certainly_short).sum())
+
+        checks.append({
+            "label": "ship gate %s: doubted (pTooLong>=0.5, of %d)" % (run_label, n_cases),
+            "prev": prev_doubted, "new": new_doubted, "limit_str": "<= %d" % max_doubted,
+            "passed": new_doubted <= max_doubted,
+        })
+        if n_under > 0:
+            checks.append({
+                "label": "ship gate %s: under-calls said too short (of %d)" % (run_label, n_under),
+                "prev": prev_under_ts, "new": new_under_ts, "limit_str": ">= %d" % min_under_too_short,
+                "passed": new_under_ts >= min_under_too_short,
+            })
+        checks.append({
+            "label": "ship gate %s: certainly-too-short doubted (of %d)" % (run_label, int(certainly_short.sum())),
+            "prev": prev_cert_doubted, "new": new_cert_doubted, "limit_str": "info",
+            "passed": True,
+        })
+    if not checks:
+        return None
+    failures = [c["label"] for c in checks if not c["passed"]]
+    return {"checks": checks, "failures": failures, "passed": not failures}
+
+
 def verdict_of(rows):
     """Returns ``(verdict sentence, {winner: number of strata})`` for ``paired_gated_mae_comparison`` rows.
 
@@ -203,13 +393,16 @@ def verdict_of(rows):
     return verdict, wins
 
 
-def compare(new_model, prev_model, data_dir, max_alleles):
+def compare(new_model, prev_model, data_dir, max_alleles, ship_gate_findings=None, ship_gate_jsons_dir=None,
+            skip_ship_gate=False):
     """Applies both models to the held-out parquets and prints the per-regime comparison."""
     paths = sorted(p for p in (os.path.join(data_dir, "real_43", "%s.parquet" % s)
                                for s in heldout.SAMPLES) if os.path.exists(p))
     if not paths:
         print("\n[compare_models] skipped: no held-out parquets under %s/real_43/ -- build them with "
-              "heldout.py --build-only, or pass the --data-dir that holds them." % data_dir)
+              "heldout.py --data-dir %s --build-only (or, for the homopolymer hand-off fix extraction, with "
+              "build_per_source_parquets_with_homopolymer_handoff_fix.py), or pass the --data-dir that holds them."
+              % (data_dir, data_dir))
         return
     if prev_model is None:
         print("\n[compare_models] skipped: no previous model found to compare against.")
@@ -217,72 +410,121 @@ def compare(new_model, prev_model, data_dir, max_alleles):
     if os.path.abspath(prev_model) == os.path.abspath(new_model):
         print("\n[compare_models] skipped: previous model resolves to the new model itself.")
         return
-    print("\n==================== MODEL COMPARISON (held-out HPRC, %d samples, cap %s alleles/sample) "
+    print("\n==================== MODEL COMPARISON (held-out HPRC, %d samples, cap %s alleles/regime/sample) "
           "====================" % (len(paths), max_alleles or "none"))
     print("  prev: %s" % os.path.basename(prev_model))
     print("  new:  %s" % os.path.basename(new_model))
-    # A feature-contract change is the MAIN reason to run this comparison (does the model with the new
-    # features actually beat the deployed one?), so differing contracts are reported, not a reason to
-    # skip: run_eval builds each model's matrix from that model's own declared feature_names, and both
-    # models still score the same rows of the same parquets.
-    prev_names, new_names = (M.feature_names_of(M.load(p), p) for p in (prev_model, new_model))
+    # Load and compile each model once; both feature-contract comparison and all row-set evaluations
+    # reuse these compact compiled structures (raw JSON dicts are released immediately).
+    prev_compiled = M.load_compiled(prev_model)
+    new_compiled = M.load_compiled(new_model)
+    prev_names, new_names = prev_compiled["declared"], new_compiled["declared"]
     if prev_names != new_names:
-        added = [f for f in new_names[features.BRANCH_FULL] if f not in prev_names[features.BRANCH_FULL]]
-        dropped = [f for f in prev_names[features.BRANCH_FULL] if f not in new_names[features.BRANCH_FULL]]
-        print("  note: the two models declare different feature contracts (prev %d/%d quick/full, new "
-              "%d/%d); added: %s; dropped: %s"
+        print("  note: the two models declare different feature contracts (prev %d/%d quick/full, new %d/%d)"
               % (len(prev_names[features.BRANCH_QUICK]), len(prev_names[features.BRANCH_FULL]),
-                 len(new_names[features.BRANCH_QUICK]), len(new_names[features.BRANCH_FULL]),
-                 ", ".join(added) or "(none)", ", ".join(dropped) or "(none)"))
+                 len(new_names[features.BRANCH_QUICK]), len(new_names[features.BRANCH_FULL])))
+        for branch in (features.BRANCH_QUICK, features.BRANCH_FULL):
+            print("    %s branch: added: %s; dropped: %s" % (
+                branch, ", ".join(f for f in new_names[branch] if f not in prev_names[branch]) or "(none)",
+                ", ".join(f for f in prev_names[branch] if f not in new_names[branch]) or "(none)"))
     # Every row, and the rows whose truth the person's own short reads don't contradict (the rows training uses).
     # Neither score alone can be trusted (the first penalizes a model that is right where the truth is wrong, the
     # second can't see a model that trusts misleading reads), so a new model should be no worse on either.
+    # Stale or missing marks only cost the second row set: the first doesn't read them.
     row_sets = [("every held-out row", False)]
-    unmarked = dataset.parquets_without_the_short_read_truth_check(paths)
-    if unmarked:
-        print("  note: %d of %d held-out parquets were never checked against short reads, so only every row is scored; "
-              "run check_truth_genotypes_against_short_reads.py --mark to also score without the rows whose truth the "
-              "reads contradict" % (len(unmarked), len(paths)))
-    else:
+    try:
+        dataset.assert_parquets_were_checked_against_short_reads(paths)
         row_sets.append(("rows whose truth the short reads don't contradict", True))
+    except RuntimeError as e:
+        print("  note: only every row is scored, not the rows whose truth the short reads don't contradict: %s" % e)
+
+    drop_modes = tuple(drop for _, drop in row_sets)
+    eval_results = heldout.eval_models_single_pass(
+        paths, [("prev", prev_model, prev_compiled), ("new", new_model, new_compiled)],
+        max_alleles, drop_modes=drop_modes)
+    early_warning_results = heldout.all_loci_early_warning_multi(
+        paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
+    full_spanning_all_loci_results = heldout.all_loci_full_spanning_multi(
+        paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
+
+    ship_gate = None
+    if not skip_ship_gate:
+        if ship_gate_findings is None or ship_gate_jsons_dir is None:
+            def_f, def_j = default_ship_gate_paths()
+            ship_gate_findings = ship_gate_findings or def_f
+            ship_gate_jsons_dir = ship_gate_jsons_dir or def_j
+        ship_gate = evaluate_clinical_ship_gate(prev_compiled, new_compiled, ship_gate_findings, ship_gate_jsons_dir)
+
     verdicts = []
+    samples = [os.path.splitext(os.path.basename(p))[0] for p in paths]
     for row_set, drop in row_sets:
-        verdicts.append((row_set, _compare_on_row_set(paths, prev_model, new_model, max_alleles, row_set, drop)))
-    if len(verdicts) > 1:
-        lost = [row_set for row_set, wins in verdicts if wins["prev"]]
-        n_judged = sum(wins["new"] + wins["prev"] + wins["tie"] for _, wins in verdicts)
-        n_too_few_samples = sum(wins["too few samples"] for _, wins in verdicts)
-        print("\n  COMBINED VERDICT: %s" % (
-            "the new model loses strata in: %s" % "; ".join(lost) if lost
-            else "no stratum in either row set had enough samples to judge" if not n_judged
-            else "the new model loses no judged stratum in either row set (%d strata had too few samples to judge)"
-                 % n_too_few_samples))
+        prev_res, _ = eval_results[("prev", drop)]
+        new_res, _ = eval_results[("new", drop)]
+        ew_prev = early_warning_results[("prev", drop)]
+        ew_new = early_warning_results[("new", drop)]
+        fs_prev = full_spanning_all_loci_results[("prev", drop)]
+        fs_new = full_spanning_all_loci_results[("new", drop)]
+        verdicts.append((row_set, _print_row_set_comparison(
+            samples, prev_res, new_res, ew_prev, ew_new, row_set, fs_prev=fs_prev, fs_new=fs_new)))
+    if ship_gate is not None:
+        print_ship_gate_comparison(ship_gate)
+    elif not skip_ship_gate:
+        print("\n  clinical 30-case ship gate: skipped (pass --ship-gate-findings and --ship-gate-jsons-dir)")
+
+    lost_details = []
+    n_judged = 0
+    n_too_few_samples = 0
+    for row_set, wins in verdicts:
+        n_judged += wins["new"] + wins["prev"] + wins["tie"]
+        n_too_few_samples += wins["too few samples"]
+        if wins["prev"]:
+            lost_details.append("%s (%s)" % (row_set, ", ".join(wins.get("lost_labels", []))))
+    if ship_gate is not None and not ship_gate["passed"]:
+        lost_details.append("clinical ship gate (%s)" % ", ".join(ship_gate["failures"]))
+    print("\n  COMBINED VERDICT: %s" % (
+        "REGRESSION / GATE FAILURE in: %s" % "; ".join(lost_details) if lost_details
+        else "no check had enough samples to judge" if not n_judged
+        else "PASS — new model loses no judged MAE or all-loci check%s (%d checks had too few samples to judge)"
+             % (" and passes clinical ship gate" if ship_gate is not None else "", n_too_few_samples)))
     print("=" * 108)
 
 
-def _compare_on_row_set(paths, prev_model, new_model, max_alleles, row_set, drop_truth_contradicted_by_short_reads):
-    """Scores both models on one set of held-out rows, prints the comparison and returns ``verdict_of``'s wins."""
+def _print_row_set_comparison(samples, prev, new, ew_prev, ew_new, row_set, fs_prev=None, fs_new=None):
+    """Prints the paired comparison for one pre-scored set of held-out rows and returns combined verdict wins."""
     print("\n---------------- scored on %s ----------------" % row_set)
-    # run_eval writes an out_json + violin npz; both are throwaway here, so use a temp dir.
-    with tempfile.TemporaryDirectory() as td:
-        prev, new = (heldout.run_eval(paths, model, os.path.join(td, name), max_alleles,
-                                      drop_truth_contradicted_by_short_reads=drop_truth_contradicted_by_short_reads)
-                     for model, name in ((prev_model, "prev.json"), (new_model, "new.json")))
-
     print("  scope: alleles at loci whose truth genotype differs from the reference (run_eval leaves out truth "
-          "hom-ref loci; the all-loci early-warning section below scores them), and one row per emitted "
-          "quality-metric entry (the second copy of a homozygous call is not scored, so a missed heterozygous "
-          "allele is not counted).")
-    print("  verdict: per genotyping regime and motif stratum, the per-sample paired difference in gated MAE "
-          "(new - prev) with a %d-resample bootstrap 95%% interval over samples (every sample weighted equally); "
-          "a stratum is won only when the interval excludes 0. The intervals are not adjusted for the number of "
-          "strata, so a single win or loss can be chance. The other rows are context and are not counted."
+          "hom-ref loci; the all-loci sections below score them), and one row per emitted "
+          "quality-metric entry (a homozygous call is scored once, against the worse of its two truth alleles "
+          "when one of them is wrong; companion 2-allele diploid MAE is printed alongside).")
+    print("  verdict: per-sample paired bootstrap 95%% intervals (%d resamples, every sample weighted equally) "
+          "across the 6 variant-locus gated MAE strata PLUS all-loci quick early-warning and all-loci "
+          "full_spanning checks; a check is won/lost only when its interval excludes 0."
           % BOOTSTRAP_RESAMPLES)
-
-    samples = [os.path.splitext(os.path.basename(p))[0] for p in paths]
-    wins = print_paired_comparison(paired_gated_mae_comparison(prev, new, samples), samples)
+    mae_rows = paired_gated_mae_comparison(prev, new, samples)
+    wins = print_paired_comparison(mae_rows, samples)
     print_motif_size_category_comparison(paired_gated_mae_by_motif_size_category(prev, new, samples))
-    _print_all_loci_early_warning(paths, prev_model, new_model, drop_truth_contradicted_by_short_reads)
+    ew_rows = paired_early_warning_comparison(ew_prev, ew_new, samples)
+    print_early_warning_comparison(ew_prev, ew_new, ew_rows)
+    fs_rows = paired_full_spanning_all_loci_comparison(fs_prev, fs_new, samples)
+    print_full_spanning_all_loci_comparison(fs_prev, fs_new, fs_rows)
+
+    lost_labels = ["%s/%s" % (r["regime"], r["stratum"]) for r in mae_rows if r["winner"] == "prev"]
+    for extra_rows in (ew_rows, fs_rows):
+        for r in extra_rows:
+            wins[r["winner"]] += 1
+            if r["winner"] == "prev":
+                lost_labels.append(r["label"])
+    wins["lost_labels"] = lost_labels
+    if ew_rows or fs_rows:
+        judged = wins["new"] + wins["prev"] + wins["tie"]
+        all_verdict = ("NEW is better in %d of %d judged checks, worse in none" % (wins["new"], judged)
+                       if wins["new"] and not wins["prev"]
+                       else "PREVIOUS is better in %d of %d judged checks, worse in none" % (wins["prev"], judged)
+                       if wins["prev"] and not wins["new"]
+                       else "MIXED (lost: %s)" % ", ".join(lost_labels) if wins["new"] and wins["prev"]
+                       else "NO CLEAR DIFFERENCE")
+        print("\n  ROW-SET VERDICT (MAE + all-loci): %s  (new: %d, prev: %d, tie: %d, too few: %d)"
+              % (all_verdict, wins["new"], wins["prev"], wins["tie"], wins["too few samples"]))
     return wins
 
 
@@ -295,6 +537,10 @@ def print_paired_comparison(rows, samples):
         print("\n  [%s, %s] n=%d alleles in %d samples  (raw MAE %.4f, identical input for both)"
               % (row["regime"], row["stratum"], p["n"], len(deltas), p["mae_raw"]))
         print("     %-34s prev %-9.4f new %-9.4f" % ("gated MAE, pooled over alleles", p["mae_gated"], n["mae_gated"]))
+        if p.get("diploid_n") and n.get("diploid_n"):
+            print("     %-34s prev %-9.4f new %-9.4f  (raw %.4f, diploid n=%d)"
+                  % ("diploid 2-allele gated MAE", p["diploid_mae_gated"], n["diploid_mae_gated"],
+                     p["diploid_mae_raw"], p["diploid_n"]))
         print("     %-34s prev %-9.4f new %-9.4f -> %s"
               % ("gated MAE, mean over samples", row["prev_mean_over_samples"], row["new_mean_over_samples"],
                  row["winner"]))
@@ -310,7 +556,7 @@ def print_paired_comparison(rows, samples):
                 ("net helped (pOk<0.5)", p["helped_lt"] - p["hurt_lt"], n["helped_lt"] - n["hurt_lt"], "%-+9d")):
             print("     %-34s prev %s new %s" % (label, fmt % pv, fmt % nv))
     verdict, wins = verdict_of(rows)
-    print("\n  VERDICT: %s  (strata won -- new: %d, prev: %d, no clear difference: %d, too few samples "
+    print("\n  MAE VERDICT: %s  (strata won -- new: %d, prev: %d, no clear difference: %d, too few samples "
           "(< %d) to judge: %d)" % (verdict, wins["new"], wins["prev"], wins["tie"], MIN_SAMPLES_FOR_VERDICT,
                                     wins["too few samples"]))
     return wins
@@ -331,20 +577,13 @@ def print_motif_size_category_comparison(rows):
                  row["deltas"].mean(), row["interval"][0], row["interval"][1], row["winner"]))
 
 
-def _print_all_loci_early_warning(paths, prev_model, new_model, drop_truth_contradicted_by_short_reads=False):
-    """Prints ``heldout.all_loci_early_warning`` for both models, when the held-out parquets have hom-ref loci."""
-    print_early_warning_comparison(*(heldout.all_loci_early_warning(
-        paths, p, drop_truth_contradicted_by_short_reads=drop_truth_contradicted_by_short_reads)
-        for p in (prev_model, new_model)))
-
-
-def print_early_warning_comparison(prev, new):
-    """Prints two models' ``heldout.all_loci_early_warning`` results (None: no parquet had hom-ref loci)."""
+def print_early_warning_comparison(prev, new, paired_rows=None):
+    """Prints two models' ``heldout.all_loci_early_warning_multi`` results (None: no parquet had hom-ref loci)."""
     if prev is None:
         print("\n  all-loci early warning: skipped (no held-out parquet was built with --keep-hom-ref-loci)")
         return
     print("\n  ALL-LOCI EARLY WARNING (fast path, %d samples with hom-ref loci; a miss is a reference-length call "
-          "whose truth is more than 2 repeats from the reference)" % len(prev["per_sample"]))
+          "whose truth is more than 2 repeats from the reference; counted in verdict)" % len(prev["per_sample"]))
     print("     %-44s prev %-9.3f new %-9.3f" % ("ROC-AUC of 1 - pOk for misses, mean over samples",
                                                  prev["auc_miss_mean"], new["auc_miss_mean"]))
     print("     %-44s prev %-9.3f new %-9.3f" % ("share of fast-path calls below pOk 0.5",
@@ -354,6 +593,45 @@ def print_early_warning_comparison(prev, new):
             print("     %-44s prev %-9.3f new %-9.3f"
                   % ("misses in the lowest %d%% of pOk (%s)" % (round(100 * rate), subset_name),
                      prev["recall"][subset_name][rate], new["recall"][subset_name][rate]))
+    for r in paired_rows or ():
+        print("     [verdict] %-34s prev %-8.4f new %-8.4f delta %+.4f [%+.4f, %+.4f] -> %s"
+              % (r["label"], r["prev_mean"], r["new_mean"], r["deltas"].mean(),
+                 r["interval"][0], r["interval"][1], r["winner"]))
+
+
+def print_full_spanning_all_loci_comparison(prev, new, paired_rows=None):
+    """Prints two models' ``heldout.all_loci_full_spanning_multi`` results (None: no parquet had hom-ref loci)."""
+    if prev is None or new is None:
+        print("\n  all-loci full_spanning: skipped (no held-out parquet was built with --keep-hom-ref-loci)")
+        return
+    print("\n  ALL-LOCI FULL_SPANNING (hom-ref + variant, %d samples with hom-ref loci; mean over samples; "
+          "counted in verdict)" % len(prev["per_sample"]))
+    print("     %-22s %9s  %-15s  %-15s  %-15s  %-15s"
+          % ("slice", "alleles", "mean pOk", "pOk < 0.5", "AUC(err)", "NLL"))
+    for key, label in (("all", "ALL full_spanning"), ("variant", "Variant loci"),
+                       ("hom_ref", "Hom-ref loci"), ("hom_ref_exact", "Hom-ref & eh==ref")):
+        ps, ns = prev["slices"][key], new["slices"][key]
+        if not ps["n"]:
+            continue
+        auc_str = ("%.3f -> %.3f" % (ps["auc_err_mean"], ns["auc_err_mean"])
+                   if not (np.isnan(ps["auc_err_mean"]) and np.isnan(ns["auc_err_mean"])) else "      —")
+        print("     %-22s %9d  %.3f -> %.3f   %.3f -> %.3f   %-15s  %.3f -> %.3f"
+              % (label, ps["n"], ps["mean_pok_mean"], ns["mean_pok_mean"],
+                 ps["share_below_half_mean"], ns["share_below_half_mean"], auc_str,
+                 ps["nll_mean"], ns["nll_mean"]))
+    for r in paired_rows or ():
+        print("     [verdict] %-34s prev %-8.4f new %-8.4f delta %+.4f [%+.4f, %+.4f] -> %s"
+              % (r["label"], r["prev_mean"], r["new_mean"], r["deltas"].mean(),
+                 r["interval"][0], r["interval"][1], r["winner"]))
+
+
+def print_ship_gate_comparison(ship_gate):
+    """Prints the clinical 30-case pathogenic expansion ship-gate summary."""
+    print("\n  CLINICAL SHIP GATE (confirmed pathogenic expansions on patient minicrams; counted in verdict)")
+    for c in ship_gate["checks"]:
+        status = "PASS" if c["passed"] else "FAIL"
+        print("     %-52s prev %-4d new %-4d (limit %-6s) -> %s"
+              % (c["label"], c["prev"], c["new"], c["limit_str"], status))
 
 
 def main():
@@ -365,13 +643,20 @@ def main():
     parser.add_argument("--data-dir", default=os.path.join(HERE, "data_eval_43"),
                         help="dir holding the held-out real_43/<sample>.parquet files")
     parser.add_argument("--max-alleles-per-sample", type=int, default=gen_datasets.EVAL_CAP_DEFAULT,
-                        help="seeded per-sample allele cap (0 = all alleles); both models use the same "
-                             "cap+seed so they score identical rows. Defaults to the same cap the report's "
-                             "held-out section uses (gen_datasets.EVAL_CAP_DEFAULT) so the new model's "
-                             "numbers match it.")
+                        help="seeded per-regime per-sample allele cap (0 = all alleles); both models use the same "
+                             "cap+seed so they score identical rows. Defaults to gen_datasets.EVAL_CAP_DEFAULT.")
+    parser.add_argument("--ship-gate-findings", default=None,
+                        help="optional known_findings TSV for the 30-case clinical ship gate (auto-discovered if omitted)")
+    parser.add_argument("--ship-gate-jsons-dir", default=None,
+                        help="optional directory of minicram JSONs for the 30-case clinical ship gate")
+    parser.add_argument("--skip-ship-gate", action="store_true",
+                        help="skip the clinical 30-case pathogenic expansion ship gate check")
     args = parser.parse_args()
     compare(args.new_model, args.prev_model or default_prev_model(args.new_model),
-            args.data_dir, args.max_alleles_per_sample)
+            args.data_dir, args.max_alleles_per_sample,
+            ship_gate_findings=args.ship_gate_findings,
+            ship_gate_jsons_dir=args.ship_gate_jsons_dir,
+            skip_ship_gate=args.skip_ship_gate)
 
 
 if __name__ == "__main__":
