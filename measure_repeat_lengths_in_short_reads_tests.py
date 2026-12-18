@@ -48,20 +48,33 @@ class FlankMatchPositionsTest(unittest.TestCase):
 class MeasureReadTest(unittest.TestCase):
     def test_spanning_read(self):
         read = LEFT_CONTEXT[-30:] + "CAG" * 7 + RIGHT_CONTEXT[:30]
-        kind, start, end = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
+        kind, start, end, run = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
         self.assertEqual((kind, end - start), ("s", 21))
 
     def test_reads_ending_inside_the_repeat_give_lower_bounds(self):
         read = LEFT_CONTEXT[-40:] + "CAG" * 30
-        kind, start, end = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
+        kind, start, end, run = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
         self.assertEqual((kind, end - start), ("l", 90))
         read = "AG" + "CAG" * 30 + RIGHT_CONTEXT[:40]
-        kind, start, end = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
+        kind, start, end, run = measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG")
         self.assertEqual((kind, end - start), ("r", 92))
 
     def test_one_sided_read_not_ending_in_the_motif_is_not_measured(self):
         read = LEFT_CONTEXT[-40:] + "CAG" * 5 + "TTTTTTTTTTTTTTTT"
         self.assertIsNone(measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG"))
+
+    def test_motif_run_stops_where_a_one_sided_read_turns_impure(self):
+        impure = "CAGCAGCAA" * 6  # 1 mismatch per 9 bp
+        kind, start, end, run = measure.measure_read(LEFT_CONTEXT[-40:] + "CAG" * 5 + impure + "CAGCAGCAG", LEFT_FLANK,
+                                                RIGHT_FLANK, "CAG")
+        self.assertEqual((kind, end - start, run), ("l", 78, 41))  # its 3rd mismatch, at 42 bp, exceeds 42 // 16
+        kind, start, end, run = measure.measure_read("CAGCAGCAG" + impure + "CAG" * 5 + RIGHT_CONTEXT[:40], LEFT_FLANK,
+                                                RIGHT_FLANK, "CAG")
+        self.assertEqual((kind, end - start, run), ("r", 78, 24))  # reversed, mismatches at 16 and 25 bp
+        # A locus whose own reference is as impure is measured through such interruptions.
+        kind, start, end, run = measure.measure_read(LEFT_CONTEXT[-40:] + "CAG" * 5 + impure + "CAGCAGCAG", LEFT_FLANK,
+                                                RIGHT_FLANK, "CAG", reference_mismatch_rate=1 / 9)
+        self.assertEqual((kind, end - start, run), ("l", 78, 78))
 
     def test_a_flank_found_twice_makes_the_read_unmeasurable(self):
         read = LEFT_FLANK + "CAG" * 3 + LEFT_FLANK + "CAG" * 3 + RIGHT_FLANK
@@ -133,7 +146,7 @@ class MeasureLociTest(unittest.TestCase):
         self.assertEqual(rows[0]["n_reads_overlapping"], 3)
         self.assertEqual(rows[0]["n_reads_mapq_below_20"], 1)
         self.assertTrue(rows[0]["has_unique_flanks_next_to_locus"])
-        self.assertEqual(rows[0]["measured_reads"].split(","), ["s:21:60:40:+", "l:60:60:40:-", "s:21:5:40:+"])
+        self.assertEqual(rows[0]["measured_reads"].split(","), ["s:21:60:40:+:21", "l:60:60:40:-:60", "s:21:5:40:+:21"])
 
     def test_one_sided_read_aligned_through_a_variant_opposite_flank_is_not_measured(self):
         # The right flank's base next to the repeat differs, so the flank isn't matched; the read aligns on through it

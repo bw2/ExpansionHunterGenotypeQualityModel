@@ -101,18 +101,21 @@ CONTRADICTING_JUDGMENTS = (SPANNING_READS_SHOW_AN_ALLELE_THE_TRUTH_LACKS, READS_
 
 def parse_measured_reads(measured_reads, motif_size):
     """Returns the measured reads with mapping quality >= ``MIN_MAPPING_QUALITY`` as (kind, repeats, mean base quality,
-    whether the motif run is at the read's sequencing 3' end, length in bp) tuples; kind is s (spanning) or l / r
-    (one-sided, a lower bound).
+    whether the motif run is at the read's sequencing 3' end, motif run length in bp) tuples; kind is s (spanning) or
+    l / r (one-sided, a lower bound).
 
-    Lengths become repeat counts the way the truth set counts them: floor(length in bp / motif length). The length in
-    bp is kept for the > ``MAX_SPANNABLE_ALLELE_BP`` test, which flooring would otherwise shorten by a partial repeat.
+    Lengths become repeat counts the way the truth set counts them: floor(length in bp / motif length). The motif run
+    length in bp (how far the read stays close to motif copies from its flank; the whole length in measurements made
+    before it was recorded) is kept for the > ``MAX_SPANNABLE_ALLELE_BP`` test, which flooring would otherwise shorten
+    by a partial repeat and which a one-sided read ending in an impure continuation of the repeat would otherwise pass.
     """
     reads = []
     for read in filter(None, measured_reads.split(",")):
-        kind, length_bp, mapping_quality, base_quality, strand = read.split(":")
+        kind, length_bp, mapping_quality, base_quality, strand, *motif_run_bp = read.split(":")
         if int(mapping_quality) >= MIN_MAPPING_QUALITY:
             run_at_3_prime_end = (kind == "l" and strand == "+") or (kind == "r" and strand == "-")
-            reads.append((kind, int(length_bp) // motif_size, int(base_quality), run_at_3_prime_end, int(length_bp)))
+            reads.append((kind, int(length_bp) // motif_size, int(base_quality), run_at_3_prime_end,
+                          int(motif_run_bp[0] if motif_run_bp else length_bp)))
     return reads
 
 
@@ -127,7 +130,7 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
       (B) >= 4 reads, >= 25% of the measured reads, >= 2 repeats and >= 3 bp longer than the truth's long allele, of
           which >= 3 are robust (base quality >= 20, and spanning or with the motif run at the read's sequencing 5'
           end, where low-quality tails and poly-G artifacts can't produce it), and >= 2 spanning within 1 repeat of a
-          common length unless >= 2 robust ones show an allele too long to be spanned (> 90 bp: shorter one-sided
+          common length unless >= 2 robust ones show an allele too long to be spanned (a motif run > 90 bp: shorter one-sided
           reads alone mean nothing, since spanning reads would show such an allele);
     - and the truth genotype can't explain the reads: it is homozygous (the reads show a second allele), or one of its
       alleles short enough to be spanned has <= 10% of >= 8 clean spanning reads, or, for (B), its long allele is too

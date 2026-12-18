@@ -25,8 +25,9 @@ A flank match counts only where the read's alignment (position and CIGAR) puts i
 reference position, because a person's haplotype can carry a near-copy of a flank inside the repeat. The bases next to
 the repeat must match exactly because a mismatch there can come from a deletion that removes the flank's last bases.
 
-Each measured read is stored as "kind:length_bp:mapping_quality:mean_base_quality:strand", the mean base quality over
-the measured part of the read, so the judging thresholds can change without fetching reads again. A one-sided read's
+Each measured read is stored as "kind:length_bp:mapping_quality:mean_base_quality:strand:motif_run_bp", the mean base
+quality over the measured part of the read and the motif run's length (``motif_run_prefix_length``: how far the
+measured part stays close to motif copies, from the flank), so the judging thresholds can change without fetching reads again. A one-sided read's
 motif run is at its sequencing 3' end when it is l and + or r and -, which is where two-color poly-G artifacts appear.
 
 Standard library only, so it runs in any image with Python 3 and samtools.
@@ -35,6 +36,7 @@ Standard library only, so it runs in any image with Python 3 and samtools.
 import bisect
 import csv
 import gzip
+import math
 import os
 import re
 import sys
@@ -46,6 +48,12 @@ MAX_FLANK_ALIGNMENT_OFFSET_BP = 10
 # Extra bases fetched around each locus's flanks, so samtools returns every read that reaches a flank.
 REGION_PADDING_BP = 5
 MIN_PURE_END_BP = 8
+# Each read's motif run is also measured: from the flank to where it has more than 1 mismatch per this many bases (or
+# more than 1, or more than the locus's reference sequence has at the same rate). At a pure locus inside a longer
+# impure repeat (e.g. TGG at chr18:79633485, followed by ~100 bp of mixed GTG/ATG/ACG), a one-sided read whose end lies
+# in the impure part is measured to its end, but its motif run stops near the locus, so it doesn't show an allele too
+# long to be spanned.
+MIN_ONE_SIDED_RUN_BP_PER_MISMATCH = 16
 OUTPUT_COLUMNS = ("locus_id", "has_unique_flanks_next_to_locus", "n_reads_overlapping", "n_reads_mapq_below_20",
                   "measured_reads")
 _CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -168,29 +176,38 @@ def motif_rotations(motif):
     return {motif[i:] + motif[:i] for i in range(len(motif))}
 
 
+def motif_mismatches(sequence, motif):
+    """Returns the fewest mismatches between ``sequence`` and consecutive motif copies in any phase."""
+    reps = len(sequence) // len(motif) + 1
+    return min(sum(a != b for a, b in zip(sequence, (rotation * reps)[:len(sequence)]))
+               for rotation in motif_rotations(motif))
+
+
 def is_motif_run(sequence, motif):
-    """True if ``sequence`` is a stretch of consecutive motif copies in any phase (e.g. GCAGCAG for CAG),
-    allowing up to 1 mismatch per ``MIN_PURE_END_BP`` bases so a single sequencing error or interruption
-    at a read's end does not discard a genuine one-sided repeat read."""
-    n = len(sequence)
-    if n == 0:
-        return True
-    max_mismatches = n // MIN_PURE_END_BP
-    reps = n // len(motif) + 1
+    """True if ``sequence`` is a stretch of consecutive motif copies in any phase (e.g. GCAGCAG for CAG), allowing
+    up to 1 mismatch per ``MIN_PURE_END_BP`` bases so a single sequencing error or interruption at a read's end does
+    not discard a genuine one-sided repeat read."""
+    return motif_mismatches(sequence, motif) <= len(sequence) // MIN_PURE_END_BP
+
+
+def motif_run_prefix_length(sequence, motif, reference_mismatch_rate=0.0):
+    """Returns how far ``sequence`` stays motif copies in one phase: up to the first base where its mismatches exceed
+    max(1, length so far // ``MIN_ONE_SIDED_RUN_BP_PER_MISMATCH``, ceil(length so far * ``reference_mismatch_rate``)).
+
+    ``reference_mismatch_rate`` is the locus's own reference mismatches per base, so a repeat whose reference has
+    interruptions isn't cut short at the same interruptions in a read.
+    """
+    reps = len(sequence) // len(motif) + 1
+    longest = 0
     for rotation in motif_rotations(motif):
-        expected = (rotation * reps)[:n]
-        if expected == sequence:
-            return True
-        if max_mismatches > 0:
-            mismatches = 0
-            for a, b in zip(sequence, expected):
-                if a != b:
-                    mismatches += 1
-                    if mismatches > max_mismatches:
-                        break
-            else:
-                return True
-    return False
+        mismatches = 0
+        for length, (a, b) in enumerate(zip(sequence, rotation * reps), 1):
+            mismatches += a != b
+            if mismatches > max(1, length // MIN_ONE_SIDED_RUN_BP_PER_MISMATCH,
+                                math.ceil(length * reference_mismatch_rate)):
+                break
+            longest = max(longest, length)
+    return longest
 
 
 def pure_end_length(motif):
@@ -235,13 +252,14 @@ def longest_suffix_matching_prefix(first, second):
 
 
 def measure_read(sequence, left_flank, right_flank, motif, is_left_match_plausible=None,
-                 is_right_match_plausible=None):
-    """Returns (kind, start, end) for one read, or None if the read can't be measured.
+                 is_right_match_plausible=None, reference_mismatch_rate=0.0):
+    """Returns (kind, start, end, motif run length) for one read, or None if the read can't be measured.
 
     ``kind`` is "s" (spanning: sequence[start:end] is the whole repeat between the flanks), "l" or "r" (anchored on the
     left or right flank only and ending inside the repeat: sequence[start:end] is the part of the repeat the read
-    covers, a lower bound on its length). The optional is_*_match_plausible(match position) functions drop flank
-    matches the read's alignment doesn't support.
+    covers, a lower bound on its length). The motif run length is ``motif_run_prefix_length`` of a one-sided read's
+    part, measured from its flank (the whole part for a spanning read). The optional is_*_match_plausible(match position) functions drop flank
+    matches the read's alignment doesn't support. ``reference_mismatch_rate`` is passed to ``motif_run_prefix_length``.
     """
     left = [p for p in flank_match_positions(sequence, left_flank, is_left_flank=True)
             if is_left_match_plausible is None or is_left_match_plausible(p)]
@@ -252,18 +270,20 @@ def measure_read(sequence, left_flank, right_flank, motif, is_left_match_plausib
     end_bp = pure_end_length(motif)
     if left and right:
         start, end = left[0] + FLANK_BP, right[0]
-        return ("s", start, end) if end >= start else None
+        return ("s", start, end, end - start) if end >= start else None
     if left:
         # A read that stops partway into the right flank isn't inside the repeat at its end, so the bases that match
         # the start of the right flank are cut off first (otherwise flank bases that resemble the motif would count).
         start = left[0] + FLANK_BP
         end = len(sequence) - longest_suffix_matching_prefix(sequence[start:], right_flank)
         if end - start >= end_bp and is_motif_run(sequence[end - end_bp:end], motif):
-            return "l", start, end
+            return "l", start, end, motif_run_prefix_length(sequence[start:end], motif, reference_mismatch_rate)
     if right:
         start = longest_suffix_matching_prefix(left_flank, sequence[:right[0]])
         if right[0] - start >= end_bp and is_motif_run(sequence[start:start + end_bp], motif):
-            return "r", start, right[0]
+            # The run is measured outward from the flank, as a prefix of the reversed sequence.
+            return "r", start, right[0], motif_run_prefix_length(sequence[start:right[0]][::-1], motif[::-1],
+                                                                 reference_mismatch_rate)
     return None
 
 
@@ -313,11 +333,14 @@ def measure_loci(loci, sam_lines, fasta_path):
     index = read_fasta_index(fasta_path + ".fai")
     margin = FLANK_BP + FLANK_UNIQUENESS_WINDOW_BP
     flanks = []
+    reference_mismatch_rates = []
     with open(fasta_path, "rb") as fasta:
         for locus in loci:
             window_start = max(0, locus["start_0based"] - margin)
             window = fetch_reference_sequence(fasta, index, locus["chrom"], window_start, locus["end"] + margin)
             flanks.append(flanks_next_to_locus(window, window_start, locus["start_0based"], locus["end"]))
+            reference = window[locus["start_0based"] - window_start:locus["end"] - window_start]
+            reference_mismatch_rates.append(motif_mismatches(reference, locus["motif"]) / max(1, len(reference)))
     finder = LociByChromosome(loci)
     reads = [[] for _ in loci]
     n_overlapping = [0] * len(loci)
@@ -344,16 +367,16 @@ def measure_loci(loci, sam_lines, fasta_path):
             measured = measure_read(
                 sequence, left_flank, right_flank, locus["motif"],
                 lambda p: is_where_the_read_aligns(positions, p, locus["start_0based"] - FLANK_BP),
-                lambda p: is_where_the_read_aligns(positions, p, locus["end"]))
+                lambda p: is_where_the_read_aligns(positions, p, locus["end"]), reference_mismatch_rates[i])
             # A one-sided read whose alignment covers the whole opposite flank does not end inside the repeat: the person
             # has a variant in that flank, and the motif copies at the read's end come from sequence beyond it.
             if measured and ((measured[0] == "l" and read_end >= locus["end"] + FLANK_BP)
                              or (measured[0] == "r" and read_start <= locus["start_0based"] - FLANK_BP)):
                 measured = None
             if measured:
-                kind, start, end = measured
-                reads[i].append("%s:%d:%d:%d:%s" % (kind, end - start, mapq, mean_base_quality(qualities, start, end),
-                                                    "-" if flag & 0x10 else "+"))
+                kind, start, end, run_bp = measured
+                reads[i].append("%s:%d:%d:%d:%s:%d" % (kind, end - start, mapq, mean_base_quality(qualities, start, end),
+                                                       "-" if flag & 0x10 else "+", run_bp))
     return [{"locus_id": locus["locus_id"],
              "has_unique_flanks_next_to_locus": flanks[i][0] is not None and flanks[i][1] is not None,
              "n_reads_overlapping": n_overlapping[i], "n_reads_mapq_below_20": n_low_mapq[i],

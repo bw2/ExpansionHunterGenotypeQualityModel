@@ -33,8 +33,8 @@ def judge(measured_reads, truth_short, truth_long, motif_size):
 
 class ParseMeasuredReadsTest(unittest.TestCase):
     def test_converts_to_repeats_and_drops_low_mapping_quality(self):
-        parsed = check.parse_measured_reads("s:21:60:30:+,l:13:60:12:+,r:13:60:30:-,s:21:19:30:+", 3)
-        self.assertEqual(parsed, [("s", 7, 30, False, 21), ("l", 4, 12, True, 13), ("r", 4, 30, True, 13)])
+        parsed = check.parse_measured_reads("s:21:60:30:+:21,l:13:60:12:+:9,r:13:60:30:-,s:21:19:30:+:21", 3)
+        self.assertEqual(parsed, [("s", 7, 30, False, 21), ("l", 4, 12, True, 9), ("r", 4, 30, True, 13)])
         self.assertEqual(check.parse_measured_reads("", 3), [])
 
 
@@ -132,6 +132,13 @@ class JudgeTruthGenotypeTest(unittest.TestCase):
         # length is > 90 bp, so they lift the spanning requirement.
         measured = reads((10, "s", 52), (3, "l", 91), (1, "l", 70))
         self.assertEqual(judge(measured, 13, 13, 4), check.READS_LONGER_THAN_THE_TRUTH)
+
+    def test_one_sided_reads_whose_motif_run_stops_early_dont_show_an_allele_too_long_to_span(self):
+        # Truth TGG 4/4 at a pure locus inside a longer impure repeat: the reads are measured to their ends (~100 bp),
+        # but their motif runs stop after ~15 bp.
+        measured = ",".join(["s:12:60:30:+:12"] * 10 + ["l:100:60:30:-:15"] * 6)
+        self.assertEqual(judge(measured, 4, 4, 3), check.NOT_CONTRADICTED)
+        self.assertEqual(judge(measured.replace(":15", ":100"), 4, 4, 3), check.READS_LONGER_THAN_THE_TRUTH)
 
 
 class LociOfEachPersonTest(unittest.TestCase):
