@@ -80,6 +80,25 @@ class CalibMaskTest(unittest.TestCase):
                                       np.isin(individual, held) | (always & (chrom == autosome)))
 
 
+class CapTest(unittest.TestCase):
+    def test_caps_to_requested_size(self):
+        idx = np.arange(100)
+        out = train._cap(idx, 10, seed=1)
+        self.assertEqual(out.size, 10)
+        self.assertTrue(set(out).issubset(set(idx)))
+        self.assertTrue(np.array_equal(out, np.sort(out)))  # sorted
+
+    def test_deterministic_given_seed(self):
+        idx = np.arange(100)
+        np.testing.assert_array_equal(train._cap(idx, 10, seed=7), train._cap(idx, 10, seed=7))
+
+    def test_no_cap_or_cap_above_size_is_a_no_op(self):
+        idx = np.arange(5)
+        np.testing.assert_array_equal(train._cap(idx, None, seed=1), idx)
+        np.testing.assert_array_equal(train._cap(idx, 0, seed=1), idx)
+        np.testing.assert_array_equal(train._cap(idx, 100, seed=1), idx)
+
+
 class OutOfFoldGateOnAnotherTableTest(unittest.TestCase):
     """_out_of_fold_gate_fires with ``scored``: heads fit on the direction table's halves judge the other table."""
 
@@ -93,17 +112,20 @@ class OutOfFoldGateOnAnotherTableTest(unittest.TestCase):
         def fake_train_direction(X, *args, **kwargs):
             return set(X["person"])          # the head remembers whose rows it was fit on
 
-        def fake_p_ok(dmodel, df, idx, branch):
-            # pOk < 0.5 (the gate fires) only when the head never saw the scored row's person.
-            return np.where(np.isin(df["person"].to_numpy(object)[idx], list(dmodel)), 1.0, 0.0)
+        def fake_p_ok_and_raw(dmodel, df, idx, branch):
+            # pOk < 0.5 (the gate fires) only when the head never saw the scored row's person; the raw
+            # TOO_LONG probability records the scored row's position so its placement can be checked.
+            seen = np.isin(df["person"].to_numpy(object)[idx], list(dmodel))
+            return np.where(seen, 1.0, 0.0), np.column_stack([np.zeros(idx.size), idx, np.zeros(idx.size)])
 
         with mock.patch.object(train.features, "build_matrix", side_effect=lambda df, branch, names=None: (df, names)), \
              mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
-             mock.patch.object(train, "_predict_p_ok_in_chunks", side_effect=fake_p_ok):
-            fires = train._out_of_fold_gate_fires(fit_df, fit_pool, fit_groups, "quick", None, None, None,
-                                                  scored=(score_df, score_pool, score_groups))
+             mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks", side_effect=fake_p_ok_and_raw):
+            fires, oof_raw = train._out_of_fold_gate_fires(fit_df, fit_pool, fit_groups, "quick", None, None, None,
+                                                           scored=(score_df, score_pool, score_groups))
         self.assertEqual(fires.size, len(score_df))
         self.assertTrue(fires.all())
+        np.testing.assert_array_equal(oof_raw[:, 1], score_pool)   # each row's out-of-fold probabilities, in place
 
 
 class TrainingPopulationOptionTest(unittest.TestCase):
@@ -119,22 +141,32 @@ class TrainingPopulationOptionTest(unittest.TestCase):
             self.assertTrue(name.endswith(".%s.json.gz" % date), name)
 
 
+def _training_table(table_marker, variant_locus_pattern, extra_people=()):
+    """One synthetic quick training table: per person and chromosome, one row per entry of ``variant_locus_pattern``.
+
+    The people are ``train.ALWAYS_TRAIN_INDIVIDUALS``, eight others and ``extra_people``, on chromosomes 1 and 2; every
+    row's ``t`` is ``table_marker``.
+    """
+    people = ["HG002", "CHM1_CHM13"] + ["S%02d" % i for i in range(8)] + list(extra_people)
+    rows = []
+    for person in people:
+        for chrom in ("1", "2"):
+            for variant_locus in variant_locus_pattern:
+                row = {c: 1.0 for c in features.FULL_FEATURES if c not in features.ENGINEERED_FEATURES}
+                row.update({"ci_start": 1.0, "ci_end": 2.0, "t": table_marker, "dir_code": features.OK,
+                            "chrom": chrom, "genotyping_regime": "quick", "individual": person,
+                            "representative": True, "variant_locus": variant_locus})
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
 class LengthHeadTableOptionTest(unittest.TestCase):
     """fit_genotyping_regime with length_head_parquet_subdir: the q-median head's rows come from the other table."""
 
     @staticmethod
     def _rows(table_marker, rows_per_person, extra_people=()):
-        people = ["HG002", "CHM1_CHM13"] + ["S%02d" % i for i in range(8)] + list(extra_people)
-        rows = []
-        for person in people:
-            for chrom in ("1", "2"):
-                for _ in range(rows_per_person):
-                    row = {c: 1.0 for c in features.FULL_FEATURES if c not in features.ENGINEERED_FEATURES}
-                    row.update({"ci_start": 1.0, "ci_end": 2.0, "t": table_marker, "dir_code": features.OK,
-                                "chrom": chrom, "genotyping_regime": "quick", "individual": person,
-                                "representative": True})
-                    rows.append(row)
-        return pd.DataFrame(rows)
+        """A training table without the variant_locus column."""
+        return _training_table(table_marker, (True,) * rows_per_person, extra_people).drop(columns="variant_locus")
 
     def test_q_median_rows_come_from_the_other_table_without_the_calibration_people(self):
         captured = {}
@@ -187,21 +219,6 @@ class LengthHeadTableOptionTest(unittest.TestCase):
 class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
     """--hom-ref-locus-direction-training-rows: the variant-locus recipe's direction rows plus hom-ref-locus rows."""
 
-    @staticmethod
-    def _rows(table_marker, variant_locus_pattern):
-        """One table: per person and chromosome, one row per entry of ``variant_locus_pattern``."""
-        people = ["HG002", "CHM1_CHM13"] + ["S%02d" % i for i in range(8)]
-        rows = []
-        for person in people:
-            for chrom in ("1", "2"):
-                for variant_locus in variant_locus_pattern:
-                    row = {c: 1.0 for c in features.FULL_FEATURES if c not in features.ENGINEERED_FEATURES}
-                    row.update({"ci_start": 1.0, "ci_end": 2.0, "t": table_marker, "dir_code": features.OK,
-                                "chrom": chrom, "genotyping_regime": "quick", "individual": person,
-                                "representative": True, "variant_locus": variant_locus})
-                    rows.append(row)
-        return pd.DataFrame(rows)
-
     def test_the_frame_holds_the_variant_table_then_hom_ref_rows_and_calibration_stays_on_all_loci(self):
         captured = {}
 
@@ -209,7 +226,7 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
             captured.update(df=df, train_pool=train_pool, calib_rows=calib_rows, fold_groups=fold_groups, **kwargs)
             raise StopIteration
 
-        all_loci, variant_loci = self._rows(0.0, (True, False, False)), self._rows(9.0, (True,))
+        all_loci, variant_loci = _training_table(0.0, (True, False, False)), _training_table(9.0, (True,))
         with tempfile.TemporaryDirectory() as d:
             for subdir, table in (("parquet_all_loci", all_loci), ("parquet", variant_loci)):
                 os.makedirs(os.path.join(d, subdir))
@@ -268,8 +285,9 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
             with mock.patch.object(train.features, "build_matrix",
                                    side_effect=lambda df, branch, names=None: (df, names)), \
                  mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
-                 mock.patch.object(train, "_predict_p_ok_in_chunks",
-                                   side_effect=lambda dmodel, df, idx, branch: np.zeros(idx.size)), \
+                 mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
+                                   side_effect=lambda dmodel, df, idx, branch: (
+                                       np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
                  mock.patch.object(train.M, "train_q_median", side_effect=fake_train_q_median):
                 train.fit_heads(df, pool, pool[:4], df["person"].to_numpy(object), "quick", 5, (5, 5), "test",
                                 hom_ref_locus_direction_training_rows=hom_ref_locus_rows)
@@ -289,9 +307,25 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
         for argv in (["train.py", "--hom-ref-locus-direction-training-rows", "500000"],
                      ["train.py", "--training-population", "all_loci", "--hom-ref-locus-direction-training-rows", "5"],
                      ["train.py", "--training-population", "all_loci", "--length-head-training-population",
-                      "variant_loci", "--hom-ref-locus-direction-training-rows", "0"]):
+                      "variant_loci", "--hom-ref-locus-direction-training-rows", "0"],
+                     ["train.py", "--hom-ref-importance-weight", "ratio"]):
             with mock.patch("sys.argv", argv), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 train.main()
+
+    def test_hom_ref_importance_weights_restore_target_ratio_and_normalize_mean_to_one(self):
+        var_mask = np.array([True] * 60 + [False] * 10)  # 6:1 var:hom in training
+        w_ratio = train.hom_ref_importance_weights(var_mask, target_hom_to_var_ratio=4.0, mode="ratio")
+        self.assertAlmostEqual(float(w_ratio.mean()), 1.0, places=9)
+        # Total hom weight / total var weight must equal target ratio 4.0
+        self.assertAlmostEqual(float(w_ratio[~var_mask].sum() / w_ratio[var_mask].sum()), 4.0, places=9)
+
+        w_sqrt = train.hom_ref_importance_weights(var_mask, target_hom_to_var_ratio=4.0, mode="sqrt_ratio")
+        self.assertAlmostEqual(float(w_sqrt.mean()), 1.0, places=9)
+        # Each hom row gets sqrt(4.0 * 60 / 10) = sqrt(24) times each var row's weight
+        self.assertAlmostEqual(float(w_sqrt[~var_mask][0] / w_sqrt[var_mask][0]), np.sqrt(24.0), places=9)
+
+        self.assertIsNone(train.hom_ref_importance_weights(var_mask, target_hom_to_var_ratio=4.0, mode="none"))
+        self.assertIn("_hom_ref_weight_ratio.", train._default_out(hom_ref_importance_weight="ratio"))
 
 
 class QuotaByMotifSizeCategoryTest(unittest.TestCase):
@@ -314,8 +348,9 @@ class QuotaByMotifSizeCategoryTest(unittest.TestCase):
                  mock.patch.object(train.features, "build_matrix",
                                    side_effect=lambda df, branch, names=None: (df, names)), \
                  mock.patch.object(train.M, "train_direction"), \
-                 mock.patch.object(train, "_predict_p_ok_in_chunks",
-                                   side_effect=lambda dmodel, df, idx, branch: np.zeros(idx.size)), \
+                 mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
+                                   side_effect=lambda dmodel, df, idx, branch: (
+                                       np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
                  mock.patch.object(train.M, "train_q_median"):
                 train.fit_heads(df, pool, pool[:4], df["person"].to_numpy(object), "quick", 5, (5, 5), "test",
                                 quota_by_motif_size_category=by_category)
@@ -360,8 +395,9 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
 
         with mock.patch.object(train.features, "build_matrix", side_effect=lambda df, branch, names=None: (df, names)), \
              mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
-             mock.patch.object(train, "_predict_p_ok_in_chunks",
-                               side_effect=lambda dmodel, df, idx, branch: np.zeros(idx.size)), \
+             mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
+                               side_effect=lambda dmodel, df, idx, branch: (
+                                   np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
              mock.patch.object(train.M, "train_q_median", return_value=None), mock.patch("builtins.print"):
             train.fit_heads(df, pool, pool[:8], df["person"].to_numpy(object), "full", None, (5, 5), "test",
                             balance_too_long_and_too_short_by_called_size=balance)
@@ -403,12 +439,107 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
                          train._default_out())
 
 
+class SpikedSampleDirectionWeightTest(unittest.TestCase):
+
+    def test_multiplies_the_weight_of_spiked_samples_rows_only(self):
+        df = pd.DataFrame({"individual": ["HG002", "HG002_spiked_7", "HG00438", "HG00438_spiked_12"],
+                           "dir_code": [0, 1, 0, 2]})
+        weights = train.direction_head_sample_weights(df, np.array([0, 1, 3]), spiked_sample_weight=50)
+        np.testing.assert_array_equal(weights, [1.0, 50.0, 50.0])
+
+    def test_leaves_the_head_unweighted_without_it(self):
+        df = pd.DataFrame({"individual": ["HG002_spiked_7"], "dir_code": [0]})
+        self.assertIsNone(train.direction_head_sample_weights(df, np.array([0])))
+
+
+class RecipeTest(unittest.TestCase):
+    DEFAULTS = {"training_population": "variant_loci", "length_head_training_population": None,
+                "hom_ref_locus_direction_training_rows": None, "quota_by_motif_size_category": False,
+                "full_nonspanning_balance_too_long_and_too_short_by_called_size": False,
+                "hom_ref_importance_weight": "none", "direction_calibration": None,
+                "spiked_sample_direction_weight": None}
+
+    def test_each_regime_gets_the_defaults_updated_with_its_own_settings_in_canonical_order(self):
+        recipe = {"full_nonspanning": {"direction_calibration": "full_logit"},
+                  "quick": {"training_population": "all_loci", "length_head_training_population": "variant_loci",
+                            "hom_ref_locus_direction_training_rows": 500000, "hom_ref_importance_weight": "sqrt_ratio"}}
+        settings = train.regime_settings_from_recipe(recipe, self.DEFAULTS)
+        self.assertEqual(list(settings), ["quick", "full_nonspanning"])
+        self.assertEqual(settings["full_nonspanning"], dict(self.DEFAULTS, direction_calibration="full_logit"))
+        self.assertEqual(settings["quick"]["hom_ref_importance_weight"], "sqrt_ratio")
+        self.assertIsNone(settings["quick"]["direction_calibration"])
+
+    def test_refuses_unknown_regimes_settings_and_settings_that_dont_go_together(self):
+        with self.assertRaisesRegex(ValueError, "unknown genotyping regimes"):
+            train.regime_settings_from_recipe({"fast": {}}, self.DEFAULTS)
+        with self.assertRaisesRegex(ValueError, "unknown settings"):
+            train.regime_settings_from_recipe({"quick": {"train_cap": 5}}, self.DEFAULTS)
+        with self.assertRaisesRegex(ValueError, "requires hom_ref_locus_direction_training_rows"):
+            train.regime_settings_from_recipe({"quick": {"hom_ref_importance_weight": "ratio"}}, self.DEFAULTS)
+
+
+class TrainingProvenanceTest(unittest.TestCase):
+
+    def test_records_the_command_tables_and_code_version(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as data_dir:
+            os.makedirs(os.path.join(data_dir, "parquet"))
+            for branch in ("quick", "full"):
+                with open(os.path.join(data_dir, "parquet", "%s.parquet" % branch), "wb") as f:
+                    f.write(branch.encode())
+            provenance = train.training_provenance(data_dir, {"parquet"}, ["--regimes", "full_nonspanning"])
+        self.assertEqual(provenance["command"], "train.py --regimes full_nonspanning")
+        self.assertEqual(provenance["data_dir"], os.path.abspath(data_dir))
+        self.assertEqual(provenance["training_table_sha256"],
+                         {os.path.join("parquet", "%s.parquet" % b): hashlib.sha256(b.encode()).hexdigest()
+                          for b in ("quick", "full")})
+        self.assertRegex(provenance["model_repo_commit"], "^[0-9a-f]{40}$")
+        self.assertIn("model_repo_uncommitted_diff_sha256", provenance)
+
+
 class IterationsByRegimeTest(unittest.TestCase):
     def test_every_regime_has_positive_direction_and_q_median_sizes(self):
         self.assertEqual(set(train.ITERATIONS_BY_REGIME), set(features.GENOTYPING_REGIMES))
         for direction, q_median in train.ITERATIONS_BY_REGIME.values():
             self.assertGreater(direction, 0)
             self.assertGreater(q_median, 0)
+
+
+class RegimesOptionTest(unittest.TestCase):
+    def test_regimes_trains_only_requested_regimes_in_canonical_order(self):
+        trained = []
+
+        def fake_fit_genotyping_regime(genotyping_regime, *args, **kwargs):
+            trained.append(genotyping_regime)
+            branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
+            return None, None, branch, features.feature_names(branch), None
+
+        with tempfile.TemporaryDirectory() as d:
+            out_path = os.path.join(d, "partial.json.gz")
+            with mock.patch("sys.argv", ["train.py", "--out", out_path,
+                                         "--regimes", "full_nonspanning", "full_spanning", "full_nonspanning"]), \
+                 mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
+                 mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
+                 mock.patch.object(train.M, "serialize_genotyping_regime",
+                                   return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
+                 mock.patch.object(train.M, "verify_genotyping_regime"), mock.patch("builtins.print"):
+                train.main()
+            self.assertEqual(trained, [features.GENOTYPING_REGIME_FULL_SPANNING,
+                                       features.GENOTYPING_REGIME_FULL_NONSPANNING])
+            written = train.M.load(out_path)
+            self.assertEqual(list(written["genotyping_regimes"]),
+                             [features.GENOTYPING_REGIME_FULL_SPANNING,
+                              features.GENOTYPING_REGIME_FULL_NONSPANNING])
+            self.assertEqual(written["feature_names"]["quick"], features.QUICK_FEATURES)
+            self.assertEqual(written["feature_names"]["full"], features.FULL_FEATURES)
+
+    def test_a_subset_of_regimes_gets_its_own_default_output_name(self):
+        self.assertEqual(train._default_out(regimes=list(features.GENOTYPING_REGIMES)), train._default_out())
+        name = train._default_out(regimes=[features.GENOTYPING_REGIME_QUICK])
+        self.assertIn("_only_quick.", name)
+        self.assertIn("_only_full_spanning_full_nonspanning.",
+                      train._default_out(regimes=[features.GENOTYPING_REGIME_FULL_SPANNING,
+                                                  features.GENOTYPING_REGIME_FULL_NONSPANNING]))
 
 
 if __name__ == "__main__":

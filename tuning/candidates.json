@@ -1,0 +1,87 @@
+{
+  "quick": {
+    "all_loci_sqrt_ratio": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true
+    },
+    "all_loci_sqrt_ratio_spiked_x20": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true,
+      "spiked_sample_direction_weight": 20
+    },
+    "all_loci_sqrt_ratio_spiked_x100": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true,
+      "spiked_sample_direction_weight": 100
+    },
+    "all_loci_unweighted": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "none",
+      "quota_by_motif_size_category": true
+    }
+  },
+  "full_spanning": {
+    "all_loci_sqrt_ratio": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true
+    },
+    "all_loci_sqrt_ratio_spiked_x20": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true,
+      "spiked_sample_direction_weight": 20
+    },
+    "all_loci_sqrt_ratio_spiked_x100": {
+      "training_population": "all_loci",
+      "length_head_training_population": "variant_loci",
+      "hom_ref_locus_direction_training_rows": 500000,
+      "hom_ref_importance_weight": "sqrt_ratio",
+      "quota_by_motif_size_category": true,
+      "spiked_sample_direction_weight": 100
+    },
+    "variant_loci_full_logit": {
+      "training_population": "variant_loci",
+      "quota_by_motif_size_category": true,
+      "direction_calibration": "full_logit"
+    }
+  },
+  "full_nonspanning": {
+    "variant_loci_full_logit": {
+      "training_population": "variant_loci",
+      "quota_by_motif_size_category": true,
+      "direction_calibration": "full_logit"
+    },
+    "variant_loci_full_logit_spiked_x20": {
+      "training_population": "variant_loci",
+      "quota_by_motif_size_category": true,
+      "direction_calibration": "full_logit",
+      "spiked_sample_direction_weight": 20
+    },
+    "variant_loci_full_logit_spiked_x100": {
+      "training_population": "variant_loci",
+      "quota_by_motif_size_category": true,
+      "direction_calibration": "full_logit",
+      "spiked_sample_direction_weight": 100
+    },
+    "variant_loci_diagonal_logit": {
+      "training_population": "variant_loci",
+      "quota_by_motif_size_category": true
+    }
+  }
+}

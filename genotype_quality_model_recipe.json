@@ -1,0 +1,21 @@
+{
+  "quick": {
+    "training_population": "all_loci",
+    "length_head_training_population": "variant_loci",
+    "hom_ref_locus_direction_training_rows": 500000,
+    "hom_ref_importance_weight": "sqrt_ratio",
+    "quota_by_motif_size_category": true
+  },
+  "full_spanning": {
+    "training_population": "all_loci",
+    "length_head_training_population": "variant_loci",
+    "hom_ref_locus_direction_training_rows": 500000,
+    "hom_ref_importance_weight": "sqrt_ratio",
+    "quota_by_motif_size_category": true
+  },
+  "full_nonspanning": {
+    "training_population": "variant_loci",
+    "quota_by_motif_size_category": true,
+    "direction_calibration": "full_logit"
+  }
+}

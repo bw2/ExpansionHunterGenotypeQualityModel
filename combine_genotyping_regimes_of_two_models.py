@@ -1,87 +1,114 @@
-"""Builds a genotype quality model from the quick (fast-path) regime of one model and the full-genotyper regimes of
-another.
+"""Builds a genotype quality model from some genotyping regimes of one model and the remaining regimes of another.
 
 ``train.py`` fits each genotyping regime's heads independently of the other regimes', so a model whose regimes come from
 two training runs is as valid as one from a single run. ``train_model.sh`` uses this to give each regime its own
-training recipe: the full-genotyper regimes train on the variant-locus tables, the quick regime on all loci. The two
-models must declare the same feature names and format version. The output is written the way ``train.py`` writes
-models (gzip with mtime 0 and no file name), so the same inputs give the same bytes.
+training recipe: quick and full_spanning train with direction heads on the all-loci tables (variant-locus rows plus
+500,000 hom-ref-locus rows) and length heads on the variant-locus rows, full_nonspanning on the variant-locus tables
+(``--regimes-from-first-model quick full_spanning``). The two models must declare the same feature names and format
+version. The output is written the way ``train.py`` writes models (``model.gzipped_json``: gzip with mtime 0 and no
+file name), so the same inputs give the same bytes.
 
 Usage:
     python3 combine_genotyping_regimes_of_two_models.py \\
-        --model-to-take-quick-regime-from QUICK_MODEL.json.gz \\
-        --model-to-take-full-genotyper-regimes-from FULL_MODEL.json.gz \\
-        --out MODEL.json.gz
-
-Coding rules: no type hints, Google docstrings, ``print()``.
+        --first-model FIRST_MODEL.json.gz --second-model SECOND_MODEL.json.gz \\
+        --regimes-from-first-model quick full_spanning --out MODEL.json.gz
 """
 
 import argparse
-import gzip
-import json
+
+import features
+import model as M
 
 MODEL_KEYS = {"format_version", "feature_names", "genotyping_regimes"}
-FULL_GENOTYPER_REGIMES = ("full_spanning", "full_nonspanning")
+# Optional: what each regime was trained from (train.training_provenance), carried along with its regime
+OPTIONAL_MODEL_KEYS = {"training_provenance"}
 
 
-def load_model(path):
-    """Returns the model JSON at ``path`` (gzipped) as a dict."""
-    with gzip.open(path, "rb") as f:
-        return json.loads(f.read())
-
-
-def combine_genotyping_regimes(quick_regime_model, full_genotyper_regimes_model):
-    """Returns ``full_genotyper_regimes_model`` with its quick regime replaced by ``quick_regime_model``'s.
+def combine_genotyping_regimes(first_model, second_model, regimes_from_first_model=("quick",)):
+    """Returns a combined model taking ``regimes_from_first_model`` from ``first_model`` and the remaining
+    regimes of ``features.GENOTYPING_REGIMES`` from ``second_model``.
 
     Args:
-        quick_regime_model: Model dict whose ``genotyping_regimes["quick"]`` is kept.
-        full_genotyper_regimes_model: Model dict whose other keys and full-genotyper regimes are kept.
+        first_model: Model dict supplying ``regimes_from_first_model`` (default: ``("quick",)``).
+        second_model: Model dict supplying the remaining regimes and top-level metadata.
+        regimes_from_first_model: Iterable of regime names to take from ``first_model``.
 
     Returns:
-        The combined model dict, with the keys and regimes in ``full_genotyper_regimes_model``'s order.
+        The combined model dict, with the keys in ``second_model``'s order and the regimes in quick,
+        full_spanning, full_nonspanning order.
 
     Raises:
-        ValueError: if the models differ in ``format_version`` or ``feature_names``, or either has keys other than
-            ``MODEL_KEYS``.
+        ValueError: if the models differ in ``format_version`` or ``feature_names``, either lacks one of
+            ``MODEL_KEYS`` or has keys beyond ``MODEL_KEYS`` and ``OPTIONAL_MODEL_KEYS``, ``regimes_from_first_model`` names an unknown regime, or a source model lacks any regime
+            taken from it.
     """
-    for model in (quick_regime_model, full_genotyper_regimes_model):
-        if set(model) != MODEL_KEYS:
-            raise ValueError("unexpected model keys %s (expected %s)" % (sorted(model), sorted(MODEL_KEYS)))
+    for model in (first_model, second_model):
+        if not MODEL_KEYS <= set(model) <= MODEL_KEYS | OPTIONAL_MODEL_KEYS:
+            raise ValueError("unexpected model keys %s (expected %s, optionally with %s)"
+                             % (sorted(model), sorted(MODEL_KEYS), sorted(OPTIONAL_MODEL_KEYS)))
     for key in ("format_version", "feature_names"):
-        if quick_regime_model[key] != full_genotyper_regimes_model[key]:
+        if first_model[key] != second_model[key]:
             raise ValueError("the two models differ in %s" % key)
-    return dict(full_genotyper_regimes_model,
-                genotyping_regimes=dict(full_genotyper_regimes_model["genotyping_regimes"],
-                                        quick=quick_regime_model["genotyping_regimes"]["quick"]))
-
-
-def write_model(model, path):
-    """Writes ``model`` to ``path`` as compact JSON, gzipped at level 9 with mtime 0 and no file name."""
-    blob = json.dumps(model, separators=(",", ":"), allow_nan=False).encode()
-    with open(path, "wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=raw, mtime=0) as f:
-            f.write(blob)
+    first_set = set(regimes_from_first_model)
+    unknown = sorted(first_set - set(features.GENOTYPING_REGIMES))
+    if unknown:
+        raise ValueError("unknown genotyping regimes %s (expected subset of %s)"
+                         % (unknown, list(features.GENOTYPING_REGIMES)))
+    first_regimes = [r for r in features.GENOTYPING_REGIMES if r in first_set]
+    second_regimes = [r for r in features.GENOTYPING_REGIMES if r not in first_set]
+    first_model_regimes = first_model["genotyping_regimes"]
+    second_model_regimes = second_model["genotyping_regimes"]
+    missing_first = [r for r in first_regimes if r not in first_model_regimes]
+    if missing_first:
+        raise ValueError("first model is missing genotyping_regimes %s" % missing_first)
+    missing_second = [r for r in second_regimes if r not in second_model_regimes]
+    if missing_second:
+        raise ValueError("second model is missing genotyping_regimes %s" % missing_second)
+    combined_regimes = {
+        r: (first_model_regimes[r] if r in first_set else second_model_regimes[r])
+        for r in features.GENOTYPING_REGIMES
+    }
+    combined = dict(second_model, genotyping_regimes=combined_regimes)
+    combined.pop("training_provenance", None)
+    provenance = {}
+    for r in features.GENOTYPING_REGIMES:
+        source = first_model if r in first_set else second_model
+        if r in source.get("training_provenance", {}):
+            provenance[r] = source["training_provenance"][r]
+    if provenance:
+        combined["training_provenance"] = provenance
+    return combined
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-to-take-quick-regime-from", required=True)
-    parser.add_argument("--model-to-take-full-genotyper-regimes-from", required=True)
+    # The second flag name of each model is its earlier name, kept so existing commands still work.
+    parser.add_argument("--first-model", "--model-to-take-quick-regime-from", required=True)
+    parser.add_argument("--second-model", "--model-to-take-full-genotyper-regimes-from", required=True)
+    parser.add_argument("--regimes-from-first-model", nargs="+", choices=features.GENOTYPING_REGIMES,
+                        default=["quick"],
+                        help="regimes to take from --first-model (default: quick); remaining regimes come from "
+                             "--second-model")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    quick_regime_model = load_model(args.model_to_take_quick_regime_from)
-    full_genotyper_regimes_model = load_model(args.model_to_take_full_genotyper_regimes_from)
+    if not args.out.endswith(".gz"):
+        parser.error("--out must end with .gz: the combined model is written gzipped")
+    first_model = M.load(args.first_model)
+    second_model = M.load(args.second_model)
+    first_set = set(args.regimes_from_first_model)
     try:
-        combined = combine_genotyping_regimes(quick_regime_model, full_genotyper_regimes_model)
+        combined = combine_genotyping_regimes(
+            first_model, second_model, regimes_from_first_model=args.regimes_from_first_model)
     except ValueError as e:
         parser.error(str(e))
-    write_model(combined, args.out)
-    written = load_model(args.out)
-    assert written["genotyping_regimes"]["quick"] == quick_regime_model["genotyping_regimes"]["quick"]
-    for regime in FULL_GENOTYPER_REGIMES:
-        assert written["genotyping_regimes"][regime] == full_genotyper_regimes_model["genotyping_regimes"][regime]
-    print("wrote %s: quick regime from %s, full-genotyper regimes from %s" % (
-        args.out, args.model_to_take_quick_regime_from, args.model_to_take_full_genotyper_regimes_from))
+    with open(args.out, "wb") as f:
+        f.write(M.gzipped_json(combined))
+    written = M.load(args.out)
+    for regime in features.GENOTYPING_REGIMES:
+        from_first = regime in first_set
+        assert written["genotyping_regimes"][regime] == (
+            first_model if from_first else second_model)["genotyping_regimes"][regime]
+        print("wrote %s: %s from %s" % (args.out, regime, args.first_model if from_first else args.second_model))
 
 
 if __name__ == "__main__":

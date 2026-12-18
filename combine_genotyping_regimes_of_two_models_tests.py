@@ -1,6 +1,3 @@
-import gzip
-import os
-import tempfile
 import unittest
 
 import combine_genotyping_regimes_of_two_models as combine
@@ -23,10 +20,10 @@ class CombineGenotypingRegimesTest(unittest.TestCase):
         self.assertEqual(list(combined["genotyping_regimes"]), ["quick", "full_spanning", "full_nonspanning"])
 
     def test_leaves_the_input_models_unchanged(self):
-        quick_regime_model, full_genotyper_regimes_model = _model("quick source"), _model("full source")
-        combine.combine_genotyping_regimes(quick_regime_model, full_genotyper_regimes_model)
-        self.assertEqual(full_genotyper_regimes_model, _model("full source"))
-        self.assertEqual(quick_regime_model, _model("quick source"))
+        first_model, second_model = _model("quick source"), _model("full source")
+        combine.combine_genotyping_regimes(first_model, second_model)
+        self.assertEqual(second_model, _model("full source"))
+        self.assertEqual(first_model, _model("quick source"))
 
     def test_refuses_models_with_different_feature_names_or_format_versions(self):
         with self.assertRaisesRegex(ValueError, "feature_names"):
@@ -41,23 +38,55 @@ class CombineGenotypingRegimesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected model keys"):
             combine.combine_genotyping_regimes(_model("q"), model_with_extra_key)
 
-    def test_written_model_round_trips_and_its_bytes_do_not_depend_on_when_or_where_it_was_written(self):
-        combined = combine.combine_genotyping_regimes(_model("quick source"), _model("full source"))
-        with tempfile.TemporaryDirectory() as tmp:
-            first, second = os.path.join(tmp, "first.json.gz"), os.path.join(tmp, "second.json.gz")
-            combine.write_model(combined, first)
-            combine.write_model(combined, second)
-            self.assertEqual(combine.load_model(first), combined)
-            with open(first, "rb") as f1, open(second, "rb") as f2:
-                first_bytes = f1.read()
-                self.assertEqual(first_bytes, f2.read())
-            self.assertEqual(first_bytes[4:8], b"\x00\x00\x00\x00")  # gzip header mtime
-            self.assertEqual(first_bytes[3] & 0x08, 0)  # no file name in the gzip header
-            with gzip.open(first, "rb") as f:
-                text = f.read()
-            self.assertNotIn(b", ", text)  # compact separators
-            self.assertNotIn(b": ", text)
+    def test_carries_each_regimes_training_provenance_from_the_model_it_comes_from(self):
+        first_model = dict(_model("quick source"), training_provenance={
+            r: {"command": "first"} for r in ("quick", "full_spanning", "full_nonspanning")})
+        second_model = dict(_model("full source"), training_provenance={"full_nonspanning": {"command": "second"}})
+        combined = combine.combine_genotyping_regimes(first_model, second_model)
+        self.assertEqual(combined["training_provenance"],
+                         {"quick": {"command": "first"}, "full_nonspanning": {"command": "second"}})
 
+    def test_omits_training_provenance_when_neither_model_has_any(self):
+        self.assertNotIn("training_provenance",
+                         combine.combine_genotyping_regimes(_model("quick source"), _model("full source")))
+
+    def test_combines_partial_regime_models_in_canonical_order(self):
+        quick_only = {"format_version": 2, "feature_names": ["a", "b"],
+                      "genotyping_regimes": {"quick": {"from": "quick source"}}}
+        full_only = {"format_version": 2, "feature_names": ["a", "b"],
+                     "genotyping_regimes": {"full_spanning": {"from": "full source"},
+                                            "full_nonspanning": {"from": "full source"}}}
+        combined = combine.combine_genotyping_regimes(quick_only, full_only)
+        self.assertEqual(combined, _model("full source") | {
+            "genotyping_regimes": {"quick": {"from": "quick source"},
+                                   "full_spanning": {"from": "full source"},
+                                   "full_nonspanning": {"from": "full source"}}})
+        self.assertEqual(list(combined["genotyping_regimes"]), ["quick", "full_spanning", "full_nonspanning"])
+
+    def test_refuses_models_missing_required_regimes(self):
+        no_quick = {"format_version": 2, "feature_names": ["a", "b"],
+                    "genotyping_regimes": {"full_spanning": {"from": "q"}}}
+        no_full = {"format_version": 2, "feature_names": ["a", "b"],
+                   "genotyping_regimes": {"quick": {"from": "f"}}}
+        with self.assertRaisesRegex(ValueError, "quick"):
+            combine.combine_genotyping_regimes(no_quick, _model("f"))
+        with self.assertRaisesRegex(ValueError, "full_spanning"):
+            combine.combine_genotyping_regimes(_model("q"), no_full)
+
+    def test_can_take_quick_and_full_spanning_from_first_model(self):
+        all_loci_model = {"format_version": 3, "feature_names": ["a", "b"],
+                          "genotyping_regimes": {"quick": {"from": "all_loci"},
+                                                 "full_spanning": {"from": "all_loci"}}}
+        variant_only_model = {"format_version": 3, "feature_names": ["a", "b"],
+                              "genotyping_regimes": {"full_nonspanning": {"from": "variant_loci"}}}
+        combined = combine.combine_genotyping_regimes(
+            all_loci_model, variant_only_model, regimes_from_first_model=("quick", "full_spanning"))
+        self.assertEqual(combined["genotyping_regimes"], {
+            "quick": {"from": "all_loci"},
+            "full_spanning": {"from": "all_loci"},
+            "full_nonspanning": {"from": "variant_loci"},
+        })
+        self.assertEqual(list(combined["genotyping_regimes"]), ["quick", "full_spanning", "full_nonspanning"])
 
 if __name__ == "__main__":
     unittest.main()
