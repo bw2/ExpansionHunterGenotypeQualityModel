@@ -13,9 +13,10 @@ Steps (each person's loci are those where a call in any of the person's per-sour
     python3 check_truth_genotypes_against_short_reads.py --no-wait              # all 133 people
     python3 check_truth_genotypes_against_short_reads.py --mark
 
-1. Without --mark: one Hail Batch job per person copies the person's CRAM and measures the repeat length in every read at
-   the person's loci (``measure_repeat_lengths_in_short_reads.py``; no genotyper is involved, so the check does not
-   depend on ExpansionHunter). The output's name carries a hash of the loci list and of the measuring script's code
+1. Without --mark: one Hail Batch job per person streams the person's CRAM via CloudFUSE (or copies it with
+   --copy-cram) and measures the repeat length in every read at the person's loci
+   (``measure_repeat_lengths_in_short_reads.py``; no genotyper is involved, so the check does not depend on
+   ExpansionHunter). The output's name carries a hash of the loci list and of the measuring script's code
    (not its comments or docstrings), so a changed truth set or EH run gets new measurements and an unchanged one is not
    measured twice.
 2. --mark: downloads each person's measurements, judges every locus against the truth genotype in the parquets
@@ -26,10 +27,10 @@ Steps (each person's loci are those where a call in any of the person's per-sour
 
 The judging rule is deliberately strict (``judge_truth_genotype_against_reads``): a locus is marked only when the reads
 show an allele the truth genotype lacks, either as a cluster of clean spanning reads or as robust reads longer than the
-truth's long allele (at least 2 of them spanning unless a robust one shows an allele longer than a read can span, which
-is the only evidence against such an allele), and the truth genotype cannot explain the reads. Loci whose flanks are
-not unique or that have fewer than 10 measured reads of mapping quality 40 or more are never marked, and differences of
-1 repeat (or of 2 bp in a homopolymer) are never enough. Each person's judgments are written next to the
+truth's long allele (with a cluster of at least 2 spanning reads unless at least 2 robust ones show an allele longer
+than a read can span, which is the only evidence against such an allele), and the truth genotype cannot explain the
+reads. Loci whose flanks are not unique or that have fewer than 10 measured reads of mapping quality 40 or more are
+never marked, and differences of 1 repeat (or of 2 bp in a homopolymer) are never enough. Each person's judgments are written next to the
 measurements (``<data dir>/short_read_checks_of_truth_genotypes/``) for inspection.
 """
 
@@ -41,6 +42,7 @@ import hashlib
 import inspect
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -65,6 +67,8 @@ REFERENCE_FASTA = "gs://gcp-public-data--broad-references/hg38/v0/Homo_sapiens_a
 IMAGE = "weisburd/str-analysis-with-expansion-hunter@sha256:9e3090a2a69506a513a42ec49d1b9f83f1f0302c828741c3dfde001c629435d8"
 JOB_DIR = "/io"
 SAM_FLAGS_TO_EXCLUDE = "0xF04"  # unmapped, secondary, QC fail, duplicate, supplementary
+# 3x the slowest measuring job of a 133-person run (CHM1_CHM13: 36 minutes; median 23 minutes).
+MEASURING_STEP_TIMEOUT_SECONDS = 3 * 36 * 60
 PARQUET_METADATA_KEY = b"truth_check_against_short_reads"
 MEASUREMENTS_SUFFIX = ".measured_reads.tsv.gz"
 # The parquet columns needed to find the loci where a call disagrees with the truth.
@@ -81,6 +85,7 @@ MIN_READS_SHOWING_AN_ALLELE_THE_TRUTH_LACKS = 4
 MIN_FRACTION_SHOWING_AN_ALLELE_THE_TRUTH_LACKS = 0.25
 MIN_ROBUST_READS_LONGER_THAN_TRUTH = 3
 MIN_SPANNING_READS_LONGER_THAN_TRUTH_WHEN_SPANNABLE = 2
+MIN_ROBUST_READS_TOO_LONG_TO_SPAN = 2
 MAX_SPANNABLE_ALLELE_BP = 90
 MIN_SPANNING_READS_TO_JUDGE_TRUTH_ALLELE_SUPPORT = 8
 MAX_SUPPORT_FRACTION_OF_AN_UNSUPPORTED_TRUTH_ALLELE = 0.10
@@ -96,17 +101,18 @@ CONTRADICTING_JUDGMENTS = (SPANNING_READS_SHOW_AN_ALLELE_THE_TRUTH_LACKS, READS_
 
 def parse_measured_reads(measured_reads, motif_size):
     """Returns the measured reads with mapping quality >= ``MIN_MAPPING_QUALITY`` as (kind, repeats, mean base quality,
-    whether the motif run is at the read's sequencing 3' end) tuples; kind is s (spanning) or l / r (one-sided, a lower
-    bound).
+    whether the motif run is at the read's sequencing 3' end, length in bp) tuples; kind is s (spanning) or l / r
+    (one-sided, a lower bound).
 
-    Lengths become repeat counts the way the truth set counts them: floor(length in bp / motif length).
+    Lengths become repeat counts the way the truth set counts them: floor(length in bp / motif length). The length in
+    bp is kept for the > ``MAX_SPANNABLE_ALLELE_BP`` test, which flooring would otherwise shorten by a partial repeat.
     """
     reads = []
     for read in filter(None, measured_reads.split(",")):
         kind, length_bp, mapping_quality, base_quality, strand = read.split(":")
         if int(mapping_quality) >= MIN_MAPPING_QUALITY:
             run_at_3_prime_end = (kind == "l" and strand == "+") or (kind == "r" and strand == "-")
-            reads.append((kind, int(length_bp) // motif_size, int(base_quality), run_at_3_prime_end))
+            reads.append((kind, int(length_bp) // motif_size, int(base_quality), run_at_3_prime_end, int(length_bp)))
     return reads
 
 
@@ -120,9 +126,9 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
           (so spread over at most 3 adjacent lengths) and >= 2 repeats and >= 3 bp from both truth alleles; or
       (B) >= 4 reads, >= 25% of the measured reads, >= 2 repeats and >= 3 bp longer than the truth's long allele, of
           which >= 3 are robust (base quality >= 20, and spanning or with the motif run at the read's sequencing 5'
-          end, where low-quality tails and poly-G artifacts can't produce it), and >= 2 spanning unless a robust one
-          shows an allele too long to be spanned (> 90 bp: shorter one-sided reads alone mean nothing, since spanning
-          reads would show such an allele);
+          end, where low-quality tails and poly-G artifacts can't produce it), and >= 2 spanning within 1 repeat of a
+          common length unless >= 2 robust ones show an allele too long to be spanned (> 90 bp: shorter one-sided
+          reads alone mean nothing, since spanning reads would show such an allele);
     - and the truth genotype can't explain the reads: it is homozygous (the reads show a second allele), or one of its
       alleles short enough to be spanned has <= 10% of >= 8 clean spanning reads, or, for (B), its long allele is too
       long to be spanned (the longer reads then contradict it directly). A heterozygous truth whose two alleles both
@@ -143,7 +149,7 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
     spanning = [r for r in reads if r[0] == "s"]
     # A spanning read with no bases between its flanks (the repeat deleted) has no base quality to judge (-1); both of
     # its flanks matched next to each other, so it counts as clean.
-    clean_spanning = [repeats for kind, repeats, base_quality, _ in spanning
+    clean_spanning = [repeats for kind, repeats, base_quality, _, _ in spanning
                       if base_quality >= MIN_BASE_QUALITY or base_quality == -1]
 
     def support(truth_allele):
@@ -169,12 +175,17 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
 
     longer = [r for r in reads if r[1] > truth_long and far_from(r[1], truth_long)]
     robust = [r for r in longer if r[2] >= MIN_BASE_QUALITY and (r[0] == "s" or not r[3])]
-    robust_reads_show_an_allele_too_long_to_span = any(r[1] * motif_size > MAX_SPANNABLE_ALLELE_BP for r in robust)
+    robust_reads_show_an_allele_too_long_to_span = (
+        sum(r[4] > MAX_SPANNABLE_ALLELE_BP for r in robust) >= MIN_ROBUST_READS_TOO_LONG_TO_SPAN)
+    longer_spanning = [r[1] for r in longer if r[0] == "s"]
+    longer_spanning_centers = {v + d for v in longer_spanning for d in (-1, 0, 1)}
+    largest_longer_spanning_cluster = max(
+        (sum(abs(w - c) <= 1 for w in longer_spanning) for c in longer_spanning_centers), default=0)
     if (len(longer) >= MIN_READS_SHOWING_AN_ALLELE_THE_TRUTH_LACKS
             and len(longer) >= MIN_FRACTION_SHOWING_AN_ALLELE_THE_TRUTH_LACKS * len(reads)
             and len(robust) >= MIN_ROBUST_READS_LONGER_THAN_TRUTH
             and (robust_reads_show_an_allele_too_long_to_span
-                 or sum(r[0] == "s" for r in longer) >= MIN_SPANNING_READS_LONGER_THAN_TRUTH_WHEN_SPANNABLE)
+                 or largest_longer_spanning_cluster >= MIN_SPANNING_READS_LONGER_THAN_TRUTH_WHEN_SPANNABLE)
             and (homozygous or truth_long * motif_size > MAX_SPANNABLE_ALLELE_BP
                  or spannable_truth_allele_without_support)):
         return READS_LONGER_THAN_THE_TRUTH
@@ -214,7 +225,7 @@ def disagreeing_loci_and_truth_of_source(parquet_path):
 
     A locus disagrees when any row with a call and a truth allele would be labeled other than OK
     (``features.direction_codes``), including the rows training leaves out (the second copy of a homozygous call, a
-    0-repeat truth allele) but the all-loci early warning scores (``heldout._fast_path_loci_of_sample``). The truth
+    0-repeat truth allele) but the all-loci early warning scores (``heldout.all_loci_early_warning_multi``). The truth
     genotypes are a DataFrame indexed by locus_id with ``truth_short`` and ``truth_long`` (the smallest and largest truth
     allele of the locus, in repeats) and ``motif_size``.
     """
@@ -335,19 +346,19 @@ def write_truth_contradicted_column(parquet_path, contradicted_locus_ids, record
         The number of rows marked.
     """
     import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
     path = os.path.realpath(parquet_path)  # a promoted sample's training path is a symlink to its held-out parquet
     table = pq.read_table(path)
     if TRUTH_CONTRADICTED_COLUMN in table.column_names:
         table = table.drop_columns([TRUTH_CONTRADICTED_COLUMN])
-    marked = np.isin(table.column("locus_id").to_numpy(zero_copy_only=False), np.array(sorted(contradicted_locus_ids),
-                                                                                         dtype=object))
-    table = table.append_column(TRUTH_CONTRADICTED_COLUMN, pa.array(marked, type=pa.bool_()))
+    marked = pc.is_in(table.column("locus_id"), value_set=pa.array(sorted(contradicted_locus_ids), type=pa.string()))
+    table = table.append_column(TRUTH_CONTRADICTED_COLUMN, marked)
     table = table.replace_schema_metadata({**(table.schema.metadata or {}),
                                            PARQUET_METADATA_KEY: json.dumps(record, sort_keys=True).encode()})
     pq.write_table(table, path + ".tmp")
     os.replace(path + ".tmp", path)
-    return int(marked.sum())
+    return pc.sum(marked).as_py() or 0
 
 
 def gsutil(*args):
@@ -433,19 +444,25 @@ def launch(bp, people, args):
         if not args.dry_run and not hfs.exists(loci_path):
             with hfs.open(loci_path, "wb") as f:
                 f.write(gzip.compress(text.encode(), mtime=0))
+        cram_localize = Localize.COPY if args.copy_cram else Localize.HAIL_BATCH_CLOUDFUSE
+        storage = args.storage or ("60Gi" if args.copy_cram else "15Gi")
         step = bp.new_step("Measure repeat lengths in reads: %s" % person, arg_suffix="measure-step", step_number=1,
-                           image=IMAGE, cpu=args.cpu, memory=args.memory, storage=args.storage,
+                           image=IMAGE, cpu=args.cpu, memory=args.memory, storage=storage,
+                           timeout=MEASURING_STEP_TIMEOUT_SECONDS,
                            localize_by=Localize.COPY, output_dir=args.output_dir)
         local_script = step.input(script_path).local_path
         local_loci = step.input(loci_path).local_path
-        local_reads = step.input(reads.at[person, "reads_path"]).local_path
-        step.input(reads.at[person, "reads_index_path"])
+        local_reads = step.input(reads.at[person, "reads_path"], localize_by=cram_localize).local_path
+        step.input(reads.at[person, "reads_index_path"], localize_by=Localize.COPY)
         local_fasta = step.input(REFERENCE_FASTA).local_path
         step.input(REFERENCE_FASTA + ".fai")
         out_path = os.path.join(JOB_DIR, "%s.%s%s" % (person, key, MEASUREMENTS_SUFFIX))
         step.command("set -euxo pipefail")
         step.command("cd %s" % JOB_DIR)
-        step.command("python3 %s write-regions-bed %s regions.bed" % (local_script, local_loci))
+        step.command("python3 %s write-regions-bed %s regions.bed %s" % (local_script, local_loci, local_fasta))
+        # No mapping quality filter here: the measurements keep every read's mapping quality and parse_measured_reads
+        # applies MIN_MAPPING_QUALITY, so the threshold can change without measuring again (measurement_key doesn't
+        # cover this command).
         step.command("samtools view -M -F %s -T %s -L regions.bed -@ %d %s | python3 %s measure %s %s %s"
                      % (SAM_FLAGS_TO_EXCLUDE, local_fasta, max(1, int(args.cpu)), local_reads, local_script,
                         local_loci, local_fasta, out_path))
@@ -470,7 +487,10 @@ def add_arguments(parser):
                              "the held-out samples")
     parser.add_argument("--cpu", type=float, default=2)
     parser.add_argument("--memory", default="standard")
-    parser.add_argument("--storage", default="60Gi", help="job disk: the CRAM (up to ~25 GB) plus the 3 GB reference")
+    parser.add_argument("--copy-cram", action="store_true",
+                        help="copy each person's whole CRAM to job disk instead of streaming via CloudFUSE")
+    parser.add_argument("--storage", default=None,
+                        help="job disk (default: 15Gi when streaming CRAMs via CloudFUSE, 60Gi with --copy-cram)")
 
 
 def main():
@@ -517,9 +537,11 @@ def main():
     print_mark_summary(summaries)
     not_measured = [s["person"] for s in summaries if s["status"] == "not measured"]
     if not_measured:
-        sys.exit("%d people have no measurements for their current loci (%s); launch their jobs first: python3 %s "
-                 "--no-wait %s" % (len(not_measured), ", ".join(not_measured), os.path.basename(__file__),
-                                   " ".join("-i %s" % p for p in not_measured)))
+        sys.exit("%d people have no measurements for their current loci (%s); launch their jobs first: %s" % (
+            len(not_measured), ", ".join(not_measured), shlex.join(
+                ["python3", os.path.basename(__file__), "--no-wait", "--data-dir", args.data_dir,
+                 "--heldout-data-dir", args.heldout_data_dir, "--output-dir", args.output_dir]
+                + [arg for p in not_measured for arg in ("-i", p)])))
 
 
 if __name__ == "__main__":

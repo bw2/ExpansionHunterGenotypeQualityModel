@@ -152,6 +152,30 @@ class MeasureLociTest(unittest.TestCase):
             with open(os.path.join(d, "r.bed")) as f:
                 self.assertEqual(f.read(), "chrT\t0\t240\n")
 
+    def test_regions_bed_with_fasta_omits_non_unique_flanks(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Write a reference where locus 1 has unique flanks and locus 2 has a duplicated flank.
+            ref_path = os.path.join(d, "ref.fa")
+            dup_ref = REFERENCE[:END] + LEFT_FLANK + REFERENCE[END + 20:]
+            with open(ref_path, "w") as f:
+                f.write(">chrU\n%s\n>chrD\n%s\n" % (REFERENCE, dup_ref))
+            with open(ref_path + ".fai", "w") as f:
+                f.write("chrU\t%d\t6\t%d\t%d\n" % (len(REFERENCE), len(REFERENCE), len(REFERENCE) + 1))
+                off2 = 6 + len(REFERENCE) + 1 + 6
+                f.write("chrD\t%d\t%d\t%d\t%d\n" % (len(dup_ref), off2, len(dup_ref), len(dup_ref) + 1))
+            loci = [
+                {"locus_id": "U-200-215-CAG", "chrom": "chrU", "start_0based": START, "end": END, "motif": "CAG"},
+                {"locus_id": "D-200-215-CAG", "chrom": "chrD", "start_0based": START, "end": END, "motif": "CAG"},
+            ]
+            bed = os.path.join(d, "r.bed")
+            measure.write_regions_bed(loci, bed, fasta_path=ref_path)
+            with open(bed) as f:
+                self.assertEqual(f.read(), "chrU\t%d\t%d\n" % (START - 25, END + 25))
+
+    def test_is_motif_run_tolerates_single_mismatch_in_repeat_end(self):
+        self.assertTrue(measure.is_motif_run("CAGCAGCAA", "CAG"))   # 1 mismatch in 9 bp
+        self.assertFalse(measure.is_motif_run("CAGCAGTTT", "CAG"))  # 3 mismatches in 9 bp
+
 
 if __name__ == "__main__":
     unittest.main()

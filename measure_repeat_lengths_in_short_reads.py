@@ -60,11 +60,28 @@ def read_loci(loci_tsv):
     return rows
 
 
-def write_regions_bed(loci, out_bed):
-    """Writes the region samtools must fetch for each locus: the locus, its flanks and a few bases of padding."""
+def write_regions_bed(loci, out_bed, fasta_path=None):
+    """Writes the region samtools must fetch for each locus: the locus, its flanks and a few bases of padding.
+
+    When ``fasta_path`` is supplied (with its ``.fai``), omits loci whose flanks are not unique in the
+    reference window (which ``measure_loci`` skips anyway), avoiding unnecessary CRAM fetches.
+    """
     padding = FLANK_BP + REGION_PADDING_BP
+    keep = None
+    if fasta_path is not None:
+        index = read_fasta_index(fasta_path + ".fai")
+        margin = FLANK_BP + FLANK_UNIQUENESS_WINDOW_BP
+        keep = []
+        with open(fasta_path, "rb") as fasta:
+            for locus in loci:
+                window_start = max(0, locus["start_0based"] - margin)
+                window = fetch_reference_sequence(fasta, index, locus["chrom"], window_start, locus["end"] + margin)
+                lf, rf = flanks_next_to_locus(window, window_start, locus["start_0based"], locus["end"])
+                keep.append(lf is not None and rf is not None)
     with open(out_bed, "w") as f:
-        for locus in loci:
+        for i, locus in enumerate(loci):
+            if keep is not None and not keep[i]:
+                continue
             f.write("%s\t%d\t%d\n" % (locus["chrom"], max(0, locus["start_0based"] - padding), locus["end"] + padding))
 
 
@@ -152,10 +169,27 @@ def motif_rotations(motif):
 
 
 def is_motif_run(sequence, motif):
-    """True if ``sequence`` is a stretch of consecutive motif copies in any phase, e.g. GCAGCAG for CAG."""
+    """True if ``sequence`` is a stretch of consecutive motif copies in any phase (e.g. GCAGCAG for CAG),
+    allowing up to 1 mismatch per ``MIN_PURE_END_BP`` bases so a single sequencing error or interruption
+    at a read's end does not discard a genuine one-sided repeat read."""
+    n = len(sequence)
+    if n == 0:
+        return True
+    max_mismatches = n // MIN_PURE_END_BP
+    reps = n // len(motif) + 1
     for rotation in motif_rotations(motif):
-        if (rotation * (len(sequence) // len(motif) + 1))[:len(sequence)] == sequence:
+        expected = (rotation * reps)[:n]
+        if expected == sequence:
             return True
+        if max_mismatches > 0:
+            mismatches = 0
+            for a, b in zip(sequence, expected):
+                if a != b:
+                    mismatches += 1
+                    if mismatches > max_mismatches:
+                        break
+            else:
+                return True
     return False
 
 
@@ -338,8 +372,9 @@ def write_measurements(rows, out_path):
 
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else None
-    if command == "write-regions-bed" and len(sys.argv) == 4:
-        write_regions_bed(read_loci(sys.argv[2]), sys.argv[3])
+    if command == "write-regions-bed" and len(sys.argv) in (4, 5):
+        fasta_path = sys.argv[4] if len(sys.argv) == 5 else None
+        write_regions_bed(read_loci(sys.argv[2]), sys.argv[3], fasta_path=fasta_path)
     elif command == "measure" and len(sys.argv) == 5:
         loci = read_loci(sys.argv[2])
         rows = measure_loci(loci, sys.stdin, sys.argv[3])

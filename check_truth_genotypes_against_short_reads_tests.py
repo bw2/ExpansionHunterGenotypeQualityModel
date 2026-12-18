@@ -34,7 +34,7 @@ def judge(measured_reads, truth_short, truth_long, motif_size):
 class ParseMeasuredReadsTest(unittest.TestCase):
     def test_converts_to_repeats_and_drops_low_mapping_quality(self):
         parsed = check.parse_measured_reads("s:21:60:30:+,l:13:60:12:+,r:13:60:30:-,s:21:19:30:+", 3)
-        self.assertEqual(parsed, [("s", 7, 30, False), ("l", 4, 12, True), ("r", 4, 30, True)])
+        self.assertEqual(parsed, [("s", 7, 30, False, 21), ("l", 4, 12, True, 13), ("r", 4, 30, True, 13)])
         self.assertEqual(check.parse_measured_reads("", 3), [])
 
 
@@ -114,6 +114,24 @@ class JudgeTruthGenotypeTest(unittest.TestCase):
         # Truth AT 72/72; clean spanning reads at 6 (x2), 8 (x3) and 11 (x3) repeats, so five are within 1 repeat of 7.
         measured = reads((2, "s", 12), (3, "s", 16), (3, "s", 22), (4, "l", 10))
         self.assertEqual(judge(measured, 72, 72, 2), check.SPANNING_READS_SHOW_AN_ALLELE_THE_TRUTH_LACKS)
+
+    def test_condition_b_requires_clustered_spanning_reads_or_two_robust_unspannable_reads(self):
+        # Truth 10/10 (motif 2): 2 discordant spanning reads at 15 and 25 repeats plus 2 one-sided reads (all <=90bp)
+        # do NOT form a 2-read spanning cluster -> not contradicted.
+        measured = reads((10, "s", 20), (1, "s", 30), (1, "s", 50), (2, "l", 40))
+        self.assertEqual(judge(measured, 10, 10, 2), check.NOT_CONTRADICTED)
+        # A single stray robust >90 bp one-sided read plus 3 short one-sided reads is not enough either.
+        measured_one_long = reads((10, "s", 20), (1, "l", 100), (3, "l", 40))
+        self.assertEqual(judge(measured_one_long, 10, 10, 2), check.NOT_CONTRADICTED)
+        # Two robust >90 bp one-sided reads plus 2 shorter robust reads IS contradicted.
+        measured_two_long = reads((10, "s", 20), (2, "l", 100), (2, "l", 40))
+        self.assertEqual(judge(measured_two_long, 10, 10, 2), check.READS_LONGER_THAN_THE_TRUTH)
+
+    def test_the_too_long_to_span_cutoff_uses_the_measured_length_not_the_floored_repeats(self):
+        # Truth TTTC 13/13: three robust 91 bp one-sided reads are 22 repeats (88 bp) when floored, but their measured
+        # length is > 90 bp, so they lift the spanning requirement.
+        measured = reads((10, "s", 52), (3, "l", 91), (1, "l", 70))
+        self.assertEqual(judge(measured, 13, 13, 4), check.READS_LONGER_THAN_THE_TRUTH)
 
 
 class LociOfEachPersonTest(unittest.TestCase):
@@ -236,6 +254,22 @@ class MarkPersonTest(unittest.TestCase):
                 os.path.join(d, "P.%s%s" % (key, check.MEASUREMENTS_SUFFIX)), sep="\t", index=False)
             with self.assertRaisesRegex(RuntimeError, "does not cover"):
                 check.mark_person("P", [path], d, "gs://unused", "rule1")
+
+    def test_the_retry_command_for_unmeasured_people_keeps_the_input_and_output_dirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "P.parquet")
+            open(path, "w").close()
+            argv = ["check_truth_genotypes_against_short_reads.py", "--mark", "--data-dir", os.path.join(d, "my data"),
+                    "--heldout-data-dir", "/h", "--output-dir", "gs://b/out"]
+            with mock.patch("sys.argv", argv), \
+                    mock.patch.object(check, "people_and_their_sources", return_value={"P": [path]}), \
+                    mock.patch.object(check, "mark_person", return_value={"person": "P", "status": "not measured",
+                                                                          "n_loci": 3}), \
+                    self.assertRaises(SystemExit) as raised:
+                check.main()
+        self.assertTrue(str(raised.exception.code).endswith(
+            "launch their jobs first: python3 check_truth_genotypes_against_short_reads.py --no-wait --data-dir "
+            "'%s' --heldout-data-dir /h --output-dir gs://b/out -i P" % os.path.join(d, "my data")))
 
 
 if __name__ == "__main__":
