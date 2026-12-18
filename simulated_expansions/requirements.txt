@@ -5,4 +5,4 @@ pandas
 pyfaidx
 pysam
 scikit-learn
-str-analysis
+str-analysis @ git+https://github.com/broadinstitute/str-analysis@e702ac9dda7e133d307fee7243497a8072db6a29

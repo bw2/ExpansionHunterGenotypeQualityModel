@@ -1,8 +1,9 @@
 """Builds the table of known disease loci to simulate expansions at, and an ExpansionHunter catalog of them.
 
-Each known pathogenic locus of the str_analysis package (``str_analysis/data/known_pathogenic_str_loci_metadata_hg38_hg19
-.tsv``) is matched to an overlapping locus of a training run's ExpansionHunter JSON with a motif of the same length,
-preferring one whose motif matches (any rotation, either strand, N matching any base), then the one overlapping it most.
+Each known pathogenic locus of the str-analysis repository (``str_analysis/data/known_pathogenic_str_loci_metadata_hg38_hg19
+.tsv``, read from GitHub at the commit simulated_expansions/requirements.txt installs) is matched to an overlapping
+locus of a training run's ExpansionHunter JSON with a motif of the same length, preferring one whose motif matches (any
+rotation, either strand, N matching any base), then the one overlapping it most.
 The JSON is used rather than the catalog file because its records carry each locus's ReferenceRegion and
 RepeatUnit as the training runs genotyped them, and the catalog file may have changed since. A locus with no such match
 is left out and listed.
@@ -32,13 +33,13 @@ import urllib.request
 
 import ijson
 import pandas as pd
-import str_analysis
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from simulated_expansions.expanded_allele_reads import reverse_complement  # noqa: E402
 
-KNOWN_LOCI_TSV = os.path.join(os.path.dirname(str_analysis.__file__), "data",
-                              "known_pathogenic_str_loci_metadata_hg38_hg19.tsv")
+# Not packaged by str-analysis's pip install, so read from its repository.
+KNOWN_LOCI_TSV = ("https://raw.githubusercontent.com/broadinstitute/str-analysis/e702ac9dda7e133d307fee7243497a8072db6a29/"
+                  "str_analysis/data/known_pathogenic_str_loci_metadata_hg38_hg19.tsv")
 LOCATION_COLUMN = "TR Location (hg38, 1-based)       NOTE: IGV is also 1-based"
 # STRchive's locus records at a fixed version of its repository, so the table can be rebuilt the same way.
 STRCHIVE_LOCI_JSON = ("https://raw.githubusercontent.com/dashnowlab/STRchive/"

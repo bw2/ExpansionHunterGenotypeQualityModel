@@ -49,9 +49,9 @@ ERROR_RATE_OF_QUALITY = [10 ** (-quality / 10) for quality in range(94)]
 ReadProfile = collections.namedtuple("ReadProfile", ["fragment_lengths", "first_mate_qualities",
                                                      "second_mate_qualities", "first_mate_low_quality_shares",
                                                      "second_mate_low_quality_shares"])
-# The repeat of a simulated allele: [start, end) on the allele's sequence, and its motif, which sets the reads' errors
-# inside it. An allele of blocks of several motifs also lists them as (start, end, motif), each of which sets the loss
-# of the fragments over it (fragment_kept).
+# The repeat of a simulated allele: [start, end) on the allele's sequence, and its motif, which sets the loss of the
+# fragments over it (fragment_kept) and the reads' errors inside it. An allele of blocks of several motifs lists them
+# instead as (start, end, motif), each block's motif setting both over that block; motif is then unused.
 Repeat = collections.namedtuple("Repeat", ["start", "end", "motif", "blocks"], defaults=[None])
 # Errors of real reads inside long repeats, as repeat_read_errors.tsv holds them:
 #   low_quality_share: {(GC bin, cycle bin): share of in-repeat bases with a quality below LOW_QUALITY}
@@ -199,37 +199,88 @@ def make_read_profile(fragment_lengths, first_mate_qualities, second_mate_qualit
                        low_quality_share_by_cycle_bin(second_mate_qualities))
 
 
-def first_mates_starting_per_bp(bam_path, reference_fasta, chrom, windows):
+def first_mates_starting_per_bp(bam_path, reference_fasta, chrom, windows, mate_window=None):
     """The number of primary first mates of the person's read pairs that start in ``windows`` ([(start_0based, end)])
-    per bp, i.e. the rate at which the person's fragments start, for setting the simulated allele's coverage."""
+    per bp, i.e. the rate at which the person's fragments start, for setting the simulated allele's coverage.
+
+    Pairs with an unmapped mate or a mate mapped to another chromosome (or outside ``mate_window = (win_start, win_end)``
+    when provided) are excluded so the rate matches ``spike_in_expansions.read_pairs_within_windows``, which leaves
+    those pairs untouched rather than replacing them with simulated reads.
+    """
     count = 0
     with pysam.AlignmentFile(bam_path, reference_filename=reference_fasta) as bam:
         for start, end in windows:
-            count += sum(1 for read in bam.fetch(chrom, start, end)
-                         if read.is_read1 and not read.flag & FLAGS_LEFT_OUT_OF_THE_FRAGMENT_START_RATE
-                         and start <= read.reference_start < end)
+            for read in bam.fetch(chrom, start, end):
+                if (not read.is_read1 or read.flag & FLAGS_LEFT_OUT_OF_THE_FRAGMENT_START_RATE
+                        or not (start <= read.reference_start < end)):
+                    continue
+                if read.mate_is_unmapped or read.next_reference_id != read.reference_id:
+                    continue
+                if mate_window is not None and not (mate_window[0] <= read.next_reference_start < mate_window[1]):
+                    continue
+                count += 1
     return count / sum(end - start for start, end in windows)
 
 
-def in_repeat_indel(rng, indel_rates, indel_sizes, motif_size):
+def in_repeat_indel(rng, indel_rates, indel_sizes, motif_size, bases_left_in_repeat):
     """``(kind, size in bp)`` of the insertion or deletion a read gets at one in-repeat base, or None (most bases).
 
     Args:
         indel_rates: ``[(kind, events per in-repeat base), ...]`` for the motif's GC bin.
         indel_sizes: ``RepeatReadErrors.indel_sizes``.
+        bases_left_in_repeat: The repeat's bases from this one on, in the read's direction. A deletion's size is drawn
+            only from the sizes that fit in them, so it never removes flanking bases.
     """
     draw = rng.random()
     for kind, rate in indel_rates:
         if draw < rate:
             sizes, weights = indel_sizes[kind]
-            if "whole-motif" in kind:
-                return kind, rng.choices(sizes, weights)[0] * motif_size
+            whole_motif = "whole-motif" in kind
             # The partial sizes are measured over motifs of several sizes: those that are whole copies of this motif
             # are left out here.
-            partial = [(size, weight) for size, weight in zip(sizes, weights) if size % motif_size]
-            return (kind, rng.choices(*zip(*partial))[0]) if partial else None
+            eligible = [(bp, weight) for bp, weight in zip([size * motif_size if whole_motif else size
+                                                            for size in sizes], weights)
+                        if (whole_motif or bp % motif_size)
+                        and not (kind.startswith("deletion") and bp > bases_left_in_repeat)]
+            return (kind, rng.choices(*zip(*eligible))[0]) if eligible else None
         draw -= rate
     return None
+
+
+def _block_error_specs(repeat, repeat_errors):
+    """Returns per-block ``(start, end, gc_bin, motif_len, indel_rates)`` specs for ``repeat``."""
+    raw_blocks = repeat.blocks or [(repeat.start, repeat.end, repeat.motif)]
+    specs = []
+    for b_start, b_end, motif in raw_blocks:
+        gc = motif_gc_bin(motif)
+        mlen = len(motif)
+        ir = ([(kind, repeat_errors.indel_rate[(gc, kind)]) for kind in INDEL_KINDS]
+              if MEASURED_MOTIF_SIZE_RANGE_BP[0] <= mlen <= MEASURED_MOTIF_SIZE_RANGE_BP[1] else [])
+        specs.append((b_start, b_end, gc, mlen, ir))
+    return specs
+
+
+def _block_at(position, block_specs):
+    """Returns the block spec covering ``position``, or None if outside the repeat."""
+    for spec in block_specs:
+        if spec[0] <= position < spec[1]:
+            return spec
+    return None
+
+
+def _inserted_bases(sequence, position, step, size, block_start, block_end, motif_len):
+    """The ``size`` bases an insertion at in-repeat ``position`` adds, in the read's orientation: the block's bases just
+    before ``position`` in the read's direction, as slippage repeats them. Those before the block are taken a whole
+    number of motifs further into it, so the insertion is never short of bases and never copies flanking ones."""
+    out = []
+    for offset in range(size, 0, -1):
+        p = position - step * offset
+        if p < block_start:
+            p = block_start + (p - block_start) % motif_len
+        elif p >= block_end:
+            p = block_end - 1 - (block_end - 1 - p) % motif_len
+        out.append(sequence[p] if step == 1 else sequence[p].translate(COMPLEMENT))
+    return out
 
 
 def simulated_read(sequence, first, step, fragment_start, fragment_end, quality_string, rng, repeat=None,
@@ -239,10 +290,12 @@ def simulated_read(sequence, first, step, fragment_start, fragment_end, quality_
     The read starts at position ``first`` and reads the + strand (``step`` 1) or the complement of the - strand
     (``step`` -1), within the fragment [fragment_start, fragment_end), for up to ``len(quality_string)`` bases. Outside
     the repeat (or without ``repeat_errors``) each base becomes a different random base with the probability its
-    quality gives (10^(-Q/10)). Inside ``repeat``, with ``repeat_errors`` for the motif's GC bin:
+    quality gives (10^(-Q/10)). Inside ``repeat``, with ``repeat_errors`` for each block's motif GC bin (for multi-block
+    repeats, each base uses its own block's GC bin and motif size):
 
     - at each base the read may lose or gain bases (``in_repeat_indel``, for motif sizes within
-      ``MEASURED_MOTIF_SIZE_RANGE_BP``); a gain repeats the read's last bases, as slippage on a repeat does;
+      ``MEASURED_MOTIF_SIZE_RANGE_BP``); a loss stays inside the repeat, and a gain repeats the repeat's bases just
+      before it (``_inserted_bases``), as slippage on a repeat does;
     - a base whose quality is not low becomes low with the probability that brings the read cycle's share of low
       qualities from the person's (``baseline_low_quality_share``, ``low_quality_share_by_cycle_bin``) to the measured
       one, its value drawn from the measured low ones;
@@ -251,28 +304,25 @@ def simulated_read(sequence, first, step, fragment_start, fragment_end, quality_
     Returns:
         ``(read, quality string)``, shorter than the quality string only when the fragment ends first.
     """
-    gc = motif_gc_bin(repeat.motif) if repeat is not None and repeat_errors is not None else None
-    indel_rates = ([(kind, repeat_errors.indel_rate[(gc, kind)]) for kind in INDEL_KINDS]
-                   if gc and MEASURED_MOTIF_SIZE_RANGE_BP[0] <= len(repeat.motif) <= MEASURED_MOTIF_SIZE_RANGE_BP[1]
-                   else [])
+    block_specs = _block_error_specs(repeat, repeat_errors) if (repeat is not None and repeat_errors is not None) else None
     last = first + step * (len(quality_string) - 1)
-    if gc is None or max(first, last) < repeat.start or min(first, last) >= repeat.end:
+    if block_specs is None or max(first, last) < repeat.start or min(first, last) >= repeat.end:
         # A read clear of the repeat is a slice of the fragment (the loop below would give the same bases).
         low, high = (first, min(first + len(quality_string), fragment_end)) if step == 1 else (
             max(first - len(quality_string) + 1, fragment_start), first + 1)
         read = sequence[low:high] if step == 1 else reverse_complement(sequence[low:high])
-        bases, in_repeat = list(read), [False] * len(read)
+        bases, base_gc = list(read), [None] * len(read)
     else:
-        bases, in_repeat = in_repeat_read_bases(sequence, first, step, fragment_start, fragment_end,
-                                                len(quality_string), rng, repeat, repeat_errors, indel_rates)
+        bases, base_gc = in_repeat_read_bases(sequence, first, step, fragment_start, fragment_end,
+                                              len(quality_string), rng, repeat, repeat_errors, block_specs)
     qualities = [ord(character) - 33 for character in quality_string[:len(bases)]]
-    for cycle, inside in enumerate(in_repeat):
-        if inside and qualities[cycle] >= LOW_QUALITY:
+    for cycle, gc in enumerate(base_gc):
+        if gc is not None and qualities[cycle] >= LOW_QUALITY:
             target = repeat_errors.low_quality_share[(gc, cycle_bin(cycle))]
             baseline = baseline_low_quality_share[cycle_bin(cycle)]
             if rng.random() < (target - baseline) / (1 - baseline):
                 qualities[cycle] = rng.choices(*repeat_errors.low_quality_values)[0]
-        error_rate = (repeat_errors.mismatch_rate[(gc, quality_bin(qualities[cycle]))] if inside
+        error_rate = (repeat_errors.mismatch_rate[(gc, quality_bin(qualities[cycle]))] if gc is not None
                       else ERROR_RATE_OF_QUALITY[qualities[cycle]])
         if rng.random() < error_rate:
             bases[cycle] = rng.choice([b for b in "ACGT" if b != bases[cycle]])
@@ -280,26 +330,31 @@ def simulated_read(sequence, first, step, fragment_start, fragment_end, quality_
 
 
 def in_repeat_read_bases(sequence, first, step, fragment_start, fragment_end, read_length, rng, repeat, repeat_errors,
-                         indel_rates):
-    """The bases of a read that crosses the repeat, as ``simulated_read`` describes, and whether each lies in it."""
-    bases, in_repeat = [], []
+                         block_specs):
+    """The bases of a read that crosses the repeat, as ``simulated_read`` describes, and each base's block GC bin
+    (or None outside the repeat)."""
+    bases, base_gc = [], []
     position = first
     while len(bases) < read_length and fragment_start <= position < fragment_end:
-        inside = repeat.start <= position < repeat.end
-        if inside:
-            indel = in_repeat_indel(rng, indel_rates, repeat_errors.indel_sizes, len(repeat.motif))
+        spec = _block_at(position, block_specs) if (repeat.start <= position < repeat.end) else None
+        if spec is not None:
+            b_start, b_end, gc, mlen, indel_rates = spec
+            indel = in_repeat_indel(rng, indel_rates, repeat_errors.indel_sizes, mlen,
+                                    repeat.end - position if step == 1 else position - repeat.start + 1
+                                    ) if indel_rates else None
             if indel and indel[0].startswith("deletion"):
                 position += step * indel[1]
                 continue
             if indel:
-                copied = bases[-indel[1]:]
-                bases += copied
-                in_repeat += [True] * len(copied)
+                bases += _inserted_bases(sequence, position, step, indel[1], b_start, b_end, mlen)
+                base_gc += [gc] * indel[1]
+        else:
+            gc = None
         base = sequence[position]
         bases.append(base if step == 1 else base.translate(COMPLEMENT))
-        in_repeat.append(inside)
+        base_gc.append(gc)
         position += step
-    return bases[:read_length], in_repeat[:read_length]
+    return bases[:read_length], base_gc[:read_length]
 
 
 def simulate_read_pairs(sequence, n_pairs, profile, rng, name_prefix, repeat=None, repeat_errors=None,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Makes the spiked samples the shipped genotype quality model was trained on: each of the training people in
-# spike_in_expansions.SPIKED_PEOPLE, with simulated reads of expanded alleles added to their own reads at the known
-# disease loci, genotyped the way the training runs were and turned into per-source parquets. The two tables/ folders it
+# Makes spiked samples like those the shipped genotype quality model was trained on (see README.md, "Differences
+# from the shipped tables"): each of the training people in spike_in_expansions.SPIKED_PEOPLE, with simulated reads
+# of expanded alleles added to their own reads at the known disease loci, genotyped the way the training runs were and turned into per-source parquets. The two tables/ folders it
 # writes are train_model.sh's SPIKED_TABLES_DIRS. Runs spike_in_expansions.py's steps in this order:
 #
 #   make-minicrams           each person's reads at the disease loci, from their CRAM (short_read_paths.tsv)
@@ -10,8 +10,14 @@
 #   spike                    simulates, aligns (bwa) and merges the expanded alleles, in SPIKED_SAMPLES_WORK_DIR
 #   genotype                 on Hail Batch: ExpansionHunter on the spiked samples
 #   tables                   their per-source parquets, in SPIKED_SAMPLES_WORK_DIR/tables
+#   genotype-seeking         on Hail Batch: ExpansionHunter again in seeking mode, which sends every locus to the full
+#                            genotyper (the training runs' optimized-streaming mode keeps short expansions on the fast
+#                            path, so full_spanning would otherwise hardly see them)
+#   tables-seeking           their per-source parquets, in SPIKED_SAMPLES_WORK_DIR/tables_seeking, numbered apart
+#                            (spike_in_expansions.table_label) so both modes' parquets can be trained on
 #   downsample               a copy of every spiked sample at 15-30x and a matched control of the person's own reads
-#                            downsampled alike, in LOWER_COVERAGE_WORK_DIR
+#                            downsampled alike (except where the person is already at or below the drawn target), in
+#                            LOWER_COVERAGE_WORK_DIR
 #   genotype-lower-coverage  on Hail Batch: ExpansionHunter on those
 #   tables-lower-coverage    their per-source parquets, in LOWER_COVERAGE_WORK_DIR/tables
 #
@@ -28,7 +34,10 @@
 # to run in a work folder that already holds spiked samples, such as the shipped ones: set SPIKED_SAMPLES_WORK_DIR and
 # LOWER_COVERAGE_WORK_DIR to new folders to make them again next to those (and compare), or REPLACE_EXISTING_SPIKED_SAMPLES=1
 # to replace them (the folder's spiked/ is then moved aside to spiked.replaced_<time>/, not deleted). Other env overrides: PYTHON, BWA, TRAINING_TABLES_DIR, and ONLY_MISSING_OUTPUTS=1 to finish a
-# genotyping step that failed part way (genotypes only the samples without an output).
+# genotyping step that failed part way (genotypes only the samples without an output). PEOPLE (space-separated; default
+# spike_in_expansions.SPIKED_PEOPLE), DISEASE_LOCI_TSV (the loci to spike; default every locus of disease_loci.tsv) and
+# SAMPLE_NUMBER_OFFSET (added to the spiked samples' numbers, so a new set of the same people can be trained on next to
+# an earlier one) shape a set of spiked samples beyond the shipped one.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +50,12 @@ TRAINING_TABLES_DIR="${TRAINING_TABLES_DIR:-$REPO/data.eh_e90307c_with_homopolym
 SPIKED_SAMPLES_WORK_DIR="${SPIKED_SAMPLES_WORK_DIR:-$HERE/work_spiked_samples}"
 LOWER_COVERAGE_WORK_DIR="${LOWER_COVERAGE_WORK_DIR:-$HERE/work_lower_coverage_copies_of_spiked_samples}"
 BWA_INDEX_PREFIX="${BWA_INDEX_PREFIX:-$HERE/work/bwa_index/Homo_sapiens_assembly38.fasta.64}"
-ALL_STEPS=(make-minicrams check-parity spike genotype tables downsample genotype-lower-coverage tables-lower-coverage)
+ALL_STEPS=(make-minicrams check-parity spike genotype tables genotype-seeking tables-seeking downsample
+           genotype-lower-coverage tables-lower-coverage)
+person_args=()
+for person in ${PEOPLE:-}; do
+  person_args+=(--person "$person")
+done
 
 only_missing_outputs_args=()
 [ "${ONLY_MISSING_OUTPUTS:-0}" != "1" ] || only_missing_outputs_args=(--only-missing-outputs)
@@ -75,7 +89,7 @@ run_step() {
   echo "==== $1 ($(date '+%F %T')) ===="
   case "$1" in
     make-minicrams)
-      spike_in_expansions make-minicrams --work-dir "$SPIKED_SAMPLES_WORK_DIR" \
+      spike_in_expansions make-minicrams --work-dir "$SPIKED_SAMPLES_WORK_DIR" ${person_args[@]+"${person_args[@]}"} \
         --reference-fasta "${REFERENCE_FASTA:?set REFERENCE_FASTA}" --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" ;;
     check-parity)
       spike_in_expansions check-parity --work-dir "$SPIKED_SAMPLES_WORK_DIR" --training-tables-dir "$TRAINING_TABLES_DIR" \
@@ -83,13 +97,21 @@ run_step() {
     spike)
       move_earlier_spiked_samples_aside "$SPIKED_SAMPLES_WORK_DIR"
       spike_in_expansions spike --work-dir "$SPIKED_SAMPLES_WORK_DIR" --training-tables-dir "$TRAINING_TABLES_DIR" \
-        --reference-fasta "${REFERENCE_FASTA:?set REFERENCE_FASTA}" --bwa "$BWA" --bwa-index "$BWA_INDEX_PREFIX" ;;
+        --reference-fasta "${REFERENCE_FASTA:?set REFERENCE_FASTA}" --bwa "$BWA" --bwa-index "$BWA_INDEX_PREFIX" \
+        --disease-loci-tsv "${DISEASE_LOCI_TSV:-$HERE/disease_loci.tsv}" --sample-number-offset "${SAMPLE_NUMBER_OFFSET:-0}" \
+        ${person_args[@]+"${person_args[@]}"} ;;
     genotype)
       spike_in_expansions genotype --work-dir "$SPIKED_SAMPLES_WORK_DIR" \
         --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" --gcs-dir "${GCS_DIR:?set GCS_DIR}/spiked_samples" \
         ${only_missing_outputs_args[@]+"${only_missing_outputs_args[@]}"} ;;
     tables)
       spike_in_expansions tables --work-dir "$SPIKED_SAMPLES_WORK_DIR" ;;
+    genotype-seeking)
+      spike_in_expansions genotype --analysis-mode seeking --work-dir "$SPIKED_SAMPLES_WORK_DIR" \
+        --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" --gcs-dir "${GCS_DIR:?set GCS_DIR}/spiked_samples_seeking" \
+        ${only_missing_outputs_args[@]+"${only_missing_outputs_args[@]}"} ;;
+    tables-seeking)
+      spike_in_expansions tables --analysis-mode seeking --work-dir "$SPIKED_SAMPLES_WORK_DIR" ;;
     downsample)
       move_earlier_spiked_samples_aside "$LOWER_COVERAGE_WORK_DIR"
       spike_in_expansions downsample --source-work-dir "$SPIKED_SAMPLES_WORK_DIR" --work-dir "$LOWER_COVERAGE_WORK_DIR" \
@@ -112,11 +134,18 @@ for step in "$@"; do
     *" $step "*) ;;
     *) echo "ERROR: unknown step '$step'; the steps are: ${ALL_STEPS[*]}" >&2; exit 1 ;;
   esac
-  if [ "$step" = spike ] && [ ! -e "$BWA_INDEX_PREFIX.bwt" ]; then
-    echo "ERROR: spike needs the bwa index $BWA_INDEX_PREFIX.* (download the six files" \
-      "gs://gcp-public-data--broad-references/hg38/v0/Homo_sapiens_assembly38.fasta.64.{alt,amb,ann,bwt,pac,sa} there," \
-      "or set BWA_INDEX_PREFIX)" >&2
-    exit 1
+  if [ "$step" = spike ]; then
+    missing_bwa_index_files=()
+    for suffix in alt amb ann bwt pac sa; do
+      [ -r "$BWA_INDEX_PREFIX.$suffix" ] || missing_bwa_index_files+=("$BWA_INDEX_PREFIX.$suffix")
+    done
+    if [ ${#missing_bwa_index_files[@]} -gt 0 ]; then
+      echo "ERROR: spike needs the bwa index $BWA_INDEX_PREFIX.*, and these files are missing or unreadable:" \
+        "${missing_bwa_index_files[*]} (download the six files" \
+        "gs://gcp-public-data--broad-references/hg38/v0/Homo_sapiens_assembly38.fasta.64.{alt,amb,ann,bwt,pac,sa}" \
+        "there, or set BWA_INDEX_PREFIX)" >&2
+      exit 1
+    fi
   fi
   case "$step" in
     spike) stop_if_folder_holds_spiked_samples "$SPIKED_SAMPLES_WORK_DIR" ;;

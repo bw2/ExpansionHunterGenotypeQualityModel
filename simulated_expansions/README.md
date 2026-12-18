@@ -20,8 +20,9 @@ ones) in `repeat_read_errors.tsv`, from `calibrate_simulated_reads.py measure-re
 The steps need the repository's own requirements plus this folder's (`pip3 install -r requirements.txt -r
 simulated_expansions/requirements.txt`), and samtools and bwa on the machine.
 
-`make_spiked_samples.sh` makes the spiked samples the shipped model was trained on, from the 45 people in
-`spike_in_expansions.SPIKED_PEOPLE`:
+`make_spiked_samples.sh` makes spiked samples like those the shipped model was trained on, from the 45 people in
+`spike_in_expansions.SPIKED_PEOPLE` (the code has changed since the shipped tables were made, so it no longer
+reproduces them exactly; see "Differences from the shipped tables" below):
 
 ```bash
 REFERENCE_FASTA=HG38_FA BILLING_PROJECT=PROJECT GCS_DIR=gs://... simulated_expansions/make_spiked_samples.sh
@@ -37,7 +38,7 @@ It runs `spike_in_expansions.py`'s steps in this order; naming steps runs only t
 | `spike` | the spiked samples: simulated reads of expanded alleles aligned with bwa and merged into the person's (see below) | `work_spiked_samples/spiked/` |
 | `genotype` | on Hail Batch: their ExpansionHunter calls | `work_spiked_samples/spiked/` |
 | `tables` | their per-source parquets | `work_spiked_samples/tables/` |
-| `downsample` | a copy of each spiked sample at 15-30x and a matched control of the person's own reads (see "Lower coverage") | `work_lower_coverage_copies_of_spiked_samples/spiked/` |
+| `downsample` | a copy of each spiked sample whose person is above its drawn 15-30x target, at that target, and a matched control of the person's own reads (see "Lower coverage") | `work_lower_coverage_copies_of_spiked_samples/spiked/` |
 | `genotype-lower-coverage`, `tables-lower-coverage` | the same two steps for those | `work_lower_coverage_copies_of_spiked_samples/tables/` |
 
 Where the work folders already hold spiked samples, such as the shipped ones, `spike` and `downsample` refuse to replace
@@ -49,6 +50,28 @@ folders, compare the new tables with the shipped ones, and then point `train_mod
 The two `tables/` folders are `train_model.sh`'s `SPIKED_TABLES_DIRS`. It adds them to the training people's tables
 (`add_to_training_tables.py`) in a data folder of its own, which links to the base folder's per-source parquets, so it
 is rebuilt by `train_model.sh` (or `add_to_training_tables.py`), never by `dataset.py` (which refuses it).
+
+### Differences from the shipped tables
+
+The shipped `work_spiked_samples/` and `work_lower_coverage_copies_of_spiked_samples/` tables were made with an earlier
+version of the code. Running the steps now gives different samples and rows:
+
+- `spike`: a simulated allele of several blocks now takes each block's own motif for the reads' errors over it (then:
+  the motif with the most copies for the whole repeat), and the person's fragment start rate, which sets how many
+  simulated pairs replace theirs, counts only pairs whose mate maps near the locus, as the replaced pairs do. A
+  structured allele's truth purity (`RepeatPurity*` in its truth, `simulated_allele_purity` in the manifest) now scores
+  every block in the one reference-motif rotation best for the whole allele (then: each block in its own best
+  rotation), which lowers it for STARD7's AAATG block from 4/5 to 3/5 per copy (`HG01074_spiked_0`: 0.8974 rather
+  than the shipped 0.9487).
+- `downsample`: a person's coverage is now the median fragment start rate over all their rows at loci that are not
+  hemizygous (then: over the sample's own loci, a male's chrX loci included, which halved it for samples of only
+  chrX loci), and a sample whose person is already at or below its drawn target is now skipped (then: copied at
+  fraction 1.0, as 132 of the shipped source samples were, such as `HG00658_spiked_26`).
+- `tables`, `tables-lower-coverage`: every called hom-ref locus of a sample is now kept (then: the hash-thinned
+  sample of hom-ref loci the training tables keep), so a sample has more rows (`HG00408_spiked_200000`: 18 rather
+  than the shipped 12).
+
+No setting brings back the earlier behavior; the commit history holds the code the shipped tables were made with.
 
 For the shipped samples, `spike` took about half an hour and `downsample` about 20 minutes locally, and the two
 genotyping steps cost about $11 and $21 on Hail Batch. A genotyping step that failed part way is finished with
@@ -73,11 +96,12 @@ the steps the shipped samples went through. Genotyping runs on Hail Batch in the
 image with their settings
 (optimized-streaming mode, `--max-depth 150`, motif composition output for all loci, their UCSC hg38 reference), because
 a macOS build of the same ExpansionHunter commit gives slightly different read depths, strand bias and indel sizes at the
-loci the full genotyper calls, which is where every simulated expansion goes.
+loci the full genotyper calls, where many long simulated expansions go (some simulated alleles, such as short
+expansions and missed ones, get quick-genotyper calls).
 
 ## What gets spiked
 
-- **Loci** (`disease_loci.tsv`, `disease_loci.catalog.json`): the str_analysis package's known pathogenic loci, each
+- **Loci** (`disease_loci.tsv`, `disease_loci.catalog.json`): the str-analysis repository's known pathogenic loci, each
   matched to an overlapping training catalog locus with a motif of the same length, preferring the same motif (any
   rotation, either strand, N matching any base), then the largest overlap. The expanded
   motif is the pathogenic one where it differs from the reference (e.g. AAGGG at RFC1, GAAAT at DAB1, on the + strand).
@@ -92,14 +116,14 @@ loci the full genotyper calls, which is where every simulated expansion goes.
   allele reported at the locus (`largest_reported_pathogenic_bp` in `disease_loci.tsv`, from STRchive), as no patient
   has one that long. Past 3 kb (4.5, 6, 9, 12, 18 and 24 kb) they reach the alleles of several kb that most patients
   carry at loci such as RFC1 (pathogenic from 2 kb), C9orf72, CNBP, DMPK, NOP56 and ATXN10. Every locus also gets the
-  smallest pathogenic allele reported there (`smallest_reported_pathogenic_bp`) and the largest, where the sizes above
-  don't already reach past it, and, where the smallest is under 150 bp, one halfway between it and the largest or
+  smallest pathogenic allele reported there (`smallest_reported_pathogenic_bp`) and the largest, where it is under the
+  24 kb cap of the sizes above (C9orf72's and CNBP's, 24.5 and 44 kb, are not simulated), and, where the smallest is under 150 bp, one halfway between it and the largest or
   150 bp, whichever is shorter; each rounded to whole motif copies (`reported_pathogenic_sizes_bp`). So patients' own
   reported sizes are simulated even where they fall between two of the sizes above (TNRC6A's and YEATS2's single
   reported sizes, 5.5 and 5 kb) or below all of them (the polyalanine loci, such as ARX, HOXA13, PABPN1 and PHOX2B,
   whose expansions stay under 150 bp, and the polyglutamine ones whose patients' alleles start under it, such as HTT's
-  and AR's). That is about 2 more sizes per locus, 128 over the 60. Only sizes longer than the person's own allele are
-  kept.
+  and AR's). That is about 2 more sizes per locus, 126 over the 60, of which 115 are not already among the sizes above
+  in whole copies. Only sizes longer than the person's own allele are kept.
   VWA1, with no reported pathogenic sizes, gets none. STRchive counts a locus's copies over its own repeat region, which
   at PABPN1 and RUNX2 takes in 13 and 9 bp of alanine codons next to the training catalog's locus; the simulated alleles
   keep those bases in their flanks, so their alanine tracts are 3 to 4 codons longer than the patients'.
@@ -109,7 +133,7 @@ loci the full genotyper calls, which is where every simulated expansion goes.
   replace both of the person's. (An X-linked recessive disease's patients are mostly males, whose one allele the
   carriers at a male's chrX loci already simulate.) The patient's shorter allele is drawn from the locus's sizes no
   longer than the longer one, and no shorter than the smallest pathogenic allele where the longer one is pathogenic
-  (so RFC1's patients with a 3 to 12 kb allele have a second one of 3 kb or more), with a seed fixed by the person, the
+  (so RFC1's patients with a 3 to 12 kb allele have a second one of 2 kb or more), with a seed fixed by the person, the
   locus and the size. RFC1's patients carry AAGGG on both alleles.
 - **Structure** (`pathogenic_allele_structures.tsv`, `drawn_allele_structure`): at loci where patients' expanded
   alleles are not a pure tract of the pathogenic motif, each simulated allele takes one of the structures published
@@ -119,18 +143,19 @@ loci the full genotyper calls, which is where every simulated expansion goes.
   FXN alleles, the 3' TCTG block of most CNBP alleles, the (AAAGG)(AAGGG)(AAAGG) allele at RFC1, ATTCC blocks at
   ATXN10, the TTTTA tracts with a TTTCA insertion that every patient of SAMD12 and MARCHF6 (familial adult myoclonic
   epilepsy) carries, CCG interruptions at the 3' end of a few DMPK alleles, and the 5' AGG that most FMR1 full
-  mutations keep. At the loci whose patients carry an inserted motif between blocks of the reference one, no patient
-  carries a pure tract of the inserted motif, so every simulated allele there is laid out as the published structure
-  (DAB1, BEAN1, STARD7, TNRC6A, RAPGEF2 and YEATS2). Their reported pathogenic sizes count only the insertion, so the
-  simulated size is the inserted block's and the reference blocks are added to it (`added_count` in the table,
-  `structure_blocks`): a DAB1 allele of 150 to 375 bp of the inserted motif comes out about 0.8 to 1.2 kb in all, as
-  patients' are. Block sizes are drawn from the published ranges, as copies (log-uniformly, with the published
-  median where there is one; a `count` block takes less than half the allele, while an `added_count` block is added
-  to it) or as shares of the allele; every block motif has the locus motif's length, so the allele's truth count is
+  mutations keep. At the loci whose patients carry a pathogenic motif inserted beside other blocks, no patient carries
+  a pure tract of the pathogenic motif, so every simulated allele there is laid out as the published structure: the
+  pathogenic block between two reference-motif blocks at DAB1, TNRC6A, RAPGEF2 and YEATS2, before one reference-motif
+  block at STARD7, and behind a 1 to 4 copy block of TAGAA, not the reference TAAAA, at BEAN1. Their reported
+  pathogenic sizes count only the pathogenic block, so the simulated size is that block's and the published flanking
+  blocks are added to it (`added_count` in the table, `structure_blocks`): a DAB1 allele of 150 to 375 bp of the
+  inserted motif comes out about 0.8 to 1.2 kb in all, as patients' are. Block sizes are drawn from the published
+  ranges, as copies (log-uniformly, with the published median where there is one; a `count` block takes less than
+  half the allele, while an `added_count` block is added to it) or as shares of the allele; every block motif has
+  the locus motif's length, so the allele's truth count is
   its length divided by that, the planned size plus any added blocks, and its truth purity counts each block's match
-  to the reference motif. Each block's motif sets the loss of
-  the fragments over it (`expanded_allele_reads.fragment_kept`), and the motif with the most copies sets the reads'
-  errors inside the repeat.
+  to the reference motif in the one rotation that is best for the whole allele, as the truth tables score it. Each block's motif sets both the loss of
+  the fragments over it (`expanded_allele_reads.fragment_kept`) and the reads' errors inside it.
   Loci left pure: those whose patients' alleles are pure in the literature (ATXN1, ATXN2, HTT), C9orf72 (the few
   interruptions long reads find are mostly put down to sequencing error) and NOP56 (only error-prone long reads of one
   family). Where only part of a structure is published, the table says so in its notes: no patient's reference-block
@@ -166,7 +191,8 @@ loci the full genotyper calls, which is where every simulated expansion goes.
 - **Lower coverage** (`downsample`, `downsample_spiked_samples`): the training people's genomes are all 38-50x, while
   clinical genomes are often 15-30x. For every spiked sample of another work folder, a copy downsampled to a coverage
   drawn from `DOWNSAMPLED_COVERAGE_RANGE` (15-30x; the person's coverage is twice their read length times their
-  fragment start rate near the loci), keeping both mates of a pair or neither (`samtools view -s`), and a matched
+  median fragment start rate near their loci that are not hemizygous; a sample whose person is already at or below
+  the drawn coverage gets no copy), keeping both mates of a pair or neither (`samtools view -s`), and a matched
   control: the person's own reads downsampled by the same share with the same seed, so it keeps the same pairs of
   theirs, labeled with their own truth at the same loci. Without the controls the model could learn that low coverage
   at these loci means an expansion. The copies and controls are named with `DOWNSAMPLED_COPY_NUMBER_OFFSET` and
@@ -218,7 +244,7 @@ download, in `work/truth/`.
 
 | file | role |
 |---|---|
-| `make_spiked_samples.sh` | runs every step that makes the spiked samples the shipped model was trained on |
+| `make_spiked_samples.sh` | runs every step that makes spiked samples like those the shipped model was trained on (see Differences from the shipped tables) |
 | `spike_in_expansions.py` | the steps themselves |
 | `expanded_allele_reads.py` | the expanded allele's sequence and its simulated read pairs |
 | `build_disease_loci_table.py` | the disease loci and their ExpansionHunter catalog (`disease_loci.tsv`, `disease_loci.catalog.json`) |

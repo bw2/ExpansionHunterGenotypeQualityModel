@@ -1,4 +1,5 @@
 import datetime
+import json
 import math
 import os
 import subprocess
@@ -13,6 +14,7 @@ import pandas as pd
 import pysam
 
 import dataset
+import eh_json_tests
 import train
 from simulated_expansions import spike_in_expansions as spike
 
@@ -23,6 +25,21 @@ class SpikedPeopleTest(unittest.TestCase):
         held, _ = train._calibration_people(np.array(people, dtype=object), np.array(["1"] * len(people), dtype=object),
                                             train.SEED)
         self.assertEqual(list(spike.SPIKED_PEOPLE), sorted(set(dataset.PROMOTED_HELDOUT_SAMPLES) - set(held)))
+
+
+class RowsAtLociTest(unittest.TestCase):
+    def test_parses_only_the_loci_asked_for(self):
+        loci = {locus_id: dict(eh_json_tests._locus(), LocusId=locus_id) for locus_id in ("1-1000-1030-CAG", "OTHER")}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "eh.json")
+            with open(path, "w") as f:
+                json.dump({"SampleParameters": {"SampleId": "S"}, "LocusResults": loci}, f)
+            with mock.patch.object(spike.eh_json, "extract_variant_rows",
+                                   wraps=spike.eh_json.extract_variant_rows) as extract_variant_rows:
+                rows = spike.rows_at_loci(path, {"1-1000-1030-CAG"})
+        self.assertEqual(extract_variant_rows.call_count, 1)
+        self.assertEqual(sorted(rows), [("1-1000-1030-CAG", 0), ("1-1000-1030-CAG", 1)])
+        self.assertNotIn("sample_id", rows[("1-1000-1030-CAG", 0)])
 
 
 class DifferencesTest(unittest.TestCase):
@@ -71,6 +88,7 @@ class GenotypeOnHailBatchTest(unittest.TestCase):
                 self.downloaded = [command[-1] for command in downloads
                                    if command[-2].startswith("gs://bucket/run")]
                 self.genotyped = [call.args[0] for call in jobs.call_args_list]
+                self.timeouts = jobs.return_value.timeout.call_args_list
                 self.listing_calls = listing.call_args_list
         return self.downloaded, self.genotyped
 
@@ -85,6 +103,11 @@ class GenotypeOnHailBatchTest(unittest.TestCase):
                                                   only_missing_outputs=True)
             self.assertEqual(genotyped, ["B"])
             self.assertEqual(downloaded, [os.path.join(d, "B", "expansion_hunter.json.gz")])
+
+    def test_every_job_gets_the_time_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.genotype(d, ["A", "B"], written_in_gcs=["A", "B"])
+        self.assertEqual(self.timeouts, [mock.call(spike.EXPANSION_HUNTER_JOB_TIMEOUT_SECONDS)] * 2)
 
     def test_no_batch_is_submitted_when_only_the_missing_outputs_are_asked_for_and_none_are(self):
         with tempfile.TemporaryDirectory() as d:
@@ -148,6 +171,23 @@ class SampleNamesWithAnOutputJsonInGcsTest(unittest.TestCase):
         self.assertEqual(self.listed(returncode=1, stdout="", stderr="ERROR: ... matched no objects"), set())
         with self.assertRaises(RuntimeError):
             self.listed(returncode=1, stdout="", stderr="ERROR: (gcloud.storage.ls) HTTPError 503: backend error")
+
+
+class ParseUtcTimestampTest(unittest.TestCase):
+    class Python310Datetime(datetime.datetime):
+        """``datetime.datetime`` whose ``fromisoformat`` rejects a trailing ``Z``, as Python 3.10's does."""
+
+        @classmethod
+        def fromisoformat(cls, text):
+            if text.endswith("Z"):
+                raise ValueError("Invalid isoformat string: %r" % text)
+            return super().fromisoformat(text)
+
+    def test_parses_a_trailing_z_as_utc_even_where_fromisoformat_rejects_it(self):
+        expected = datetime.datetime(2026, 3, 1, 10, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(spike.datetime, "datetime", self.Python310Datetime):
+            self.assertEqual(spike.parse_utc_timestamp("2026-03-01T10:00:00Z"), expected)
+            self.assertEqual(spike.parse_utc_timestamp("2026-03-01T10:00:00+00:00"), expected)
 
 
 class RunGcloudStorageCopiesInParallelTest(unittest.TestCase):
@@ -313,6 +353,48 @@ class SizesTest(unittest.TestCase):
         self.assertEqual(spike.simulated_sizes_bp(vwa1), [])
 
 
+class AnalysisModeNamingTest(unittest.TestCase):
+    def test_the_training_mode_keeps_the_original_names_and_other_modes_get_their_own(self):
+        self.assertEqual(spike.output_json_name("optimized-streaming"), "expansion_hunter.json.gz")
+        self.assertEqual(spike.output_json_name("seeking"), "expansion_hunter.seeking.json.gz")
+        self.assertEqual(spike.table_label("HG00408_spiked_7", "optimized-streaming"), "HG00408_spiked_7")
+        self.assertEqual(spike.table_label("HG00408_spiked_7", "seeking"), "HG00408_spiked_1000007")
+        self.assertTrue(dataset.is_spiked_sample(spike.table_label("HG00408_spiked_7", "seeking")))
+
+    def test_spiked_sample_numbers_take_the_offset(self):
+        locus = {"locus_id": "L1", "chrom": "chr1", "start_0based": 100, "end": 130, "expanded_motif": "CAG",
+                 "reference_motif": "CAG", "pathogenic_min": 12, "largest_reported_pathogenic_bp": 45,
+                 "smallest_reported_pathogenic_bp": 36, "person_allele_repeats": 10, "carriers_simulated": True,
+                 "patients_simulated": False}
+        plan = spike.plan_spiked_samples("P", pd.DataFrame([locus]), number_offset=400000)
+        self.assertEqual([label for label, _, _ in plan], ["P_spiked_%d" % (400000 + k) for k in range(len(plan))])
+
+
+class NearThresholdSizesTest(unittest.TestCase):
+    def test_sizes_run_from_pathogenic_min_up_to_the_largest_reported_allele(self):
+        # PABPN1: pathogenic from 7 GCG copies; STRchive's 36-54 bp count the whole GCN tract, so 12-18 copies alone
+        # would never be simulated near the threshold.
+        pabpn1 = {"reference_motif": "GCG", "expanded_motif": "GCG", "pathogenic_min": 7,
+                  "smallest_reported_pathogenic_bp": 36, "largest_reported_pathogenic_bp": 54, "person_allele_repeats": 6}
+        self.assertEqual(spike.near_threshold_sizes_bp(pabpn1), [21, 24, 27, 30, 33, 36])
+        self.assertEqual(spike.simulated_sizes_bp(pabpn1), [21, 24, 27, 30, 33, 36, 45, 54])
+        comp = dict(pabpn1, pathogenic_min=6, largest_reported_pathogenic_bp=21)
+        self.assertEqual(spike.near_threshold_sizes_bp(comp), [18, 21])
+
+    def test_loci_without_reported_sizes_get_them_with_no_upper_limit(self):
+        vwa1 = {"reference_motif": "GGCGCGGAGC", "expanded_motif": "GGCGCGGAGC", "pathogenic_min": 3,
+                "smallest_reported_pathogenic_bp": float("nan"), "largest_reported_pathogenic_bp": float("nan"),
+                "person_allele_repeats": 2}
+        self.assertEqual(spike.simulated_sizes_bp(vwa1), [30, 40, 50, 60, 70, 80])
+
+    def test_none_where_the_expanded_motif_is_not_the_reference_one_or_the_threshold_is_unknown(self):
+        bean1 = {"reference_motif": "TAAAA", "expanded_motif": "TGGAA", "pathogenic_min": 500,
+                 "largest_reported_pathogenic_bp": 3800}
+        self.assertEqual(spike.near_threshold_sizes_bp(bean1), [])
+        self.assertEqual(spike.near_threshold_sizes_bp(dict(bean1, expanded_motif="TAAAA", pathogenic_min=float("nan"))),
+                         [])
+
+
 class SimulatedGenotypesTest(unittest.TestCase):
     def test_a_recessive_locus_gets_each_size_once_as_a_carriers_and_once_as_a_patients_longer_allele(self):
         rfc1 = spikeable(LOCI, 11).to_dict("records")[1]
@@ -362,10 +444,10 @@ class AlleleStructuresTest(unittest.TestCase):
         self.assertAlmostEqual(sum(count < 44 for count in counts) / len(counts), 0.5, delta=0.03)
         self.assertTrue(22 <= min(counts) and max(counts) <= 342)
 
-    def test_repeat_of_blocks_spans_each_block_and_takes_the_motif_with_the_most_copies(self):
-        # MARCHF6: two ATTTT blocks outnumber the ATTTC block between them.
+    def test_repeat_of_blocks_spans_each_block_with_its_own_motif(self):
+        # MARCHF6: an ATTTC block between two ATTTT blocks.
         repeat = spike.repeat_of_blocks([("ATTTT", 40), ("ATTTC", 45), ("ATTTT", 15)])
-        self.assertEqual((repeat.start, repeat.end, repeat.motif), (spike.FLANK_BP, spike.FLANK_BP + 500, "ATTTT"))
+        self.assertEqual((repeat.start, repeat.end, repeat.motif), (spike.FLANK_BP, spike.FLANK_BP + 500, None))
         self.assertEqual(repeat.blocks, [(spike.FLANK_BP, spike.FLANK_BP + 200, "ATTTT"),
                                          (spike.FLANK_BP + 200, spike.FLANK_BP + 425, "ATTTC"),
                                          (spike.FLANK_BP + 425, spike.FLANK_BP + 500, "ATTTT")])
@@ -392,7 +474,7 @@ class AlleleStructuresTest(unittest.TestCase):
             self.assertGreater(sum(n for _, n in blocks), 100, gene)
             # The added copies are of the reference motif, so the allele is purer than the pathogenic motif alone.
             self.assertGreater(spike.blocks_purity(blocks, locus["reference_motif"]),
-                               spike.simulated_allele_purity(locus["expanded_motif"], locus["reference_motif"]), gene)
+                               spike.blocks_purity([(locus["expanded_motif"], 1)], locus["reference_motif"]), gene)
 
     def test_structures_are_drawn_by_their_share_and_the_rest_are_pure(self):
         structures = [{"structure": "composite", "share_of_alleles": 0.25,
@@ -490,11 +572,23 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([n for n in names if spike.is_dropped("P_spiked_0", n, 1.0)], names)
 
     def test_purity_of_the_simulated_allele_against_the_reference_motif(self):
-        self.assertEqual(spike.simulated_allele_purity("CAG", "CAG"), 1.0)
-        self.assertEqual(spike.simulated_allele_purity("AGC", "CAG"), 1.0)
-        self.assertAlmostEqual(spike.simulated_allele_purity("AAGGG", "AAAAG"), 0.6)
+        self.assertEqual(spike.blocks_purity([("CAG", 10)], "CAG"), 1.0)
+        self.assertEqual(spike.blocks_purity([("AGC", 10)], "CAG"), 1.0)
+        self.assertAlmostEqual(spike.blocks_purity([("AAGGG", 10)], "AAAAG"), 0.6)
         # The allele holds real bases where the motif says N, and they never match an N, as in the truth tables.
-        self.assertAlmostEqual(spike.simulated_allele_purity("NGC", "NGC"), 2 / 3)
+        self.assertAlmostEqual(spike.blocks_purity([("NGC", 10)], "NGC"), 2 / 3)
+
+    def test_one_rotation_scores_every_block_of_a_stard7_allele(self):
+        # STARD7's published structure, AAATG then AAAAT, against its AAAAT reference motif: AAATG's own best rotation
+        # (GAAAT) matches 4 of 5 bases, but the whole allele's best rotation is AAAAT's, where AAATG matches 3 of 5.
+        structure = spike.load_pathogenic_allele_structures()["2-96197066-96197121-AAAAT"][0]["blocks_on_plus_strand"]
+        self.assertEqual([block.split(":")[0] for block in structure.split(";")], ["AAATG", "AAAAT"])
+        blocks = [("AAATG", 120), ("AAAAT", 348)]
+        sequence = "".join(motif * n for motif, n in blocks)
+        whole_allele_purity = max(sum(a == b for a, b in zip(sequence, rotation * len(sequence)))
+                                  for rotation in spike.rotations("AAAAT")) / len(sequence)
+        self.assertAlmostEqual(whole_allele_purity, (120 * 3 + 348 * 5) / (468 * 5))
+        self.assertAlmostEqual(spike.blocks_purity(blocks, "AAAAT"), whole_allele_purity)
 
 
 class WriteTruthTest(unittest.TestCase):
@@ -557,7 +651,7 @@ class SimulatePersonTest(unittest.TestCase):
         def write_simulated_allele_pairs(sequence, rate, share, profile, mean_fragment, name_prefix, fastq1, fastq2,
                                          repeat, repeat_errors, fragment_keep_exponent):
             written.append((name_prefix, sequence, share, fragment_keep_exponent))
-            self.repeat_motifs.append(repeat.motif)
+            self.repeat_motifs.append([motif for *_, motif in repeat.blocks])
             return 10
 
         pairs = {(locus["chrom"], locus["start_0based"] - spike.FLANK_BP): set(self.NAMES)
@@ -580,8 +674,8 @@ class SimulatePersonTest(unittest.TestCase):
                                           "blocks_on_plus_strand": "AAGGG:share=0.3-0.3;AAAGG:rest"}]}
         manifest, _, written = self.simulate([("P_spiked_0", rfc1, (1000, 1000))], structures)
         self.assertEqual([sequence for _, sequence, _, _ in written], ["AAGGG" * 60 + "AAAGG" * 140] * 2)
-        # The reads follow the main block's motif, not the expanded motif AAGGG.
-        self.assertEqual(self.repeat_motifs, ["AAAGG", "AAAGG"])
+        # The reads over each block follow that block's motif.
+        self.assertEqual(self.repeat_motifs, [["AAGGG", "AAAGG"]] * 2)
         row = manifest[0]
         self.assertEqual([row["simulated_allele_structure"], row["simulated_allele_blocks"],
                           row["shorter_simulated_allele_structure"]], ["AAAGG-AAGGG", "AAGGG:60;AAAGG:140",
@@ -661,7 +755,7 @@ class DownsampleSpikedSamplesTest(unittest.TestCase):
             # 0.1 fragment starts per bp of 100 bp reads: 20x.
             pd.DataFrame([{"label": "P_spiked_3", "person": "P", "sex": "female", "locus_id": "L",
                            "simulated_alleles": 1, "copies": 100, "size_bp": 300, "simulated_allele_structure": "pure",
-                           "fragment_starts_per_bp": 0.1}]).to_csv(
+                           "hemizygous": False, "fragment_starts_per_bp": 0.1}]).to_csv(
                 os.path.join(source, "spiked", "manifest.tsv"), sep="\t", index=False)
             truth = truth_table([["L", "chr1", 100, 130, "CAG", 10, 10, 12, 1.0, 1.0, True]])
             with mock.patch.object(spike, "person_truth_at_loci", return_value=truth) as person_truth_at_loci:
@@ -685,6 +779,27 @@ class DownsampleSpikedSamplesTest(unittest.TestCase):
         self.assertEqual({n for n in names["copy"] if n.startswith("real")}, {n for n in names["control"]
                                                                                if n in real[:200]})
         self.assertEqual(control_truth[["NumRepeatsShortAllele", "NumRepeatsLongAllele"]].values.tolist(), [[10, 12]])
+
+    def test_a_males_coverage_comes_from_his_loci_that_are_not_hemizygous(self):
+        with tempfile.TemporaryDirectory() as d:
+            source, work = os.path.join(d, "source"), os.path.join(d, "work")
+            os.makedirs(os.path.join(source, "spiked"))
+            # 0.1 fragment starts per bp of 100 bp reads at an autosomal locus: 20x, though a sample of only his
+            # hemizygous chrX locus, at half that rate, would put him at 10x.
+            pd.DataFrame([{"label": "P_spiked_3", "person": "P", "sex": "male", "locus_id": "L1", "copies": 100,
+                           "hemizygous": False, "fragment_starts_per_bp": 0.1},
+                          {"label": "P_spiked_4", "person": "P", "sex": "male", "locus_id": "LX", "copies": 100,
+                           "hemizygous": True, "fragment_starts_per_bp": 0.05}]).to_csv(
+                os.path.join(source, "spiked", "manifest.tsv"), sep="\t", index=False)
+            with mock.patch.object(spike, "first_read_length", return_value=100), \
+                    mock.patch.object(spike, "person_truth_at_loci"), \
+                    mock.patch.object(spike, "downsample_read_pairs"), \
+                    mock.patch.object(spike, "write_persons_own_truth"), \
+                    mock.patch.object(spike.shutil, "copy"):
+                spike.downsample_spiked_samples(source, work, "ref.fa", coverage_range=(10.0, 10.0))
+            manifest = pd.read_csv(os.path.join(work, "spiked", "manifest.tsv"), sep="\t")
+        self.assertEqual(manifest["source_label"].tolist(), ["P_spiked_3"] * 2 + ["P_spiked_4"] * 2)
+        self.assertEqual(manifest["downsample_fraction"].tolist(), [0.5] * 4)
 
 
 class WriteSpikedReadsTest(unittest.TestCase):
@@ -761,6 +876,21 @@ class SpikeManifestTest(unittest.TestCase):
             manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
         self.assertEqual(sorted(manifest["label"]), ["A_spiked_0", "B_spiked_0"])
 
+    def test_failed_alignment_leaves_manifest_unwritten(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(spike, "sex_of", return_value="female"), \
+                mock.patch.object(spike, "person_truth_at_loci"), \
+                mock.patch.object(spike, "loci_with_truth_contradicted_by_short_reads", return_value=set()), \
+                mock.patch.object(spike, "spikeable_loci", return_value=spikeable(LOCI.iloc[:1], 12)), \
+                mock.patch.object(spike, "simulate_person", return_value=(
+                    [{"label": "B_spiked_0", "person": "B", "simulated_fragments_before_loss": 1}],
+                    {"B_spiked_0": set()})), \
+                mock.patch.object(spike, "write_samples_with_simulated_reads", side_effect=RuntimeError), \
+                mock.patch.object(spike.sim, "load_repeat_read_errors"):
+            with self.assertRaises(RuntimeError):
+                spike.spike(["B"], d, None, "bwa", None, None, None)
+            self.assertFalse(os.path.exists(os.path.join(d, "spiked", "manifest.tsv")))
+
 
 class WriteTablesTest(unittest.TestCase):
     """``write_tables``: which spiked samples get a per-source parquet."""
@@ -783,6 +913,7 @@ class WriteTablesTest(unittest.TestCase):
         for call in extract.call_args_list:
             self.assertIs(call.kwargs["allow_sample_with_no_variant_truth_loci"], True)
             self.assertIs(call.kwargs["keep_hom_ref_loci"], True)
+            self.assertIs(call.kwargs["keep_all_hom_ref_loci"], True)
         return sorted(name for name in os.listdir(os.path.join(directory, "tables")))
 
     def test_a_sample_without_rows_gets_no_parquet_and_loses_the_one_an_earlier_run_wrote(self):

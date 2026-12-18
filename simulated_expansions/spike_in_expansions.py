@@ -32,7 +32,8 @@ Subcommands, run in this order:
                      ``read_pairs_within_windows``), the simulated pairs are aligned to the whole genome with bwa and
                      merged in, and the sample's truth (the person's allele and the simulated one, or the two
                      simulated ones) is written next to its reads.
-    downsample       For every spiked sample of another work folder (``--source-work-dir``), a copy downsampled to a
+    downsample       For every spiked sample of another work folder (``--source-work-dir``) whose person is above
+                     its drawn target coverage (one already at or below it gets no copy), a copy downsampled to a
                      clinical genome's coverage and a matched control of the person's own reads downsampled alike,
                      with the person's own truth (``downsample_spiked_samples``), as this work folder's spiked samples.
     genotype         Genotypes the spiked samples.
@@ -44,9 +45,9 @@ settings: optimized-streaming mode, ``--max-depth 150``, motif composition outpu
 reference, and the person's sex, read from the calls of the person's training table (most chrX and chrY loci get one
 allele in males).
 
-``simulated_expansions/make_spiked_samples.sh`` runs every subcommand in order with the settings of the spiked samples
-the shipped model was trained on, in two work folders: SPIKED for the spiked samples and LOWER_COVERAGE for their
-lower-coverage copies (``work_spiked_samples`` and ``work_lower_coverage_copies_of_spiked_samples`` there). One at a
+``simulated_expansions/make_spiked_samples.sh`` runs every subcommand in order with settings like those of the spiked
+samples the shipped model was trained on (README.md, "Differences from the shipped tables"), in two work folders:
+SPIKED for the spiked samples and LOWER_COVERAGE for their lower-coverage copies (``work_spiked_samples`` and ``work_lower_coverage_copies_of_spiked_samples`` there). One at a
 time:
     python3 simulated_expansions/spike_in_expansions.py make-minicrams --work-dir SPIKED --reference-fasta HG38_FA \
         --billing-project PROJECT
@@ -65,7 +66,6 @@ time:
 """
 
 import argparse
-import collections
 import concurrent.futures
 import datetime
 import hashlib
@@ -108,12 +108,20 @@ SPIKED_PEOPLE = ("HG00408", "HG00658", "HG00706", "HG01074", "HG01081", "HG01106
                  "HG02129", "HG02135", "HG02258", "HG02273", "HG02451", "HG02615", "HG02622", "HG02647", "HG02841",
                  "HG02965", "HG03041", "HG03125", "HG03239", "HG03453", "HG03492", "HG03710", "HG03816", "HG03831",
                  "HG03927", "HG04115", "HG04204", "HG04228", "NA12329", "NA12878", "NA18906", "NA19983", "NA20129")
+# ExpansionHunter-bw2 9c9e2bf (verified from the image's binary; recorded in str-analysis af13be3), the build the
+# rebuilt training tables come from
 TRAINING_IMAGE = ("weisburd/str-analysis-with-expansion-hunter@sha256:"
-                  "9e3090a2a69506a513a42ec49d1b9f83f1f0302c828741c3dfde001c629435d8")
+                  "6a21581760b9192f0651bc7a6d93ce275453ac62f85b2a226e5f297ed14b083b")
 TRAINING_REFERENCE_FASTA = "gs://str-truth-set/hg38/ref/hg38.fa"
-EXPANSION_HUNTER_ARGS = ("--analysis-mode", "optimized-streaming", "--max-depth", "150",
+# The training runs' analysis mode; --analysis-mode seeking genotypes the spiked samples with the full genotyper at
+# every locus, as seeking-mode runs do, giving full_genotyper rows at the short expansions the fast path calls.
+TRAINING_ANALYSIS_MODE = "optimized-streaming"
+EXPANSION_HUNTER_ARGS = ("--max-depth", "150",
                          "--output-motif-composition", "all-loci", "--dont-output-consensus-sequences",
                          "--compress-output-files", "--threads", "4")
+# Each ExpansionHunter job's time limit: about 3x the slowest job measured when genotyping spiked minicrams (642 s,
+# median 400 s, over 8,469 jobs), so a stuck job stops instead of running and billing until cancelled.
+EXPANSION_HUNTER_JOB_TIMEOUT_SECONDS = 2000
 DISEASE_LOCI_TSV = os.path.join(HERE, "disease_loci.tsv")
 # Published structures of patients' expanded alleles at loci where they are not a pure tract of the expanded motif
 # (interruptions, blocks of other motifs), with the share of alleles that carry each (see the README).
@@ -130,6 +138,11 @@ OUTPUT_OF_AN_EARLIER_RUN_SUFFIX = ".of_an_earlier_run"
 # goes into one spiked sample per genotype (simulated_genotypes): once as a carrier's simulated allele, and at
 # autosomal recessive diseases' loci once more as the longer of a patient's two.
 SIZES_BP = (150, 225, 300, 450, 600, 900, 1500, 3000, 4500, 6000, 9000, 12000, 18000, 24000)
+# Copies above the locus's pathogenic_min also simulated, with pathogenic_min itself, at loci whose expanded motif is
+# the reference one (near_threshold_sizes_bp): most patients of loci such as PABPN1 and the polyalanine loci carry
+# alleles just past the threshold, a few copies longer than the reference, where a call is otherwise taken for an
+# over-call; STRchive's reported sizes can't stand in for them, as at some loci (PABPN1's) they count a longer tract.
+NEAR_THRESHOLD_EXTRA_COPIES = 5
 # Loci of autosomal recessive diseases, whose patients carry two expanded alleles (inheritance in disease_loci.tsv). An
 # X-linked recessive disease's patients are mostly males, with one allele, which the carriers at a male's chrX loci
 # already simulate.
@@ -150,6 +163,9 @@ DOWNSAMPLED_COVERAGE_RANGE = (15.0, 30.0)
 # spiked samples (dataset.is_spiked_sample) without clashing with the spike step's.
 DOWNSAMPLED_COPY_NUMBER_OFFSET = 100000
 MATCHED_CONTROL_NUMBER_OFFSET = 200000
+# Added to a spiked sample's number to name the per-source parquet of its genotyping in another analysis mode than the
+# training runs' (tables --analysis-mode), so both parquets of one sample can be trained on side by side.
+OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET = 1000000
 # Where the person's fragment start rate is measured, in bp from each end of the repeat (inside the minicram's 1 kb
 # window, clear of the repeat itself).
 COVERAGE_WINDOW_BP = (100, 1000)
@@ -210,6 +226,15 @@ def make_minicram(person, work_dir, reference_fasta, catalog, billing_project):
     run(["samtools", "index", out])
 
 
+def parse_utc_timestamp(text):
+    """Parses an ISO 8601 timestamp such as ``2026-01-01T00:00:00Z`` into a ``datetime``.
+
+    Python 3.10's ``datetime.fromisoformat`` rejects the trailing ``Z`` that Hail Batch and gcloud write for UTC, so
+    it is replaced with ``+00:00`` first.
+    """
+    return datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+
+
 def sample_names_with_an_output_json_in_gcs(gcs_dir, updated_after=None):
     """The names of the samples whose ``expansion_hunter.json.gz`` is in ``gcs_dir``, those written at or after
     ``updated_after`` (a ``datetime``) where it is given, so one an earlier run left there is left out. Raises if the
@@ -226,12 +251,13 @@ def sample_names_with_an_output_json_in_gcs(gcs_dir, updated_after=None):
         fields = line.split()
         if len(fields) < 3 or not fields[-1].endswith("/expansion_hunter.json.gz"):
             continue
-        if updated_after is None or datetime.datetime.fromisoformat(fields[-2]) >= updated_after:
+        if updated_after is None or parse_utc_timestamp(fields[-2]) >= updated_after:
             names.add(fields[-1][len(gcs_dir) + 1:].split("/")[0])
     return names
 
 
-def genotype_on_hail_batch(samples, catalog, billing_project, gcs_dir, batch_name, only_missing_outputs=False):
+def genotype_on_hail_batch(samples, catalog, billing_project, gcs_dir, batch_name, only_missing_outputs=False,
+                           analysis_mode=TRAINING_ANALYSIS_MODE):
     """Genotypes each sample's reads with the training runs' ExpansionHunter image and settings on Hail Batch, and
     downloads each output JSON.
 
@@ -246,7 +272,8 @@ def genotype_on_hail_batch(samples, catalog, billing_project, gcs_dir, batch_nam
     Delete the outputs to be remade, or leave it off to genotype every sample.
 
     The training runs' image, not a local build: a macOS build of the same commit gives slightly different read
-    depths, strand bias and indel sizes at loci the full genotyper calls, which is where every simulated expansion goes.
+    depths, strand bias and indel sizes at loci the full genotyper calls, where many long simulated expansions go
+    (some simulated alleles, such as short or missed expansions, get quick-genotyper calls).
 
     Args:
         samples: Dicts with ``name``, ``reads`` (a local BAM or CRAM with its .bai or .crai next to it), ``sex`` and
@@ -285,16 +312,17 @@ def genotype_on_hail_batch(samples, catalog, billing_project, gcs_dir, batch_nam
         job.image(TRAINING_IMAGE)
         job.cpu(1)
         job.storage("10Gi")
+        job.timeout(EXPANSION_HUNTER_JOB_TIMEOUT_SECONDS)
         job.command(" ".join(["ExpansionHunter", "--reads", str(reads[extension]), "--reference", str(reference.fa),
                               "--variant-catalog", str(catalog_input), "--sex", sample["sex"], "--output-prefix", "out",
-                              *EXPANSION_HUNTER_ARGS]) + " && cp out.json.gz %s" % job.ofile)
+                              "--analysis-mode", analysis_mode, *EXPANSION_HUNTER_ARGS])
+                    + " && cp out.json.gz %s" % job.ofile)
         batch.write_output(job.ofile, "%s/%s/expansion_hunter.json.gz" % (gcs_dir, sample["name"]))
     # hailtop reports a failed batch without raising.
     status = batch.run(wait=True).status()
     # Only the outputs this batch wrote count, so one a failed job's sample has from an earlier run is not taken for
     # its result. Hail always reports when a batch was created; without it there is no way to tell the two apart.
-    written = sample_names_with_an_output_json_in_gcs(gcs_dir,
-                                                      datetime.datetime.fromisoformat(status["time_created"]))
+    written = sample_names_with_an_output_json_in_gcs(gcs_dir, parse_utc_timestamp(status["time_created"]))
     wrote = [sample for sample in samples if sample["name"] in written]
     missing = [sample for sample in samples if sample["name"] not in written]
     for sample in wrote:
@@ -323,10 +351,9 @@ def rows_at_loci(json_path, locus_ids):
     """``{(locus_id, allele_rank): row}`` of an EH JSON's rows (``eh_json.extract_rows``) at ``locus_ids``, without
     the sample id."""
     rows = {}
-    for row in eh_json.extract_rows(json_path):
-        if row["locus_id"] in locus_ids:
-            row.pop("sample_id", None)
-            rows[(row["locus_id"], row["allele_rank"])] = row
+    for row in eh_json.extract_rows(json_path, locus_filter=lambda locus: locus.get("LocusId") in locus_ids):
+        row.pop("sample_id", None)
+        rows[(row["locus_id"], row["allele_rank"])] = row
     return rows
 
 
@@ -458,14 +485,6 @@ def is_dropped(label, read_name, share):
     return int.from_bytes(digest[:8], "big") / 2 ** 64 < share
 
 
-def simulated_allele_purity(expanded_motif, reference_motif):
-    """The share of the simulated allele's bases that match the reference motif's repeat in its best rotation, scored
-    as the truth tables score purity: an N never matches, as the allele holds a real base there (so a GCN repeat is 2/3
-    pure, like the person's own allele at the same locus)."""
-    return max(sum(a == b != "N" for a, b in zip(rotation, reference_motif.upper()))
-               for rotation in rotations(expanded_motif.upper())) / len(reference_motif)
-
-
 def load_pathogenic_allele_structures(tsv_path=PATHOGENIC_ALLELE_STRUCTURES_TSV):
     """``{locus_id: [row, ...]}`` of the published structures of patients' expanded alleles
     (``pathogenic_allele_structures.tsv``)."""
@@ -527,21 +546,22 @@ def drawn_allele_structure(structures, expanded_motif, copies, rng):
 
 def repeat_of_blocks(blocks):
     """The ``expanded_allele_reads.Repeat`` of an allele of ``blocks`` (``[(motif, copies), ...]``) between
-    ``FLANK_BP`` flanks: its blocks' spans, each of which sets the loss of the fragments over it, and the motif with
-    the most copies, which sets the reads' errors inside it (every block motif has one length)."""
-    spans, start, copies_by_motif = [], FLANK_BP, collections.Counter()
+    ``FLANK_BP`` flanks: its blocks' spans, each block's motif setting both the loss of the fragments over it and the
+    reads' errors inside it, so the ``Repeat`` needs no single motif."""
+    spans, start = [], FLANK_BP
     for motif, n in blocks:
         spans.append((start, start + n * len(motif), motif))
         start += n * len(motif)
-        copies_by_motif[motif] += n
-    return sim.Repeat(FLANK_BP, start, copies_by_motif.most_common(1)[0][0], spans)
+    return sim.Repeat(FLANK_BP, start, None, spans)
 
 
 def blocks_purity(blocks, reference_motif):
-    """The share of an allele's bases (``blocks``: ``[(motif, copies), ...]``) that match the reference motif's repeat,
-    each block scored by ``simulated_allele_purity``."""
-    return (sum(n * len(motif) * simulated_allele_purity(motif, reference_motif) for motif, n in blocks)
-            / sum(n * len(motif) for motif, n in blocks))
+    """The share of a simulated allele's bases (``blocks``: ``[(motif, copies), ...]``, each motif as long as the
+    reference motif) that match the reference motif's repeat in the one rotation that is best for the whole allele,
+    scored as the truth tables score purity: an N never matches, as the allele holds a real base there (so a GCN repeat
+    is 2/3 pure, like the person's own allele at the same locus)."""
+    return max(sum(n * sum(a == b != "N" for a, b in zip(motif.upper(), rotation)) for motif, n in blocks)
+               for rotation in rotations(reference_motif.upper())) / (len(reference_motif) * sum(n for _, n in blocks))
 
 
 def loci_closer_than_two_flanks(earlier, later):
@@ -592,10 +612,11 @@ def reported_pathogenic_sizes_bp(locus):
     """The sizes to simulate at the locus besides those of ``SIZES_BP``, from the smallest and largest pathogenic
     alleles reported there (``smallest_reported_pathogenic_bp``, ``largest_reported_pathogenic_bp``), each rounded to
     whole copies of its expanded motif: the smallest; the largest, where it is shorter than the last of ``SIZES_BP``,
-    which otherwise reaches past it; and, where the smallest is shorter than the first of ``SIZES_BP``, one halfway
-    between it and the shorter of the largest and that first size. So patients' own reported sizes are simulated even
-    where they fall between two of ``SIZES_BP`` (TNRC6A's and YEATS2's single reported sizes, 5,500 and 5,000 bp) or
-    below all of them (most polyalanine loci). An empty list where either is not reported."""
+    which caps the simulated sizes (a larger one is not simulated); and, where the smallest is shorter than the first
+    of ``SIZES_BP``, one halfway between it and the shorter of the largest and that first size. So patients' own
+    reported sizes are simulated even where they fall between two of ``SIZES_BP`` (TNRC6A's and YEATS2's single
+    reported sizes, 5,500 and 5,000 bp) or below all of them (most polyalanine loci). An empty list where either is
+    not reported."""
     smallest, largest = locus["smallest_reported_pathogenic_bp"], locus["largest_reported_pathogenic_bp"]
     if pd.isna(smallest) or pd.isna(largest):
         return []
@@ -604,6 +625,20 @@ def reported_pathogenic_sizes_bp(locus):
         sizes.append((smallest + min(largest, SIZES_BP[0])) / 2)
     motif_bp = len(locus["expanded_motif"])
     return sorted({int(round(size_bp / motif_bp)) * motif_bp for size_bp in sizes})
+
+
+def near_threshold_sizes_bp(locus):
+    """``pathogenic_min`` to ``pathogenic_min + NEAR_THRESHOLD_EXTRA_COPIES`` copies of the locus's motif, in bp, no
+    longer than the largest pathogenic allele reported there (where one is reported), at loci whose expanded motif is
+    the reference one (``pathogenic_min`` counts the reference motif's copies); an empty list elsewhere or where
+    ``pathogenic_min`` is not known."""
+    pathogenic_min = locus.get("pathogenic_min")
+    if locus["expanded_motif"] != locus.get("reference_motif") or pathogenic_min is None or pd.isna(pathogenic_min):
+        return []
+    motif_bp = len(locus["expanded_motif"])
+    largest = locus["largest_reported_pathogenic_bp"]
+    sizes = [(int(pathogenic_min) + k) * motif_bp for k in range(NEAR_THRESHOLD_EXTRA_COPIES + 1)]
+    return [size_bp for size_bp in sizes if pd.isna(largest) or size_bp <= largest]
 
 
 def simulated_sizes_bp(locus):
@@ -616,7 +651,8 @@ def simulated_sizes_bp(locus):
     (``structure_blocks``)."""
     motif_bp = len(locus["expanded_motif"])
     candidates = [size_bp for size_bp in SIZES_BP if size_bp <= locus["largest_reported_pathogenic_bp"]]
-    copies = {size_bp // motif_bp for size_bp in candidates + reported_pathogenic_sizes_bp(locus)}
+    copies = {size_bp // motif_bp
+              for size_bp in candidates + reported_pathogenic_sizes_bp(locus) + near_threshold_sizes_bp(locus)}
     return [n * motif_bp for n in sorted(copies) if n > locus["person_allele_repeats"]]
 
 
@@ -639,7 +675,7 @@ def simulated_genotypes(person, locus):
     return genotypes
 
 
-def plan_spiked_samples(person, loci):
+def plan_spiked_samples(person, loci, number_offset=0):
     """Lists ``(label, locus row, simulated allele sizes)`` for the person's spiked samples, each locus's
     ``simulated_genotypes`` once.
 
@@ -655,7 +691,7 @@ def plan_spiked_samples(person, loci):
         for i, genotypes in enumerate(genotypes_by_group):
             if k < len(genotypes):
                 locus, sizes = genotypes[(k + i) % len(genotypes)]
-                plan.append(("%s_spiked_%d" % (person, k), locus, sizes))
+                plan.append(("%s_spiked_%d" % (person, k + number_offset), locus, sizes))
     return plan
 
 
@@ -690,10 +726,15 @@ def read_pairs_within_windows(minicram, reference_fasta, windows):
 
 
 def fragment_start_rate_near_locus(minicram, reference_fasta, chrom, start, end):
-    """The rate at which the person's fragments start per bp in ``COVERAGE_WINDOW_BP`` on either side of the repeat."""
+    """The rate at which the person's fragments start per bp in ``COVERAGE_WINDOW_BP`` on either side of the repeat.
+
+    Restricted to pairs whose mate maps on the same chromosome within the locus's ``FLANK_BP`` window, matching
+    ``read_pairs_within_windows`` (pairs with unmapped or elsewhere mates are never dropped and must not be counted).
+    """
     low, high = COVERAGE_WINDOW_BP
     return sim.first_mates_starting_per_bp(minicram, reference_fasta, chrom,
-                                           [(start - high, start - low), (end + low, end + high)])
+                                           [(start - high, start - low), (end + low, end + high)],
+                                           mate_window=(start - FLANK_BP, end + FLANK_BP))
 
 
 def number_of_simulated_pairs(fragment_start_rate, share, sequence_length, mean_fragment_length):
@@ -888,11 +929,12 @@ def spiked_dir(work_dir, label):
 
 
 def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tables_dir, repeat_read_errors_tsv,
-          pathogenic_allele_structures_tsv=PATHOGENIC_ALLELE_STRUCTURES_TSV):
+          pathogenic_allele_structures_tsv=PATHOGENIC_ALLELE_STRUCTURES_TSV, disease_loci_tsv=DISEASE_LOCI_TSV,
+          sample_number_offset=0):
     """Simulates, aligns and merges the reads of every planned spiked sample of ``people`` (see ``SIZES_BP``), with
     the in-repeat read errors of ``repeat_read_errors_tsv`` (``expanded_allele_reads.load_repeat_read_errors``) and
     the published allele structures of ``pathogenic_allele_structures_tsv`` (``load_pathogenic_allele_structures``)."""
-    loci_table = pd.read_csv(DISEASE_LOCI_TSV, sep="\t")
+    loci_table = pd.read_csv(disease_loci_tsv, sep="\t")
     repeat_errors = sim.load_repeat_read_errors(repeat_read_errors_tsv)
     allele_structures = load_pathogenic_allele_structures(pathogenic_allele_structures_tsv)
     out_dir = os.path.join(work_dir, "spiked")
@@ -905,7 +947,7 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
             truth_by_person[person] = person_truth_at_loci(person, set(loci_table["locus_id"]), work_dir)
             loci = spikeable_loci(loci_table, truth_by_person[person],
                                   loci_with_truth_contradicted_by_short_reads(person, training_tables_dir))
-            plan = plan_spiked_samples(person, loci)
+            plan = plan_spiked_samples(person, loci, sample_number_offset)
             print("%s (%s): %d of %d disease loci can take simulated carriers or patients (spikeable_loci), %d of them "
                   "get simulated alleles, in %d carrier genotypes and %d patient genotypes"
                   % (person, sex, len(loci), len(loci_table), len({locus["locus_id"] for _, locus, _ in plan}),
@@ -915,12 +957,6 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
             manifest += rows
             dropped.update(person_dropped)
     manifest = pd.DataFrame(manifest)
-    manifest_path = os.path.join(out_dir, "manifest.tsv")
-    # The spiked samples of people an earlier run spiked and this one doesn't stay listed, so genotype and tables keep
-    # them.
-    earlier = pd.read_csv(manifest_path, sep="\t") if os.path.exists(manifest_path) else manifest.iloc[:0]
-    pd.concat([earlier[~earlier["person"].isin(people)], manifest], ignore_index=True).to_csv(
-        manifest_path, sep="\t", index=False)
     write_samples_with_simulated_reads(
         fastq1_path, fastq2_path, bwa, bwa_index_prefix, os.path.join(out_dir, "simulated.bam"), reference_fasta,
         [(label, minicram_path(work_dir, rows["person"].iloc[0]), dropped[label],
@@ -933,6 +969,12 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
                     os.path.join(spiked_dir(work_dir, label), "truth.bed"))
         print("%s: %d spiked loci, %d simulated fragments before the loss over the repeats, %d real pairs dropped"
               % (label, len(rows), rows["simulated_fragments_before_loss"].sum(), len(dropped[label])))
+    manifest_path = os.path.join(out_dir, "manifest.tsv")
+    # Written last, so a run that fails leaves no listed sample without its reads and truth. The spiked samples of
+    # people an earlier run spiked and this one doesn't stay listed, so genotype and tables keep them.
+    earlier = pd.read_csv(manifest_path, sep="\t") if os.path.exists(manifest_path) else manifest.iloc[:0]
+    pd.concat([earlier[~earlier["person"].isin(people)], manifest], ignore_index=True).to_csv(
+        manifest_path, sep="\t", index=False)
 
 
 def spiked_sample_number(label):
@@ -961,13 +1003,14 @@ def write_persons_own_truth(locus_ids, truth, out_tsv_gz, out_bed):
 
 
 def downsample_spiked_samples(source_work_dir, work_dir, reference_fasta, coverage_range=DOWNSAMPLED_COVERAGE_RANGE):
-    """Writes, for every spiked sample of ``source_work_dir``, a copy downsampled to a coverage drawn from
-    ``coverage_range`` (seeded by the sample) and a matched control, the person's own reads downsampled by the same
-    share, with the person's own truth at the same loci, as spiked samples of ``work_dir`` with their manifest.
+    """Writes, for every spiked sample of ``source_work_dir`` whose person is above the coverage drawn for it from
+    ``coverage_range`` (seeded by the sample; one already at or below it gets no copy), a copy downsampled to that
+    coverage and a matched control, the person's own reads downsampled by the same share, with the person's own truth at the same loci, as spiked samples of ``work_dir`` with their manifest.
 
     Without the controls, a model would learn that low coverage at these loci means an expansion. A person's coverage
     is twice their reads' length times their fragment start rate near the loci (``fragment_starts_per_bp`` in the
-    manifest, its median over the sample's loci). Both keep the same read pairs of the person's (one seed, the
+    manifest, its median over the person's rows at loci that aren't hemizygous, whose rate is half the diploid one).
+    Both keep the same read pairs of the person's (one seed, the
     sample's number k), so they differ only by the simulated alleles. The copy of ``<person>_spiked_<k>`` is named
     with k + ``DOWNSAMPLED_COPY_NUMBER_OFFSET`` and its control with k + ``MATCHED_CONTROL_NUMBER_OFFSET``; their
     manifest rows are the source sample's, with ``source_label``, ``downsampled_coverage``, ``downsample_fraction``
@@ -977,16 +1020,21 @@ def downsample_spiked_samples(source_work_dir, work_dir, reference_fasta, covera
     source = pd.read_csv(os.path.join(source_work_dir, "spiked", "manifest.tsv"), sep="\t")
     simulated_allele_columns = [c for c in source.columns if c in ("copies", "size_bp") or c.startswith(
         ("simulated_allele_", "shorter_simulated_allele_"))]
-    manifest, read_length, truth_by_person = [], {}, {}
+    manifest, coverage, truth_by_person = [], {}, {}
     for label, rows in source.groupby("label", sort=False):
         person = rows["person"].iloc[0]
-        if person not in read_length:
-            read_length[person] = first_read_length(minicram_path(source_work_dir, person), reference_fasta)
-            truth_by_person[person] = person_truth_at_loci(person, set(source.loc[source["person"] == person,
-                                                                                  "locus_id"]), source_work_dir)
-        coverage = 2 * read_length[person] * rows["fragment_starts_per_bp"].median()
+        if person not in coverage:
+            person_rows = source[source["person"] == person]
+            diploid = person_rows[~person_rows["hemizygous"].astype(bool)]
+            coverage[person] = (2 * first_read_length(minicram_path(source_work_dir, person), reference_fasta)
+                                * (diploid if len(diploid) else person_rows)["fragment_starts_per_bp"].median())
+            truth_by_person[person] = person_truth_at_loci(person, set(person_rows["locus_id"]), source_work_dir)
         target = sim.seeded_rng(label, "downsampled coverage").uniform(*coverage_range)
-        fraction = min(1.0, target / coverage)
+        fraction = target / coverage[person]
+        if fraction >= 1.0:
+            print("%s: already at %.1fx (<= target %.1fx), skipping redundant 1.0x copy"
+                  % (label, coverage[person], target))
+            continue
         k = spiked_sample_number(label)
         copy_label = "%s_spiked_%d" % (person, k + DOWNSAMPLED_COPY_NUMBER_OFFSET)
         control_label = "%s_spiked_%d" % (person, k + MATCHED_CONTROL_NUMBER_OFFSET)
@@ -1006,10 +1054,28 @@ def downsample_spiked_samples(source_work_dir, work_dir, reference_fasta, covera
         manifest.append(downsampled.assign(label=control_label, matched_control=True, simulated_alleles=0,
                                            **{c: None for c in simulated_allele_columns}))
         print("%s: %.1fx to %.1fx (%.3f of the read pairs), as %s and its control %s"
-              % (label, coverage, target, fraction, copy_label, control_label))
+              % (label, coverage[person], target, fraction, copy_label, control_label))
     os.makedirs(os.path.join(work_dir, "spiked"), exist_ok=True)
-    pd.concat(manifest, ignore_index=True).to_csv(os.path.join(work_dir, "spiked", "manifest.tsv"), sep="\t",
-                                                  index=False)
+    out_manifest = (pd.concat(manifest, ignore_index=True) if manifest
+                    else source.iloc[:0].assign(source_label=None, downsampled_coverage=None,
+                                                downsample_fraction=None, matched_control=None))
+    out_manifest.to_csv(os.path.join(work_dir, "spiked", "manifest.tsv"), sep="\t", index=False)
+
+
+def output_json_name(analysis_mode):
+    """The name of a spiked sample's ExpansionHunter output in ``analysis_mode``: the training runs' mode keeps the
+    original name, so outputs of both modes sit side by side in the sample's folder."""
+    return ("expansion_hunter.json.gz" if analysis_mode == TRAINING_ANALYSIS_MODE
+            else "expansion_hunter.%s.json.gz" % analysis_mode)
+
+
+def table_label(label, analysis_mode):
+    """The sample name of a spiked sample's per-source parquet in ``analysis_mode`` (its number plus
+    ``OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET`` outside the training runs' mode)."""
+    if analysis_mode == TRAINING_ANALYSIS_MODE:
+        return label
+    person, k = label.rsplit("_spiked_", 1)
+    return "%s_spiked_%d" % (person, int(k) + OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET)
 
 
 def spiked_labels(work_dir):
@@ -1018,43 +1084,49 @@ def spiked_labels(work_dir):
                 .drop_duplicates("label")[["label", "sex"]].itertuples(index=False))
 
 
-def genotype_spiked_samples(work_dir, catalog, billing_project, gcs_dir, only_missing_outputs=False):
-    """Genotypes every spiked sample with ``genotype_on_hail_batch``, or with ``only_missing_outputs`` just those
-    without an output JSON, to finish a batch that failed part way."""
+def genotype_spiked_samples(work_dir, catalog, billing_project, gcs_dir, only_missing_outputs=False,
+                            analysis_mode=TRAINING_ANALYSIS_MODE):
+    """Genotypes every spiked sample with ``genotype_on_hail_batch`` in ``analysis_mode``, or with
+    ``only_missing_outputs`` just those without an output JSON, to finish a batch that failed part way."""
     genotype_on_hail_batch(
         [{"name": label, "reads": os.path.join(spiked_dir(work_dir, label), "reads.bam"), "sex": sex,
-          "out_json": os.path.join(spiked_dir(work_dir, label), "expansion_hunter.json.gz")}
+          "out_json": os.path.join(spiked_dir(work_dir, label), output_json_name(analysis_mode))}
          for label, sex in spiked_labels(work_dir)],
-        catalog, billing_project, gcs_dir, "simulated_expansions: genotype the spiked samples", only_missing_outputs)
+        catalog, billing_project, gcs_dir, "simulated_expansions: genotype the spiked samples (%s)" % analysis_mode,
+        only_missing_outputs, analysis_mode=analysis_mode)
 
 
-def write_tables(work_dir, tables_dir):
-    """Writes each spiked sample's per-source parquet to ``tables_dir``, built from its ExpansionHunter JSON and truth
-    by ``dataset.extract_rows_and_join_truth``, as the training tables are. No row is marked as contradicted by the
+def write_tables(work_dir, tables_dir, analysis_mode=TRAINING_ANALYSIS_MODE):
+    """Writes each spiked sample's per-source parquet to ``tables_dir``, built from its ExpansionHunter JSON in
+    ``analysis_mode`` (``output_json_name``) and truth by ``dataset.extract_rows_and_join_truth``, as the training tables
+    are, and named ``table_label`` (so a sample's parquets of two modes can be trained on side by side). No row is
+    marked as contradicted by the
     short reads: the simulated allele's truth is known, and ``spikeable_loci`` leaves out the loci where the person's
     reads were found to contradict the truth of the allele they keep (those the check judged; the rest were not
     checked).
 
-    A sample with no rows gets no parquet, and its count is printed: that is a matched control whose person carries
-    the reference allele at every locus of its sample and whose hom-ref loci all fell outside the hom-ref sample.
+    Every called hom-ref locus is kept (``keep_all_hom_ref_loci``), not the hash-thinned sample the training tables
+    keep. A sample with no rows gets no parquet, and its count is printed: that is a matched control whose person
+    carries the reference allele at every locus of its sample, none of which ExpansionHunter called.
     Two kinds of parquet an earlier run left in ``tables_dir`` are removed, so neither is trained on: one the
     manifest no longer lists, and one belonging to a sample that now has no rows."""
     os.makedirs(tables_dir, exist_ok=True)
-    labels = {label for label, _ in spiked_labels(work_dir)}
+    labels = {table_label(label, analysis_mode) for label, _ in spiked_labels(work_dir)}
     for name in os.listdir(tables_dir):
         label = name[:-len(".parquet")]
         if name.endswith(".parquet") and dataset.is_spiked_sample(label) and label not in labels:
             os.remove(os.path.join(tables_dir, name))
     without_rows = []
-    for label, _ in spiked_labels(work_dir):
-        directory = spiked_dir(work_dir, label)
+    for source_label, _ in spiked_labels(work_dir):
+        directory = spiked_dir(work_dir, source_label)
+        label = table_label(source_label, analysis_mode)
         df = dataset.extract_rows_and_join_truth(
-            [os.path.join(directory, "expansion_hunter.json.gz")], os.path.join(directory, "truth.tsv.gz"),
+            [os.path.join(directory, output_json_name(analysis_mode))], os.path.join(directory, "truth.tsv.gz"),
             os.path.join(directory, "truth.bed"), label, label, keep_hom_ref_loci=True,
-            allow_sample_with_no_variant_truth_loci=True)
+            allow_sample_with_no_variant_truth_loci=True, keep_all_hom_ref_loci=True)
         if df.empty:
-            # A matched control of a person who carries the reference allele at every locus of its sample, whose
-            # hom-ref loci all fell outside the hom-ref sample as well. It has no rows to train on, and a parquet an
+            # A matched control of a person who carries the reference allele at every locus of its sample, none of
+            # which ExpansionHunter called. It has no rows to train on, and a parquet an
             # earlier run wrote for it must go, or those rows would be trained on as this sample's.
             without_rows.append(label)
             stale = os.path.join(tables_dir, "%s.parquet" % label)
@@ -1104,6 +1176,16 @@ def main():
                         help="genotype only the samples without an output JSON, to finish a batch that failed part "
                              "way; an output stays as it is even if the reads or the settings have changed since, so "
                              "delete the ones to be remade (genotype)")
+    parser.add_argument("--analysis-mode", default=TRAINING_ANALYSIS_MODE, choices=("optimized-streaming", "seeking"),
+                        help="ExpansionHunter's analysis mode (genotype, tables; default: the training runs', "
+                             "%(default)s). seeking gives full_genotyper rows at every locus; its outputs sit next to "
+                             "the training mode's in each sample's folder (output_json_name), so give it its own "
+                             "--gcs-dir, and its tables are named table_label in tables_<mode>/ by default")
+    parser.add_argument("--sample-number-offset", type=int, default=0,
+                        help="added to the spiked samples' numbers (spike), so a new set of spiked samples of the same "
+                             "people can be trained on next to an earlier one without their names clashing")
+    parser.add_argument("--disease-loci-tsv", default=DISEASE_LOCI_TSV,
+                        help="the disease loci to spike (spike; default: every locus of disease_loci.tsv)")
     parser.add_argument("--tables-dir", help="where the spiked samples' per-source parquets go (tables); default: "
                                              "the tables folder of --work-dir")
     args = parser.parse_args()
@@ -1128,14 +1210,17 @@ def main():
             sys.exit("parity check failed for %s" % ", ".join(failed))
     elif args.command == "spike":
         spike(people, args.work_dir, args.reference_fasta, args.bwa, args.bwa_index, args.training_tables_dir,
-              args.repeat_read_errors, args.pathogenic_allele_structures)
+              args.repeat_read_errors, args.pathogenic_allele_structures, disease_loci_tsv=args.disease_loci_tsv,
+              sample_number_offset=args.sample_number_offset)
     elif args.command == "downsample":
         downsample_spiked_samples(args.source_work_dir, args.work_dir, args.reference_fasta)
     elif args.command == "genotype":
         genotype_spiked_samples(args.work_dir, args.catalog, args.billing_project, args.gcs_dir,
-                                args.only_missing_outputs)
+                                args.only_missing_outputs, analysis_mode=args.analysis_mode)
     else:
-        write_tables(args.work_dir, args.tables_dir or os.path.join(args.work_dir, "tables"))
+        default_tables_dir = os.path.join(args.work_dir, "tables" if args.analysis_mode == TRAINING_ANALYSIS_MODE
+                                          else "tables_%s" % args.analysis_mode)
+        write_tables(args.work_dir, args.tables_dir or default_tables_dir, args.analysis_mode)
 
 
 if __name__ == "__main__":

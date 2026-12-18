@@ -123,12 +123,29 @@ class SimulatedReadTest(unittest.TestCase):
         read, _ = self.read(repeat_errors(indel_rates={"deletion whole-motif": 1.0}), step=-1)
         self.assertEqual(read, sim.reverse_complement("".join(self.FLANKS)))
 
-    def test_insertions_repeat_the_reads_last_bases(self):
+    def test_insertions_repeat_the_repeats_last_bases(self):
         read, _ = self.read(repeat_errors(indel_rates={"insertion partial-motif": 1.0}))
-        # Each in-repeat base is preceded by a copy of the base before it, until the read is full.
+        # Each in-repeat base is preceded by a copy of the base before it, until the read is full. The first one's is
+        # taken a motif further into the repeat rather than from the flank.
         repeat = "CAG" * 10
-        before = self.FLANKS[0][-1] + repeat[:-1]
+        before = repeat[2] + repeat[:-1]
         self.assertEqual(read, (self.FLANKS[0] + "".join(p + b for p, b in zip(before, repeat)))[:60])
+
+    def test_insertions_at_a_reads_first_bases_are_whole(self):
+        errors = repeat_errors(indel_rates={"insertion whole-motif": 1.0})
+        # The read starts at the repeat's first base (+ strand) or last base (- strand), with no earlier bases to copy.
+        for first, step, expected in ((10, 1, "CAG" * 4), (39, -1, "CTG" * 4)):
+            read, _ = sim.simulated_read(self.SEQUENCE, first, step, 0, len(self.SEQUENCE), NO_ERROR_QUALITY * 60,
+                                         random.Random(1), self.REPEAT, errors, {c: 0.0 for c in range(0, 121, 30)})
+            self.assertEqual(read[:12], expected)
+
+    def test_deletions_never_remove_flanking_bases(self):
+        # 12 bp deletions fit twice in the 30 bp repeat; the 6 bases left are read, as no deletion fits in them.
+        errors = repeat_errors(indel_rates={"deletion whole-motif": 1.0})._replace(
+            indel_sizes={kind: ([4], [1.0]) for kind in sim.INDEL_KINDS})
+        expected = self.FLANKS[0] + "CAG" * 2 + self.FLANKS[1]
+        self.assertEqual(self.read(errors)[0], expected)
+        self.assertEqual(self.read(errors, step=-1)[0], sim.reverse_complement(expected))
 
     def test_motifs_longer_than_those_measured_get_no_insertions_or_deletions(self):
         sequence = self.FLANKS[0] + "ACGTTACGGT" * 3 + self.FLANKS[1]
@@ -140,7 +157,7 @@ class SimulatedReadTest(unittest.TestCase):
 
     def test_partial_motif_sizes_that_are_whole_copies_of_the_motif_are_not_drawn(self):
         sizes = {kind: ([1, 3, 6], [0.2, 0.4, 0.4]) for kind in sim.INDEL_KINDS}
-        drawn = {sim.in_repeat_indel(random.Random(seed), [("deletion partial-motif", 1.0)], sizes, 3)[1]
+        drawn = {sim.in_repeat_indel(random.Random(seed), [("deletion partial-motif", 1.0)], sizes, 3, 100)[1]
                  for seed in range(50)}
         self.assertEqual(drawn, {1})
 
@@ -149,6 +166,20 @@ class SimulatedReadTest(unittest.TestCase):
         self.assertEqual(quality, NO_ERROR_QUALITY * 10 + "#" * 30 + NO_ERROR_QUALITY * 10)  # "#" is Phred 2
         self.assertEqual(read[:10] + read[40:], "".join(self.FLANKS))
         self.assertTrue(all(a != b for a, b in zip(read[10:40], "CAG" * 10)))
+
+    def test_multi_block_repeat_uses_each_blocks_own_gc_bin(self):
+        # Block 1: AT-only ("AAAA", GC bin "0") with 0% mismatch; Block 2: GC-rich ("CAGG", ">2/3") with 100% mismatch.
+        seq = self.FLANKS[0] + "AAAA" * 4 + "CAGG" * 4 + self.FLANKS[1]
+        rep = sim.Repeat(10, 42, "CAGG", [(10, 26, "AAAA"), (26, 42, "CAGG")])
+        errs = repeat_errors()
+        mm = dict(errs.mismatch_rate)
+        for q in sim.QUALITY_BINS:
+            mm[(">2/3", q)] = 1.0
+        errs = errs._replace(mismatch_rate=mm)
+        read, _ = sim.simulated_read(seq, 0, 1, 0, len(seq), NO_ERROR_QUALITY * 60, random.Random(1),
+                                     rep, errs, {c: 0.0 for c in range(0, 121, 30)})
+        self.assertEqual(read[10:26], "AAAA" * 4)
+        self.assertTrue(all(a != b for a, b in zip(read[26:42], "CAGG" * 4)))
 
 
 class SimulateReadPairsTest(unittest.TestCase):

@@ -32,10 +32,11 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold, cross_val_predict
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import dataset  # noqa: E402
 import eh_json  # noqa: E402
 import features  # noqa: E402
 import model as M  # noqa: E402
@@ -49,26 +50,35 @@ CALLED_BP_BINS = (0, 150, 300, 600, 1200, np.inf)
 
 
 def simulated_alleles(tables_dir, manifest_tsv):
-    """The rows of the simulated alleles in the spiked samples' parquets: at each spiked locus, the row whose truth
-    is a simulated allele (``copies`` in the manifest, or a patient's shorter ``shorter_simulated_allele_copies``) and
-    that has its own quality metrics, as the rows training and the real expansions' rows do (not the second copy of a
-    homozygous call, which a patient's two alleles often get, the row with its own metrics then taking the shorter
-    allele's truth). Of a patient's two, only the longer call's row, as ``real_expansions`` takes one call per
-    expansion."""
+    """The rows of the simulated alleles in the spiked samples' parquets, as training sees them.
+
+    Each parquet's rows at its spiked loci go through training's ``dataset.label_and_filter``, which drops the rows
+    training drops (such as calls of no repeats, and the second copy of a homozygous call, which a patient's two
+    alleles or a missed carrier expansion often get) and gives a homozygous call's scored row the truth allele training
+    labels it with. The rows then kept are those whose truth is a simulated allele (``copies`` in the manifest, or a
+    patient's shorter ``shorter_simulated_allele_copies``). Of a patient's two, only the longer call's row, as
+    ``real_expansions`` takes one call per expansion.
+
+    Returns:
+        A ``(rows, n_nonpositive_calls)`` tuple: the rows, and the number of simulated alleles called with no repeats,
+        which training drops, so they are counted separately.
+    """
     manifest = pd.read_csv(manifest_tsv, sep="\t")
     rows = []
+    n_nonpositive_calls = 0
     for path in sorted(glob.glob(os.path.join(tables_dir, "*.parquet"))):
         label = os.path.basename(path)[:-len(".parquet")]
-        df = pd.read_parquet(path)
         # reindex: a manifest without shorter_simulated_allele_copies gets an empty column, which never equals a
         # truth, so its rows are carriers only.
         spiked = manifest[manifest["label"] == label].reindex(
             columns=["locus_id", "copies", "shorter_simulated_allele_copies", "gene"])
-        df = df.merge(spiked, on="locus_id", how="inner", validate="many_to_one")
-        df = df[((df["true"] == df["copies"]) | (df["true"] == df["shorter_simulated_allele_copies"]))
-                & df["has_own_quality_metrics"].astype(bool)]
+        df = pd.read_parquet(path).merge(spiked, on="locus_id", how="inner", validate="many_to_one")
+        n_nonpositive_calls += int((((df["true"] == df["copies"])
+                                     | (df["true"] == df["shorter_simulated_allele_copies"])) & (df["eh"] <= 0)).sum())
+        df = dataset.label_and_filter(df)[0]
+        df = df[(df["true"] == df["copies"]) | (df["true"] == df["shorter_simulated_allele_copies"])]
         rows.append(df.sort_values("eh").drop_duplicates("locus_id", keep="last").assign(label=label))
-    return pd.concat(rows, ignore_index=True)
+    return pd.concat(rows, ignore_index=True), n_nonpositive_calls
 
 
 def real_expansions(known_findings_tsv, jsons_dir, run, disease_loci_tsv=DISEASE_LOCI_TSV):
@@ -92,6 +102,18 @@ def scores(df, model_path):
     """``(pOk, pTooLong, pTooShort)`` arrays of ``model_path`` for rows with model inputs."""
     proba = M.predict_proba_by_genotyping_regime(df, M.load(model_path), model_path)
     return proba[:, features.OK], proba[:, features.TOO_LONG], proba[:, features.TOO_SHORT]
+
+
+def bin_summary(group):
+    """Row count, scored row count, and median pOk and shares of pTooLong and pTooShort >= 0.5 among scored rows.
+
+    Rows a model leaves unscored (NaN, e.g. a regime it has no model for) are left out of the median and shares,
+    which are NaN when no row is scored.
+    """
+    scored = group.dropna(subset=["pOk"])
+    return {"n": len(group), "n scored": len(scored), "median pOk": scored["pOk"].median(),
+            "pTooLong >= 0.5": (scored["pTooLong"] >= 0.5).mean(),
+            "pTooShort >= 0.5": (scored["pTooShort"] >= 0.5).mean()}
 
 
 def with_called_bp(df):
@@ -118,18 +140,17 @@ def input_percentiles(real, simulated):
     return pd.DataFrame(out)
 
 
-def classifier_auc(real, simulated, seed=0, groups=None):
+def classifier_auc(real, simulated, groups, seed=0):
     """Cross-validated ROC-AUC of telling real expansions from simulated under-calls by ``COMPARED_INPUTS``.
 
     Args:
-        groups: Optional group of each row (``real``'s, then ``simulated``'s): rows of one group stay in one fold, e.g.
+        groups: The group of each row (``real``'s, then ``simulated``'s): rows of one group stay in one fold, e.g.
             an allele's real row and its simulated twin, which would otherwise teach the classifier the test row.
     """
     X = pd.concat([real[list(COMPARED_INPUTS)], simulated[list(COMPARED_INPUTS)]], ignore_index=True).to_numpy(float)
     y = np.r_[np.ones(len(real)), np.zeros(len(simulated))]
     n_splits = min(5, int(y.sum()))
-    folds = (StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed) if groups is None
-             else list(StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(X, y, groups)))
+    folds = list(StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed).split(X, y, groups))
     predicted = cross_val_predict(HistGradientBoostingClassifier(max_iter=100, random_state=seed), X, y, cv=folds,
                                   method="predict_proba")[:, 1]
     return roc_auc_score(y, predicted)
@@ -149,11 +170,13 @@ def main():
     parser.add_argument("out_tsv")
     args = parser.parse_args()
 
-    simulated = with_called_bp(simulated_alleles(args.tables_dir, args.manifest_tsv))
+    simulated, n_nonpositive_calls = simulated_alleles(args.tables_dir, args.manifest_tsv)
+    simulated = with_called_bp(simulated)
     real = with_called_bp(real_expansions(args.known_findings_tsv, args.real_expansion_jsons_dir, args.run))
     under_calls = simulated[simulated["true"] > simulated["eh"]]
-    print("simulated alleles: %d; called shorter than the truth: %d; real confirmed expansions: %d"
-          % (len(simulated), len(under_calls), len(real)))
+    print("simulated alleles: %d; called shorter than the truth: %d; called with no repeats (left out, as training "
+          "leaves them out): %d; real confirmed expansions: %d"
+          % (len(simulated), len(under_calls), n_nonpositive_calls, len(real)))
     print("\nsimulated alleles by called size: share under-called, mean true/called size")
     by_bin = simulated.groupby("size_bin")
     print(pd.DataFrame({"alleles": by_bin.size(), "under-called": by_bin.apply(lambda d: (d["true"] > d["eh"]).mean()),
@@ -166,9 +189,7 @@ def main():
             p_ok, p_too_long, p_too_short = scores(df, path)
             frame = df.assign(pOk=p_ok, pTooLong=p_too_long, pTooShort=p_too_short)
             for size_bin, group in frame.groupby("size_bin"):
-                rows.append({"model": label, "alleles": name, "called size": size_bin, "n": len(group),
-                             "median pOk": group["pOk"].median(), "pTooLong >= 0.5": (group["pTooLong"] >= 0.5).mean(),
-                             "pTooShort >= 0.5": (group["pTooShort"] >= 0.5).mean()})
+                rows.append({"model": label, "alleles": name, "called size": size_bin, **bin_summary(group)})
     summary = pd.DataFrame(rows)
     pd.set_option("display.width", 200)
     print("\n" + summary.to_string(index=False, float_format=lambda v: "%.2f" % v))
@@ -179,8 +200,11 @@ def main():
     print(percentiles.to_string(index=False, float_format=lambda v: "%.0f" % v))
     percentiles.to_csv(os.path.splitext(args.out_tsv)[0] + ".input_percentiles.tsv", sep="\t", index=False)
     full = under_calls[under_calls["regime"] != features.GENOTYPING_REGIME_QUICK]
+    real_full = real[real["regime"] != features.GENOTYPING_REGIME_QUICK]
+    # Grouped by person: the simulations of one person reuse that person's real reads, so they stay in one fold.
     print("\nROC-AUC telling real expansions from simulated full-genotyper under-calls by their inputs: %.2f"
-          % classifier_auc(real[real["regime"] != features.GENOTYPING_REGIME_QUICK], full))
+          % classifier_auc(real_full, full, groups=np.r_[real_full["sample"].to_numpy(object),
+                                                         full["label"].map(dataset.person_of_sample).to_numpy(object)]))
 
 
 if __name__ == "__main__":
