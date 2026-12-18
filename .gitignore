@@ -1,6 +1,8 @@
 # Data + model artifacts — never commit (multi-GB; rebuilt from sources)
 data/
+data.*/
 data_eval*/
+multisample_qc_stats_*/
 results/
 model/
 report/
@@ -28,3 +30,13 @@ __pycache__/
 # Legacy reference code + local code-review artifacts (not committed)
 original/
 .code_review/
+
+# CRAM locations in access-controlled workspace buckets: kept out of this public repo
+# (copies in gs://bw-proj/code/ExpansionHunterGenotypeQualityModel/)
+short_read_paths.tsv
+expansion_hunter_runs_and_truth_comparisons/short_read_samples_with_truth_data.tsv
+
+# Archived scripts, reports and data that nothing uses any more (see its README.md)
+expansion_hunter_runs_and_truth_comparisons/archive/
+expansion_hunter_runs_and_truth_comparisons/*.log
+expansion_hunter_runs_and_truth_comparisons/launch_logs/

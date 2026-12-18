@@ -1,6 +1,11 @@
 numpy
 pandas
 pyarrow
-scikit-learn
+scipy
+# model.py serializes private HistGradientBoosting internals, validated against this release
+scikit-learn==1.6.1
 matplotlib
 ijson
+# the Hail Batch steps (build_per_source_parquets_on_hail_batch.py, check_truth_genotypes_against_short_reads.py)
+hail
+step-pipeline @ git+https://github.com/bw2/step-pipeline
