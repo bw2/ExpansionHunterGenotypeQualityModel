@@ -43,11 +43,11 @@ OLD = pd.DataFrame(
     + rows("full_in_both", 1, "full", True, 31) + rows("quick_now_full_before", 1, "full", True, 13))
 
 
-class BranchOfEachLocusTest(unittest.TestCase):
+class LocusOnBothBranchesTest(unittest.TestCase):
     def test_a_locus_on_both_branches_is_an_error(self):
         df = pd.DataFrame(rows("A", 1, "quick", True, 10, n_alleles=1) + rows("A", 1, "full", True, 10, n_alleles=1))
-        with self.assertRaises(ValueError):
-            H.branch_of_each_locus(df)
+        with self.assertRaisesRegex(ValueError, "both branches: A"):
+            H.homopolymer_loci_to_replace(df, OLD, INDIVIDUAL)
 
 
 class HomopolymerLociToReplaceTest(unittest.TestCase):
@@ -84,6 +84,12 @@ class RowsWithReplacedLociTest(unittest.TestCase):
                            ].reset_index(drop=True)
         pd.testing.assert_frame_equal(kept, expected)
         self.assertEqual(list(out.columns), list(CURRENT.columns))
+
+    def test_works_with_copy_on_write(self):
+        to_replace, _ = H.homopolymer_loci_to_replace(CURRENT, OLD, INDIVIDUAL)
+        with pd.option_context("mode.copy_on_write", True):
+            out = H.rows_with_replaced_loci(CURRENT, OLD, to_replace)
+        self.assertEqual(out["locus_id"].iloc[-1], "old_only")
 
 
 class DifferencesAtHomopolymerLociOnTheFastPathInBothTest(unittest.TestCase):

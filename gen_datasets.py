@@ -1,6 +1,6 @@
 """Generate the per-dataset evaluation artifacts that feed the report's dataset pill.
 
-For each dataset (HG002 genome 31x / HG002 exome 3x / the held-out HPRC samples) this writes:
+For each dataset (HG002 genome 31x / the held-out HPRC samples) this writes:
   - ``report/eval_<key>.json`` + ``report/eval_<key>_violin.npz`` -- the apply-based eval (MAE,
     helped/hurt, by-pOk / pdiff / LCF violins), via ``heldout.run_eval``.
   - ``report/stacked_<key>.json`` -- the stacked "accuracy by true allele size" counts (raw +
@@ -10,20 +10,15 @@ Every dataset is scored straight from its per-allele parquet(s) via
 ``accuracy_by_size.categorize_parquet`` -- the EH calls come from the JSON (flattened into ``eh`` by
 ``eh_json``) and the truth from the truth-genotypes TSV (joined into ``true`` by ``dataset``), so no
 precomputed "for_comparison" TSV is downloaded or read. Parquets built by the current ``eh_json``
-carry no-call rows, so the "No Call" category is reconstructed too (except for the legacy hand-built
-HG002 exome parquet, which predates that and has none -- see ``datasets``).
+carry no-call rows, so the "No Call" category is reconstructed too.
 
-The deployed model is applied unchanged (no fitting). Run one dataset at a time (foreground) so the
-heavy model-apply survives the environment's background-job limits. Coding rules: no type hints,
-Google docstrings, ``print()``.
+The deployed model is applied unchanged (no fitting).
 """
 
 import argparse
 import glob
 import json
 import os
-
-import numpy as np
 
 import accuracy_by_size as A
 import heldout
@@ -55,7 +50,7 @@ def _heldout_parquets(heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
                  if os.path.splitext(os.path.basename(p))[0] in heldout.SAMPLES)
 
 
-# key -> {label, coverage_label, list of per-allele parquets, optional no_call_note}.
+# key -> {label, coverage_label, list of per-allele parquets}.
 def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
     """Returns the dataset specs.
 
@@ -71,13 +66,6 @@ def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=DEFAULT_HELDOUT_EV
             "label": "HG002 genome (31x)",
             "coverage_label": "HG002 31x Illumina genome (a training sample)",
             "parquets": [os.path.join(data_dir, "real_quick", "HG002_31x.parquet")]},
-        # Disabled: the legacy hand-built input parquet (data_eval_misc/HG002_exome_3x.parquet) is
-        # unavailable and has no downloader, so its eval can't be refreshed against the current model.
-        # Re-enable (and uncomment the DATASETS entry in report.py) once the parquet is rebuilt.
-        # "hg002_exome": {
-        #     "label": "HG002 exome (3x)", "coverage_label": "3x Illumina exome data",
-        #     "no_call_note": " (No-Call alleles not shown)",
-        #     "parquets": [os.path.join(HERE, "data_eval_misc/HG002_exome_3x.parquet")]},
         # Labels count the parquets actually on disk, not heldout.SAMPLES: a partially-built panel
         # would otherwise produce artifacts captioned with the full cohort size.
         "heldout_hprc": {
@@ -87,7 +75,7 @@ def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=DEFAULT_HELDOUT_EV
     }
 
 
-def gen_stacked(spec, model_path, out_json, corrected_cap):
+def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model=None):
     """Builds the stacked accuracy-by-size counts (raw + each LCF-correction variant, non-homo + homo).
 
     Each parquet is categorized via ``accuracy_by_size.categorize_parquet`` (model applied row-aligned,
@@ -103,44 +91,28 @@ def gen_stacked(spec, model_path, out_json, corrected_cap):
     or above, its threshold on the model's own predicted ``pok``, regardless of which correction variant
     is selected; the "below" strata are nested, not disjoint).
     """
-    nb = len(A.X_LABELS)
-    variants = [(key, "category" if gate is None else "category__" + key)
-                for key, _, _, gate in A.CORRECTION_VARIANTS]
-    purities = [(pk, pmin) for pk, _, pmin in A.PURITY_VARIANTS]
-    poks = [(kk, mode) for kk, _, mode in A.POK_VARIANTS]
-    acc = {(h, vk, pk, kk): {"counts": {cat: np.zeros(nb, int) for cat in A.CATEGORIES},
-                             "alleles_per_bin": np.zeros(nb, int), "same": 0, "total": 0, "loci": set()}
-           for h in (False, True) for vk, _ in variants for pk, _ in purities for kk, _ in poks}
+    variants = [v[0] for v in A.CORRECTION_VARIANTS]
+    purities = [v[0] for v in A.PURITY_VARIANTS]
+    poks = [v[0] for v in A.POK_VARIANTS]
+    acc = A.empty_bin_counts()
 
-    def fold(m, src):
-        for h in (False, True):
-            for vk, col in variants:
-                for pk, pmin in purities:
-                    for kk, mode in poks:
-                        bc = A.bin_counts(m, col, h, purity_min=pmin, pok_stratum=mode)
-                        a = acc[(h, vk, pk, kk)]
-                        for cat in A.CATEGORIES:
-                            a["counts"][cat] += np.asarray(bc["counts"][cat], int)
-                        a["alleles_per_bin"] += np.asarray(bc["alleles_per_bin"], int)
-                        a["same"] += bc["same"]
-                        a["total"] += bc["total"]
-                        a["loci"].update(bc["loci"])  # union distinct loci across samples (catalog loci repeat across held-out samples)
-        print("  stacked: %s (%d alleles)" % (src, len(m)), flush=True)
+    if compiled_model is None:
+        compiled_model = M.load_compiled(model_path)
 
     for p in spec["parquets"]:
-        fold(A.categorize_parquet(p, model_path, corrected_cap=corrected_cap), os.path.basename(p))
+        m = A.categorize_parquet(p, model_path, corrected_cap=corrected_cap, compiled_model=compiled_model)
+        A.accumulate_all_bin_counts(m, acc)
+        print("  stacked: %s (%d alleles)" % (os.path.basename(p), len(m)), flush=True)
 
     out = {"model": M.fingerprint(model_path), "label": spec["label"],
            "coverage_label": spec["coverage_label"], "tool_label": A.TITLE_TOOL_LABELS[TOOL]}
-    if spec.get("no_call_note"):
-        out["no_call_note"] = spec["no_call_note"]
     for homo, name in ((False, "nonhomo"), (True, "homo")):
         out[name] = {}
-        for vk, _ in variants:
+        for vk in variants:
             out[name][vk] = {}
-            for pk, _ in purities:
+            for pk in purities:
                 out[name][vk][pk] = {}
-                for kk, _ in poks:
+                for kk in poks:
                     a = acc[(homo, vk, pk, kk)]
                     out[name][vk][pk][kk] = {
                         "counts": {cat: a["counts"][cat].tolist() for cat in A.CATEGORIES},
@@ -183,12 +155,14 @@ def generate(dataset_key, model_path, out_dir, eval_cap=EVAL_CAP_DEFAULT,
     # run_eval checks this too, but --skip-eval bypasses run_eval entirely, so the stacked-accuracy
     # pass below would otherwise read a stale parquet unguarded.
     heldout.assert_parquets_carry_contract(parquets)
+    compiled_model = M.load_compiled(model_path)
     if not skip_eval:
         heldout.run_eval(parquets, model_path,
-                         os.path.join(out_dir, "eval_%s.json" % dataset_key), eval_cap)
+                         os.path.join(out_dir, "eval_%s.json" % dataset_key), eval_cap,
+                         compiled_model=compiled_model)
     print("\n==== stacked accuracy-by-size: %s ====" % dataset_key, flush=True)
     gen_stacked(spec, model_path, os.path.join(out_dir, "stacked_%s.json" % dataset_key),
-                corrected_cap or None)
+                corrected_cap or None, compiled_model=compiled_model)
     return len(parquets)
 
 

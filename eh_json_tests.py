@@ -58,13 +58,13 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(eh_json.parse_ci("", 1), [(None, None)])
 
 
-class StoredExperimentColumnsTest(unittest.TestCase):
-    """The spanning-mode and het_gap columns (stored, not model inputs)."""
+class SpanningModeAndHetGapColumnsTest(unittest.TestCase):
+    """The spanning-mode and het_gap model-feature columns."""
 
     def test_naive_spanning_mode(self):
         mode = eh_json.naive_spanning_mode
         self.assertEqual(mode([(20, 8), (97, 1)]), (20, 8))
-        self.assertEqual(mode([(20, 1), (21, 1), (97, 2)]), (97, 2))       # one-read sizes dropped
+        self.assertEqual(mode([(20, 1), (21, 1), (97, 2)]), (97, 2))       # most reads wins
         self.assertEqual(mode([(20, 1), (21, 1)]), (20, 1))                # all one-read: first listed
         self.assertEqual(mode([(20, 3), (25, 3)]), (20, 3))                # tie: first listed
         self.assertEqual(mode([]), (None, 0))
@@ -172,6 +172,26 @@ class ExtractTest(unittest.TestCase):
             self.assertEqual(r["motif_size"], 3)    # catalog fields still populated for the report
             self.assertEqual(r["num_repeats_in_reference"], 10)  # (1030-1000)/3
             self.assertEqual(r["genotyping_branch"], "full")
+
+    def test_hemizygous_locus_emits_one_row_whether_called_or_not(self):
+        # A male's chrX locus record has AlleleCount 1: a call has one allele, so a no-call must not add a
+        # second row that the accuracy-by-size report would count as a second No Call.
+        for genotype in ("20", "."):
+            locus = _locus(genotype=genotype)
+            locus["AlleleCount"] = 1
+            rows = list(eh_json.extract_rows({"LocusResults": {"x": locus}}, sample_id="S"))
+            self.assertEqual([r["allele_rank"] for r in rows], [0])
+        locus = _locus(genotype="./.")
+        locus["AlleleCount"] = 2
+        self.assertEqual(len(list(eh_json.extract_rows({"LocusResults": {"x": locus}}, sample_id="S"))), 2)
+
+    def test_no_call_and_called_rows_share_one_column_order(self):
+        # pd.DataFrame(rows) takes its column order from the first row, so a part whose first
+        # variant locus is a no-call must not end up with a different column order.
+        no_call = next(iter(eh_json.extract_rows({"LocusResults": {"x": _locus(genotype="./.")}})))
+        for quick in (False, True):
+            called = next(iter(eh_json.extract_rows({"LocusResults": {"x": _locus(quick=quick)}})))
+            self.assertEqual(list(no_call), list(called))
 
     def test_gzip_path(self):
         with tempfile.TemporaryDirectory() as d:

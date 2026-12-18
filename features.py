@@ -4,11 +4,11 @@ Two disjoint feature contracts (the JSON carries ``feature_names`` so the C++
 consumer assembles features in the exact same order):
 
 - ``quick`` -- the optimized-streaming ``processLocusFast`` (QuickGenotype) rows.
-- ``full``  -- everything else; ``QUICK_FEATURES`` plus the two flank-normalized depths and
-  ``inrepeat_total``.
+- ``full``  -- everything else; ``QUICK_FEATURES`` plus ``hq_unamb_total``, the two
+  flank-normalized depths, ``inrepeat_total``, and the full-only derived ratios.
 
-``ci_asymmetry`` and ``ci_over_eh`` are engineered here (next to the feature list)
-from the raw CI columns. ``build_matrix`` returns a float DataFrame with exactly
+The ``ENGINEERED_FEATURES`` (the CI features and derived ratios/lengths) are computed on
+the fly from their raw columns in ``_ENGINEERED_DEPS``. ``build_matrix`` returns a float DataFrame with exactly
 the branch's feature columns, NaN preserved for ``HistGradientBoosting`` to handle.
 
 The label helpers turn a joined ``(eh, true)`` frame into the training targets:
@@ -33,25 +33,59 @@ QUICK_FEATURES = [
     "eh", "eh_minus_ref", "allele_rank",
     "n_alleles", "n_distinct_alleles",
     "ci_width", "ci_asymmetry", "ci_over_eh",
-    "spanning_total", "hq_unamb_total", "flanking_total",
+    "spanning_total", "flanking_total",
     "spanning_at_called", "spanning_above_called", "flanking_above_called",
     "support_frac", "flanking_frac",
     "coverage",
     "depth", "hq_unambiguous_reads", "strand_bias_phred",
     "mean_inserted_bases", "mean_deleted_bases",
     "reference_repeat_purity", "read_repeat_purity",
+    # Already-present parquet columns + zero-cost algebraic derived features.
+    "het_gap", "het_gap_bp",
+    "eh_minus_spanning_mode_naive", "spanning_mode_naive_support",
+    "called_bp", "eh_minus_ref_bp", "log_eh_over_ref",
+    "depth_over_cov", "spanning_over_cov", "flanking_over_cov",
+    "hq_over_cov", "hq_over_depth",
+    "spanning_below_called", "spanning_above_frac", "flanking_above_frac",
 ]
 
-# Full branch adds the two full-only flank-normalized depth columns and the in-repeat read count (the
-# fast path never counts in-repeat reads).
-FULL_FEATURES = QUICK_FEATURES + ["left_flank_norm_depth", "right_flank_norm_depth", "inrepeat_total"]
+# Full branch adds hq_unamb_total (distinct from spanning_total only on full-genotyper loci),
+# the two flank-normalized depths, the in-repeat read count, and full-only derived ratios.
+FULL_FEATURES = QUICK_FEATURES + [
+    "hq_unamb_total",
+    "left_flank_norm_depth", "right_flank_norm_depth", "inrepeat_total",
+    "flank_norm_depth_diff", "min_flank_norm_depth",
+    "inrepeat_over_cov", "inrepeat_frac",
+]
 
-# Features ``add_engineered`` computes, so they are never stored in the parquets.
-ENGINEERED_FEATURES = ("ci_asymmetry", "ci_over_eh")
+# Raw input columns required by each engineered feature (used by raw_columns_needed so models with a
+# subset of features never require raw columns they don't actually use).
+_ENGINEERED_DEPS = {
+    "ci_asymmetry": ("ci_start", "ci_end", "ci_width", "eh"),
+    "ci_over_eh": ("ci_width", "eh"),
+    "het_gap_bp": ("het_gap", "motif_size"),
+    "called_bp": ("eh", "motif_size"),
+    "eh_minus_ref_bp": ("eh_minus_ref", "motif_size"),
+    "log_eh_over_ref": ("eh", "num_repeats_in_reference"),
+    "depth_over_cov": ("depth", "coverage"),
+    "spanning_over_cov": ("spanning_total", "coverage"),
+    "flanking_over_cov": ("flanking_total", "coverage"),
+    "hq_over_cov": ("hq_unambiguous_reads", "coverage"),
+    "hq_over_depth": ("hq_unambiguous_reads", "depth"),
+    "spanning_below_called": ("spanning_total", "spanning_at_called", "spanning_above_called"),
+    "spanning_above_frac": ("spanning_above_called", "spanning_total"),
+    "flanking_above_frac": ("flanking_above_called", "flanking_total"),
+    "flank_norm_depth_diff": ("left_flank_norm_depth", "right_flank_norm_depth"),
+    "min_flank_norm_depth": ("left_flank_norm_depth", "right_flank_norm_depth"),
+    "inrepeat_over_cov": ("inrepeat_total", "coverage"),
+    "inrepeat_frac": ("inrepeat_total", "spanning_total", "flanking_total"),
+}
 
-# Raw columns the engineered features derive from (NOT present in the parquet as features; the engineered
-# columns are rebuilt by ``add_engineered``).
-ENGINEERED_RAW_INPUTS = ("ci_start", "ci_end", "ci_width", "eh")
+# Features ``build_matrix`` computes on the fly, so they are never stored in parquets.
+ENGINEERED_FEATURES = tuple(_ENGINEERED_DEPS)
+
+# Raw columns the engineered features derive from (must be loaded alongside stored feature columns).
+ENGINEERED_RAW_INPUTS = tuple(sorted(set().union(*_ENGINEERED_DEPS.values())))
 
 # Human-readable definition of every model feature (for the report's glossary).
 FEATURE_DEFINITIONS = {
@@ -67,7 +101,7 @@ FEATURE_DEFINITIONS = {
     "ci_asymmetry": "Engineered: CI skew around the call, ((ci_end-eh)-(eh-ci_start))/(ci_width+1).",
     "ci_over_eh": "Engineered: relative CI width, ci_width/(eh+1).",
     "spanning_total": "Total spanning reads at the locus.",
-    "hq_unamb_total": "Total high-quality unambiguous reads at the locus.",
+    "hq_unamb_total": "Total high-quality unambiguous reads at the locus (full branch only; identical to spanning_total in quick).",
     "flanking_total": "Total flanking reads at the locus.",
     "spanning_at_called": "Spanning reads supporting the called size.",
     "spanning_above_called": "Spanning reads larger than the called size.",
@@ -82,9 +116,28 @@ FEATURE_DEFINITIONS = {
     "mean_deleted_bases": "Mean deleted bases within the repeat for this allele.",
     "reference_repeat_purity": "Fraction of the reference repeat region matching a perfect motif tiling (0-1).",
     "read_repeat_purity": "Pooled base-weighted fraction of this allele's in-repeat read bases matching the motif (0-1).",
+    "het_gap": "Signed gap in repeat units between this allele and the other called allele (0 for hom, NaN for hemizygous).",
+    "het_gap_bp": "Engineered: het_gap * motif_size (bp).",
+    "eh_minus_spanning_mode_naive": "Called allele size minus the naive spanning-read mode (NaN without spanning reads).",
+    "spanning_mode_naive_support": "Spanning read count at the naive spanning-read mode (0 without spanning reads).",
+    "called_bp": "Engineered: called allele length in bp (eh * motif_size).",
+    "eh_minus_ref_bp": "Engineered: expansion/contraction vs reference in bp (eh_minus_ref * motif_size).",
+    "log_eh_over_ref": "Engineered: log(eh / num_repeats_in_reference).",
+    "depth_over_cov": "Engineered: allele depth normalized by locus flank coverage (depth / coverage).",
+    "spanning_over_cov": "Engineered: spanning_total normalized by locus flank coverage.",
+    "flanking_over_cov": "Engineered: flanking_total normalized by locus flank coverage.",
+    "hq_over_cov": "Engineered: hq_unambiguous_reads normalized by locus flank coverage.",
+    "hq_over_depth": "Engineered: hq_unambiguous_reads / depth.",
+    "spanning_below_called": "Engineered: spanning reads shorter than the called size (max(0, spanning_total - spanning_at_called - spanning_above_called)).",
+    "spanning_above_frac": "Engineered: fraction of spanning reads larger than the called size (spanning_above_called / spanning_total).",
+    "flanking_above_frac": "Engineered: fraction of flanking reads larger than the called size (flanking_above_called / flanking_total).",
     "left_flank_norm_depth": "Left-flank-normalized depth (full branch only).",
     "right_flank_norm_depth": "Right-flank-normalized depth (full branch only).",
     "inrepeat_total": "Reads lying entirely inside the repeat at the locus, summed over CountsOfInrepeatReads (full branch only).",
+    "flank_norm_depth_diff": "Engineered: |left_flank_norm_depth - right_flank_norm_depth| (full branch only).",
+    "min_flank_norm_depth": "Engineered: min(left_flank_norm_depth, right_flank_norm_depth) (full branch only).",
+    "inrepeat_over_cov": "Engineered: inrepeat_total normalized by locus flank coverage (full branch only).",
+    "inrepeat_frac": "Engineered: inrepeat_total / (spanning_total + flanking_total + inrepeat_total) (full branch only).",
 }
 
 # Direction class coding -- also the output column order of every probability vector.
@@ -120,23 +173,80 @@ def motif_size_category(motif_size):
     return np.digitize(motif_size, MOTIF_SIZE_CATEGORY_LOWER_EDGES) - 1
 
 
-def add_engineered(df):
-    """Returns a copy of ``df`` with the engineered columns added.
+def _compute_engineered_arrays(df, requested):
+    """Computes the requested engineered feature arrays as float64 numpy arrays."""
+    out = {}
+    if not requested:
+        return out
 
-    ``ci_asymmetry = ((ci_end - eh) - (eh - ci_start)) / (ci_width + 1)`` and
-    ``ci_over_eh = ci_width / (eh + 1)``, each set to 0 wherever its raw inputs are
-    missing (legitimate negatives/zeros are kept).
+    cache = {}
+    def _col(name):
+        if name not in cache:
+            # ANALYSIS_OK[imputation]: NaN handling for each engineered feature is explicit below.
+            cache[name] = pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float64)
+        return cache[name]
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if "ci_asymmetry" in requested:
+            eh, ci_s, ci_e, ci_w = _col("eh"), _col("ci_start"), _col("ci_end"), _col("ci_width")
+            ci_missing = np.isnan(ci_s) | np.isnan(ci_e) | np.isnan(ci_w) | np.isnan(eh)
+            out["ci_asymmetry"] = np.where(ci_missing, 0.0, ((ci_e - eh) - (eh - ci_s)) / (ci_w + 1.0))
+        if "ci_over_eh" in requested:
+            eh, ci_w = _col("eh"), _col("ci_width")
+            out["ci_over_eh"] = np.where(np.isnan(ci_w) | np.isnan(eh), 0.0, ci_w / (eh + 1.0))
+        if "het_gap_bp" in requested:
+            out["het_gap_bp"] = _col("het_gap") * _col("motif_size")
+        if "called_bp" in requested:
+            out["called_bp"] = _col("eh") * _col("motif_size")
+        if "eh_minus_ref_bp" in requested:
+            out["eh_minus_ref_bp"] = _col("eh_minus_ref") * _col("motif_size")
+        if "log_eh_over_ref" in requested:
+            eh, ref = _col("eh"), _col("num_repeats_in_reference")
+            out["log_eh_over_ref"] = np.where((eh > 0) & (ref > 0), np.log(eh / ref), np.nan)
+        if any(k in requested for k in ("depth_over_cov", "spanning_over_cov", "flanking_over_cov",
+                                        "hq_over_cov", "inrepeat_over_cov")):
+            cov = _col("coverage")
+            safe_cov = np.where(cov > 0, cov, np.nan)
+            if "depth_over_cov" in requested:
+                out["depth_over_cov"] = _col("depth") / safe_cov
+            if "spanning_over_cov" in requested:
+                out["spanning_over_cov"] = _col("spanning_total") / safe_cov
+            if "flanking_over_cov" in requested:
+                out["flanking_over_cov"] = _col("flanking_total") / safe_cov
+            if "hq_over_cov" in requested:
+                out["hq_over_cov"] = _col("hq_unambiguous_reads") / safe_cov
+            if "inrepeat_over_cov" in requested:
+                out["inrepeat_over_cov"] = _col("inrepeat_total") / safe_cov
+        if "hq_over_depth" in requested:
+            depth = _col("depth")
+            out["hq_over_depth"] = np.where(depth > 0, _col("hq_unambiguous_reads") / depth, np.nan)
+        if "spanning_below_called" in requested:
+            out["spanning_below_called"] = np.maximum(
+                0.0, _col("spanning_total") - _col("spanning_at_called") - _col("spanning_above_called"))
+        if "spanning_above_frac" in requested:
+            st = _col("spanning_total")
+            out["spanning_above_frac"] = np.where(st > 0, _col("spanning_above_called") / st, np.nan)
+        if "flanking_above_frac" in requested:
+            ft = _col("flanking_total")
+            out["flanking_above_frac"] = np.where(ft > 0, _col("flanking_above_called") / ft, np.nan)
+        if "flank_norm_depth_diff" in requested:
+            out["flank_norm_depth_diff"] = np.abs(_col("left_flank_norm_depth") - _col("right_flank_norm_depth"))
+        if "min_flank_norm_depth" in requested:
+            out["min_flank_norm_depth"] = np.fmin(_col("left_flank_norm_depth"), _col("right_flank_norm_depth"))
+        if "inrepeat_frac" in requested:
+            irr = _col("inrepeat_total")
+            tot = _col("spanning_total") + _col("flanking_total") + irr
+            out["inrepeat_frac"] = np.where(np.isnan(irr), np.nan, np.where(tot > 0, irr / tot, 0.0))
+    return out
+
+
+def raw_columns_needed(names):
+    """Returns the stored columns needed to build features ``names``, in first-use order.
+
+    Each engineered feature is replaced by its raw inputs from ``_ENGINEERED_DEPS``.
     """
-    df = df.copy()
-    # ANALYSIS_OK[imputation]: NaN ci_*/eh are set to 0 below (ci_missing), per this docstring above.
-    eh = pd.to_numeric(df["eh"], errors="coerce")
-    ci_start = pd.to_numeric(df["ci_start"], errors="coerce")
-    ci_end = pd.to_numeric(df["ci_end"], errors="coerce")
-    ci_width = pd.to_numeric(df["ci_width"], errors="coerce")
-    ci_missing = ci_start.isna() | ci_end.isna() | ci_width.isna()
-    df["ci_asymmetry"] = (((ci_end - eh) - (eh - ci_start)) / (ci_width + 1)).where(~ci_missing, 0.0)
-    df["ci_over_eh"] = (ci_width / (eh + 1)).where(~(ci_width.isna() | eh.isna()), 0.0)
-    return df
+    return list(dict.fromkeys(
+        dep for c in names for dep in (_ENGINEERED_DEPS[c] if c in _ENGINEERED_DEPS else (c,))))
 
 
 def missing_feature_columns(parquet_paths, names=None):
@@ -146,15 +256,16 @@ def missing_feature_columns(parquet_paths, names=None):
     such a part with an up-to-date one fills the column with NaN instead of failing, and applying the
     model to it fails deep inside ``build_matrix``, so both the training-pool assembly
     (``dataset.assemble_branch``) and the eval path (``gen_datasets.generate``) screen for it first.
-    ``ci_asymmetry`` / ``ci_over_eh`` are excluded -- ``add_engineered`` rebuilds them from the raw CI
-    columns, so they are never stored. Only paths with at least one missing column are returned.
+    Engineered columns are never stored -- ``build_matrix`` rebuilds them -- so each requested one is
+    replaced by the raw columns it derives from. Only paths with at least one missing column are
+    returned.
 
     ``names`` defaults to ``FULL_FEATURES`` (the current contract); pass a MODEL's declared feature
     list to ask instead whether the parquets can supply what that particular model needs.
     """
     import pyarrow.parquet as pq  # local: only the parquet-facing callers need this dependency
 
-    required = set(FULL_FEATURES if names is None else names) - set(ENGINEERED_FEATURES)
+    required = set(raw_columns_needed(FULL_FEATURES if names is None else names))
     out = {}
     for path in parquet_paths:
         missing = sorted(required - set(pq.ParquetFile(path).schema.names))
@@ -173,8 +284,9 @@ def feature_names(branch):
 def build_matrix(df, branch, names=None):
     """Builds the float feature matrix for one branch.
 
-    Adds the engineered columns, selects the feature list (in order), casts to float, and preserves
-    NaN for the gradient booster to handle natively.
+    Computes any requested engineered columns directly into a single contiguous float64 buffer
+    (without copying the full input frame), selects ``names`` in order, and preserves NaN for the
+    gradient booster to handle natively.
 
     Args:
         df: Rows to build from.
@@ -188,19 +300,32 @@ def build_matrix(df, branch, names=None):
         ``(X, names)`` where ``X`` is a float DataFrame whose columns are exactly ``names``.
     """
     names = feature_names(branch) if names is None else list(names)
-    df = add_engineered(df)
-    missing = [c for c in names if c not in df.columns]
+    eng_set = set(ENGINEERED_FEATURES)
+    want_eng = {c for c in names if c in eng_set}
+
+    missing = [c for c in raw_columns_needed(names) if c not in df.columns]
     assert not missing, "missing feature columns for %s branch: %s" % (branch, missing)
-    # Guard against a reinstated float32 downcast upstream. The .astype(float) below would upcast such
-    # a column back to float64 and hide the damage, but the values would already be quantized, and the
-    # tree thresholds fitted on them would then sit ~1 float32 ULP away from what the C++ scorer feeds
-    # the model at inference time (it hands over full doubles). That mismatch is silent and routes
-    # alleles to the wrong child. Keep every feature column float64 end to end.
-    narrowed = [c for c in names if df[c].dtype == np.float32]
+
+    # Guard against a reinstated float32 downcast upstream. Upcasting such a column to float64
+    # would hide the damage, but the values would already be quantized, and the tree thresholds
+    # fitted on them would then sit ~1 float32 ULP away from what the C++ scorer feeds the model at
+    # inference time (it hands over full doubles). That mismatch is silent and routes alleles to
+    # the wrong child. Keep every feature column float64 end to end.
+    narrowed = [c for c in names if c not in eng_set and df[c].dtype == np.float32]
     assert not narrowed, (
         "feature columns were downcast to float32 before build_matrix: %s. The C++ scorer feeds the "
         "model full float64 values, so training must not quantize them." % narrowed)
-    return df[names].astype(float), names
+
+    n = len(df)
+    buf = np.empty((n, len(names)), dtype=np.float64)
+    engineered = _compute_engineered_arrays(df, want_eng)
+
+    for j, c in enumerate(names):
+        if c in engineered:
+            buf[:, j] = engineered[c]
+        else:
+            buf[:, j] = df[c].to_numpy(dtype=np.float64, na_value=np.nan)
+    return pd.DataFrame(buf, columns=names, index=df.index, copy=False), names
 
 
 # --- size-dependent tolerance + genotyping_regime + labels ---------------------------

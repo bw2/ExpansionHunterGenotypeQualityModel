@@ -50,8 +50,6 @@ before it, as for dataset.py):
     python3 check_truth_genotypes_against_short_reads.py --mark --data-dir <out-data-dir> \\
         --heldout-data-dir <out-heldout-data-dir>
     python3 build_per_source_parquets_with_homopolymer_handoff_fix.py
-
-Coding rules: no type hints, Google docstrings, ``print()``.
 """
 
 import argparse
@@ -68,20 +66,7 @@ import eh_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOWEST_FAST_PATH_KEEP_RATE = min(dataset.HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN[eh_json.BRANCH_QUICK])
-SUMMARY_SUFFIX = ".homopolymer_handoff_fix.json"
-
-
-def branch_of_each_locus(df):
-    """Returns a Series locus_id -> genotyping branch.
-
-    Raises:
-        ValueError: if a locus's rows disagree on the branch.
-    """
-    branches = df.groupby("locus_id", sort=False)["genotyping_branch"]
-    mixed = branches.nunique()
-    if (mixed > 1).any():
-        raise ValueError("loci with rows on both branches: %s" % ", ".join(mixed[mixed > 1].index[:5]))
-    return branches.first()
+SUMMARY_SUFFIX = dataset.HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX
 
 
 COUNT_UNCALLED_IN_B1FBC23 = ("homopolymer hom-ref loci dropped although their hash fraction is below the lowest "
@@ -93,13 +78,18 @@ def homopolymer_loci_to_replace(current_df, old_df, individual):
     get none (see the module docstring), and counts of every case for the summary.
 
     Raises:
-        ValueError: if a homopolymer variant locus is missing from either parquet.
+        ValueError: if a homopolymer variant locus is missing from either parquet, or a locus's rows disagree on the
+            genotyping branch.
     """
     def per_locus(df):
-        branch_of_each_locus(df)  # raises if a locus is on both branches
-        return df.groupby("locus_id", sort=False).agg(branch=("genotyping_branch", "first"),
-                                                     motif_size=("motif_size", "first"),
-                                                     variant_locus=("variant_locus", "first"))
+        agg = df.groupby("locus_id", sort=False).agg(branch=("genotyping_branch", "first"),
+                                                    n_branches=("genotyping_branch", "nunique"),
+                                                    motif_size=("motif_size", "first"),
+                                                    variant_locus=("variant_locus", "first"))
+        mixed = agg["n_branches"] > 1
+        if mixed.any():
+            raise ValueError("loci with rows on both branches: %s" % ", ".join(agg.index[mixed][:5]))
+        return agg.drop(columns="n_branches")
     # ANALYSIS_OK[join]: outer on purpose; a locus missing from one parquet gets NaN columns from it, which the cases
     # below test for.
     loci = per_locus(current_df).join(per_locus(old_df), how="outer", lsuffix="_current", rsuffix="_old")
@@ -145,9 +135,8 @@ def rows_with_replaced_loci(current_df, old_df, locus_ids_to_replace):
     first_row_of_locus = pd.Series(np.arange(len(current_df))).groupby(current_locus).min()
     combined = pd.concat([current_df[~replaced], old_df[from_old]], ignore_index=True)
     row_within_its_source = np.concatenate([np.flatnonzero(~replaced), np.flatnonzero(from_old)])
-    locus_position = combined["locus_id"].map(first_row_of_locus).to_numpy(dtype=float)
     # ANALYSIS_OK[imputation]: a locus missing from the current parquet has no position there, so it goes after all.
-    locus_position[np.isnan(locus_position)] = len(current_df)
+    locus_position = combined["locus_id"].map(first_row_of_locus).fillna(len(current_df)).to_numpy(dtype=float)
     order = np.lexsort((row_within_its_source, locus_position))
     return combined.iloc[order].reset_index(drop=True)
 
@@ -251,12 +240,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--current-data-dir", default=os.path.join(HERE, "data"))
     parser.add_argument("--current-heldout-data-dir", default=os.path.join(HERE, "data_eval_43"))
-    parser.add_argument("--old-data-dir", default=os.path.join(HERE, "data.eh_b1fbc23_jsons_extracted_with_todays_code"))
+    parser.add_argument("--old-data-dir", default=os.path.join(HERE, "data.eh_b1fbc23_jsons_extracted_with_new_truth"))
     parser.add_argument("--old-heldout-data-dir",
-                        default=os.path.join(HERE, "data_eval_43.eh_b1fbc23_jsons_extracted_with_todays_code"))
-    parser.add_argument("--out-data-dir", default=os.path.join(HERE, "data.eh_e90307c_with_homopolymer_handoff_fix"))
+                        default=os.path.join(HERE, "data_eval_43.eh_b1fbc23_jsons_extracted_with_new_truth"))
+    parser.add_argument("--out-data-dir", default=os.path.join(HERE, "data.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth"))
     parser.add_argument("--out-heldout-data-dir",
-                        default=os.path.join(HERE, "data_eval_43.eh_e90307c_with_homopolymer_handoff_fix"))
+                        default=os.path.join(HERE, "data_eval_43.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth"))
     parser.add_argument("--b1fbc23-training-combos-dir", default=os.path.join(HERE, "data", "real_quick.eh_b1fbc23"),
                         help="the old b1fbc23 tables of the 4 training combos, which replaced variant loci are checked "
                              "against (default: %(default)s)")
@@ -307,11 +296,9 @@ def main():
         print("  %-110s %d" % (name, count))
 
     # The training pool: dataset.py links the promoted samples into real_quick/ (dataset._link_promoted_heldout_samples).
-    for out_source in out:
-        if out_source["name"] in dataset.PROMOTED_HELDOUT_SAMPLES:
-            link = os.path.join(args.out_data_dir, dataset.SOURCE_SUBDIR, out_source["name"] + ".parquet")
-            if not os.path.lexists(link):
-                os.symlink(out_source["local_parquet_path"], link)
+    dataset.sync_promoted_sample_links(args.out_data_dir, {
+        out_source["name"]: out_source["local_parquet_path"] for out_source in out
+        if out_source["name"] in dataset.PROMOTED_HELDOUT_SAMPLES})
     if args.skip_assembly:
         return
     # As in dataset.py, the assembly leaves out the rows whose truth the person's own short reads contradict, and needs

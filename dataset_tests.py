@@ -6,8 +6,10 @@ exercised by mocking ``subprocess.run`` / ``os.path`` rather than hitting GCS or
 
 import glob
 import gzip
+import itertools
 import json
 import os
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -16,7 +18,9 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 
+import check_truth_genotypes_against_short_reads
 import dataset
+import eh_json_tests
 import features
 import heldout
 
@@ -28,7 +32,7 @@ def write_contract_parquet(path, n_rows=1):
     contract column or holds float32 feature columns, so a cache-hit fixture has to be contract-clean
     or it is (correctly) treated as needing a rebuild. Shared with ``heldout_tests``.
     """
-    stored = [c for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")]
+    stored = features.raw_columns_needed(features.FULL_FEATURES)
     df = pd.DataFrame({c: np.ones(n_rows, dtype=np.float64) for c in stored})
     df["has_own_quality_metrics"] = True  # not a feature, but part of what the extractor produces
     df.to_parquet(path, index=False)
@@ -39,6 +43,20 @@ def _gz_tsv(path, rows):
     """Writes ``rows`` (list of dicts) as a gzip tab-separated file with a header row."""
     df = pd.DataFrame(rows)
     df.to_csv(path, sep="\t", index=False, compression="gzip")
+
+
+def extract_rows_through_locus_filter(rows):
+    """Returns a stand-in for ``eh_json.extract_rows`` that yields the already-extracted ``rows`` as the real one
+    does: each locus is first offered to the caller's ``locus_filter`` and its rows are yielded only if it passes.
+
+    Each locus is offered as a full-genotyper record, which ``extract_rows_and_join_truth``'s filter never thins by
+    the hom-ref sampling rate, so the rows of every locus the filter would parse reach ``_kept_rows_of_locus``.
+    """
+    def extract_rows(path, sample_id=None, locus_filter=None):
+        for locus_id, locus_rows in itertools.groupby(rows, key=lambda row: row["locus_id"]):
+            if locus_filter is None or locus_filter({"LocusId": locus_id, "Variants": {"v": {}}}):
+                yield from locus_rows
+    return extract_rows
 
 
 def _write_truth_tsv_and_bed(path, rows, bed_lines=("chr1\t0\t1000", "chrM\t0\t1000")):
@@ -124,6 +142,38 @@ class QuotaSampleTest(unittest.TestCase):
         self.assertFalse(np.isin(extra, chosen).any())
         self.assertEqual(int((extra >= 90).sum()), 9)                   # the rare cell reaches all 10
 
+    def test_top_up_preserves_rare_motif_size_categories_by_default(self):
+        # 900 dinucleotide rows + 15 motif-6 rows + 10 motif-25 rows at the same called size:
+        # 2-group top-up would lump motifs 2, 6, and 25 together and drop most of motifs 6 and 25.
+        motif = np.array([2.0] * 900 + [6.0] * 15 + [25.0] * 10)
+        eh = np.full(motif.size, 20.0)
+        idx = np.arange(motif.size)
+        chosen = np.arange(100)                                         # uniform sample hit only motif 2
+        extra = dataset._quota_top_up(motif, eh, idx, chosen, 100, 1)
+        self.assertEqual(int((motif[extra] == 6.0).sum()), 15)          # every motif-6 row kept
+        self.assertEqual(int((motif[extra] == 25.0).sum()), 10)         # every motif-25 row kept
+
+    def test_label_and_filter_records_hom_twin_true_when_requested(self):
+        df = pd.DataFrame({
+            "locus_id": ["1-100-130-CAG", "1-100-130-CAG", "1-200-230-CAG"],
+            "eh": [10.0, 10.0, 15.0],
+            "true": [10.0, 50.0, 15.0],
+            "motif_size": [3.0, 3.0, 3.0],
+            "is_negative_locus": [False, False, False],
+            "has_own_quality_metrics": [True, False, True],
+            "genotyping_branch": ["quick", "quick", "quick"],
+            "spanning_at_called": [10.0, 10.0, 10.0],
+        })
+        kept_default, _ = dataset.label_and_filter(df)
+        self.assertNotIn("hom_twin_true", kept_default.columns)
+        kept, _ = dataset.label_and_filter(df, keep_hom_twin_true=True)
+        self.assertEqual(len(kept), 2)
+        # First row is hom 10/10 on true 10/50 -> relabeled true=50, hom_twin_true=10.
+        self.assertEqual(float(kept.loc[0, "true"]), 50.0)
+        self.assertEqual(float(kept.loc[0, "hom_twin_true"]), 10.0)
+        # Second row has no dropped twin -> hom_twin_true is NaN.
+        self.assertTrue(np.isnan(kept.loc[1, "hom_twin_true"]))
+
 
 class IndividualOfPartTest(unittest.TestCase):
     def test_coverage_variants_of_one_person_share_an_individual(self):
@@ -157,7 +207,7 @@ class LoadTruthFromGenotypesTsvTest(unittest.TestCase):
                  "NumRepeatsShortAllele": 2, "NumRepeatsLongAllele": 2,
                  "RepeatPurityShortAllele": 0.8, "RepeatPurityLongAllele": 0.8},
             ])
-            out, _ = dataset._load_truth_from_genotypes_tsv(path, bed)
+            out, _, _ = dataset._load_truth_from_genotypes_tsv(path, bed)
             self.assertEqual(len(out), 4)  # 2 unique loci x 2 alleles, not 3 x 2
             self.assertEqual(list(out.columns), ["LocusId", "allele_rank", "true", "purity", "is_negative_locus"])
             row = out[(out["LocusId"] == "1-1-2-A") & (out["allele_rank"] == 0)].iloc[0]
@@ -186,7 +236,7 @@ class LoadTruthFromGenotypesTsvTest(unittest.TestCase):
                  "NumRepeatsShortAllele": "NA", "NumRepeatsLongAllele": 4,
                  "RepeatPurityShortAllele": 1.0, "RepeatPurityLongAllele": 1.0},
             ])
-            out, truth_locus_ids = dataset._load_truth_from_genotypes_tsv(path, bed)
+            out, truth_locus_ids, _ = dataset._load_truth_from_genotypes_tsv(path, bed)
             self.assertEqual(set(out["LocusId"]), {"1-3-4-A"})
             self.assertEqual(len(out), 2)  # the one kept locus -> Short + Long allele rows
             self.assertEqual(truth_locus_ids, {"1-1-2-A", "1-3-4-A"})
@@ -204,7 +254,7 @@ class LoadTruthFromGenotypesTsvTest(unittest.TestCase):
                 dict(row, LocusId="1-95-205-A"),   # spans both regions and the gap -> drop
                 dict(row, LocusId="2-10-20-A", Chrom="chr2"),  # chromosome absent from the BED -> drop
             ], bed_lines=("chr1\t200\t300", "chr1\t0\t100"))  # unsorted on purpose
-            out, truth_locus_ids = dataset._load_truth_from_genotypes_tsv(path, bed)
+            out, truth_locus_ids, _ = dataset._load_truth_from_genotypes_tsv(path, bed)
             self.assertEqual(truth_locus_ids, {"1-10-20-A", "1-200-300-A"})
             self.assertEqual(set(out["LocusId"]), {"1-10-20-A", "1-200-300-A"})
 
@@ -219,7 +269,7 @@ class LoadTruthFromGenotypesTsvTest(unittest.TestCase):
                 dict(row, LocusId="1-100-181-A"),                     # 81 bp wide -> skipped
                 dict(row, LocusId="1-200-242-%s" % ("C" * 21)),       # 21 bp motif -> skipped
             ])
-            out, truth_locus_ids = dataset._load_truth_from_genotypes_tsv(path, bed, eh_read_length=40)
+            out, truth_locus_ids, _ = dataset._load_truth_from_genotypes_tsv(path, bed, eh_read_length=40)
             self.assertEqual(truth_locus_ids, {"1-10-90-A"})
             self.assertEqual(len(set(out["LocusId"])), 3)  # still in the truth used for the join
 
@@ -252,21 +302,28 @@ class ExtractRowsAndJoinTruthTest(unittest.TestCase):
     TRUTH_DF = pd.DataFrame({"LocusId": ["1-1-2-A", "1-1-2-A"], "allele_rank": [0, 1], "true": [9.0, 21.0],
                              "purity": [1.0, 1.0], "is_negative_locus": [False, False]})
 
-    def _run(self, rows):
-        with mock.patch.object(dataset.eh_json, "extract_rows", return_value=rows), \
+    def _run(self, rows, truth_df=None):
+        truth_df = self.TRUTH_DF if truth_df is None else truth_df
+        with mock.patch.object(dataset.eh_json, "extract_rows", side_effect=extract_rows_through_locus_filter(rows)), \
              mock.patch.object(dataset.eh_json, "typical_read_length_in_file", return_value=150), \
              mock.patch.object(dataset, "_load_truth_from_genotypes_tsv",
-                               return_value=(self.TRUTH_DF.copy(), {"1-1-2-A", "1-5-6-A"})) as load, \
+                               return_value=(truth_df.copy(), {"1-1-2-A", "1-5-6-A"}, None)) as load, \
              mock.patch.object(dataset, "_assert_catalog_agreement") as check:
             merged = dataset.extract_rows_and_join_truth(["a.json.gz"], "t.tsv.gz", "t.bed.gz", "S", "unit")
             self.assertEqual(load.call_args[0][2], 150)  # the JSON's read length reaches the truth loader
             return merged, check
 
     def test_rows_spanning_several_chunks_are_all_kept(self):
-        rows = [{"locus_id": "1-1-2-A", "allele_rank": i % 2, "eh": 10.0 + i} for i in range(2)]
+        # Each locus fills a chunk of its own, so the result concatenates two chunks.
+        rows = [{"locus_id": locus_id, "allele_rank": rank, "eh": eh}
+                for locus_id, rank, eh in (("1-1-2-A", 0, 10.0), ("1-1-2-A", 1, 11.0), ("1-3-4-A", 0, 12.0))]
+        truth_df = pd.concat([self.TRUTH_DF, pd.DataFrame({"LocusId": ["1-3-4-A"], "allele_rank": [0], "true": [12.0],
+                                                           "purity": [1.0], "is_negative_locus": [False]})],
+                             ignore_index=True)
         with mock.patch.object(dataset, "_ROWS_PER_CHUNK", 1):
-            merged, _ = self._run(rows)
-        self.assertEqual(list(merged["eh"]), [10.0, 11.0])
+            merged, _ = self._run(rows, truth_df)
+        self.assertEqual(list(merged["locus_id"]), ["1-1-2-A", "1-1-2-A", "1-3-4-A"])
+        self.assertEqual(list(merged["eh"]), [10.0, 11.0, 12.0])
 
     def test_keeps_only_rows_at_variant_truth_loci_and_strips_chr(self):
         rows = [{"locus_id": "chr1-1-2-A", "allele_rank": 0, "eh": 10.0},
@@ -366,12 +423,64 @@ class LabelAndFilterTest(unittest.TestCase):
         ])
 
     def test_drops_the_second_copy_of_a_homozygous_call(self):
-        # EH scores one allele for a hom call, so the rank-1 row is unreachable at inference: same
-        # features as rank 0 but joined to the LONG truth allele, i.e. a contradictory target.
+        # EH scores one allele for a hom call, so the rank-1 row is dropped, but its truth allele is
+        # folded into rank-0's target before dropping. Here eh=20 vs true=(18, 25) both fail tolerance
+        # (motif=3 -> tol=1), and |log(20/25)| > |log(20/18)|, so rank-0 targets 25 (TOO_SHORT).
         kept, drops = dataset.label_and_filter(self._hom_pair([True, False]))
         self.assertEqual(drops["no_own_quality_metrics"], 1)
         self.assertEqual(list(kept["allele_rank"]), [0])
-        self.assertEqual(list(kept["true"]), [18.0])
+        self.assertEqual(list(kept["true"]), [25.0])
+        self.assertEqual(list(kept["dir_code"]), [features.TOO_SHORT])
+        self.assertAlmostEqual(kept["t"].iloc[0], np.log(20.0) - np.log(25.0))
+
+    def test_the_relabeled_truth_allele_keeps_its_own_purity(self):
+        kept, _ = dataset.label_and_filter(self._hom_pair([True, False]).assign(purity=[1.0, 0.9]))
+        self.assertEqual((kept["true"].iloc[0], kept["purity"].iloc[0]), (25.0, 0.9))
+
+    def test_relabels_hom_call_missed_het_expansion_for_direction_and_lcf(self):
+        # 10/10 hom call on true 10/50 (missed expansion): rank-0 alone would be OK with t=0,
+        # but folding rank-1's truth relabels it TOO_SHORT with true=50 and t=log(10/50).
+        df = pd.DataFrame([
+            {"locus_id": "1-9-10-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 0, "has_own_quality_metrics": True},
+            {"locus_id": "1-9-10-CAG", "is_negative_locus": False, "eh": 10.0, "true": 50.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 1, "has_own_quality_metrics": False},
+            # True homozygous 10/10 on 10/10 stays OK with t=0.
+            {"locus_id": "1-20-30-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 0, "has_own_quality_metrics": True},
+            {"locus_id": "1-20-30-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 1, "has_own_quality_metrics": False},
+            # Missed contraction 20/20 on true 10/20 stays TOO_LONG targeting 10.
+            {"locus_id": "1-40-50-CAG", "is_negative_locus": False, "eh": 20.0, "true": 10.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 0, "has_own_quality_metrics": True},
+            {"locus_id": "1-40-50-CAG", "is_negative_locus": False, "eh": 20.0, "true": 20.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 1, "has_own_quality_metrics": False},
+            # Tie-break when both fail with equal |log(eh/true)| (10 vs 5 and 20): prefer TOO_SHORT (20).
+            {"locus_id": "1-60-70-CAG", "is_negative_locus": False, "eh": 10.0, "true": 5.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 0, "has_own_quality_metrics": True},
+            {"locus_id": "1-60-70-CAG", "is_negative_locus": False, "eh": 10.0, "true": 20.0,
+             "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
+             "allele_rank": 1, "has_own_quality_metrics": False},
+        ])
+        kept, drops = dataset.label_and_filter(df)
+        self.assertEqual(drops["no_own_quality_metrics"], 4)
+        by_id = kept.set_index("locus_id")
+        self.assertEqual(by_id.loc["1-9-10-CAG", "dir_code"], features.TOO_SHORT)
+        self.assertEqual(by_id.loc["1-9-10-CAG", "true"], 50.0)
+        self.assertAlmostEqual(by_id.loc["1-9-10-CAG", "t"], np.log(10.0 / 50.0))
+        self.assertEqual(by_id.loc["1-20-30-CAG", "dir_code"], features.OK)
+        self.assertEqual(by_id.loc["1-20-30-CAG", "true"], 10.0)
+        self.assertEqual(by_id.loc["1-40-50-CAG", "dir_code"], features.TOO_LONG)
+        self.assertEqual(by_id.loc["1-40-50-CAG", "true"], 10.0)
+        self.assertEqual(by_id.loc["1-60-70-CAG", "dir_code"], features.TOO_SHORT)
+        self.assertEqual(by_id.loc["1-60-70-CAG", "true"], 20.0)
 
     def test_keeps_both_copies_when_each_has_its_own_metrics(self):
         kept, _ = dataset.label_and_filter(self._hom_pair([True, True]))
@@ -403,18 +512,15 @@ class SampleWithNoVariantTruthLocusTest(unittest.TestCase):
 
     EMPTY_TRUTH_DF = pd.DataFrame({"LocusId": [], "allele_rank": [], "true": [], "purity": [],
                                    "is_negative_locus": []})
-    TRUTH_BY_LOCUS = pd.DataFrame({"reference_repeats": [4.0], "is_hom_ref": [True], "purity": [1.0]},
-                                  index=pd.Index(["1-5-6-A"], name="LocusId"))
+    TRUTH_BY_LOCUS = {"1-5-6-A": (4.0, True, 1.0, 1.0)}
 
     def _run(self, hash_fraction, allow, truth_df=None):
         rows = [KeepHomRefLociTest._row("chr1-5-6-A", 0, 4.0), KeepHomRefLociTest._row("chr1-5-6-A", 1, 4.0)]
         truth_df = self.EMPTY_TRUTH_DF if truth_df is None else truth_df
-        with mock.patch.object(dataset.eh_json, "extract_rows", return_value=rows), \
+        with mock.patch.object(dataset.eh_json, "extract_rows", side_effect=extract_rows_through_locus_filter(rows)), \
              mock.patch.object(dataset.eh_json, "typical_read_length_in_file", return_value=150), \
              mock.patch.object(dataset, "_load_truth_from_genotypes_tsv",
-                               return_value=(truth_df.copy(), {"1-5-6-A"})), \
-             mock.patch.object(dataset, "_load_reference_repeats_and_hom_ref_truth",
-                               return_value=self.TRUTH_BY_LOCUS), \
+                               return_value=(truth_df, {"1-5-6-A"}, self.TRUTH_BY_LOCUS)), \
              mock.patch.object(dataset, "_locus_hash_fraction", return_value=hash_fraction), \
              mock.patch.object(dataset, "_assert_catalog_agreement"):
             return dataset.extract_rows_and_join_truth(
@@ -449,9 +555,8 @@ class KeepHomRefLociTest(unittest.TestCase):
     """``extract_rows_and_join_truth(..., keep_hom_ref_loci=True)`` and its helpers."""
 
     TRUTH_DF = ExtractRowsAndJoinTruthTest.TRUTH_DF
-    TRUTH_BY_LOCUS = pd.DataFrame({"reference_repeats": [8.0, 4.0, 6.0], "is_hom_ref": [False, True, True],
-                                   "purity": [1.0, 1.0, 0.9]},
-                                  index=pd.Index(["1-1-2-A", "1-5-6-A", "1-7-8-A"], name="LocusId"))
+    TRUTH_BY_LOCUS = {"1-1-2-A": (8.0, False, 1.0, 1.0), "1-5-6-A": (4.0, True, 1.0, 1.0),
+                      "1-7-8-A": (6.0, True, 0.9, 0.9)}
 
     @staticmethod
     def _row(locus_id, rank, eh, branch="quick", motif_size=3):
@@ -465,17 +570,16 @@ class KeepHomRefLociTest(unittest.TestCase):
             individuals.append(individual)
             return hash_fractions[locus]
 
-        with mock.patch.object(dataset.eh_json, "extract_rows", return_value=rows), \
+        with mock.patch.object(dataset.eh_json, "extract_rows", side_effect=extract_rows_through_locus_filter(rows)), \
              mock.patch.object(dataset.eh_json, "typical_read_length_in_file", return_value=150), \
              mock.patch.object(dataset, "_load_truth_from_genotypes_tsv",
-                               return_value=(self.TRUTH_DF.copy(), {"1-1-2-A", "1-5-6-A", "1-7-8-A"})), \
-             mock.patch.object(dataset, "_load_reference_repeats_and_hom_ref_truth",
-                               return_value=self.TRUTH_BY_LOCUS) as load_hom_ref, \
+                               return_value=(self.TRUTH_DF, {"1-1-2-A", "1-5-6-A", "1-7-8-A"},
+                                             self.TRUTH_BY_LOCUS if keep_hom_ref_loci else None)) as load_truth, \
              mock.patch.object(dataset, "_locus_hash_fraction", side_effect=hash_fraction), \
              mock.patch.object(dataset, "_assert_catalog_agreement"):
             merged = dataset.extract_rows_and_join_truth(["a.json.gz"], "t.tsv.gz", "t.bed.gz", row_sample_id,
                                                          "unit", keep_hom_ref_loci=keep_hom_ref_loci)
-            self.assertEqual(load_hom_ref.called, keep_hom_ref_loci)
+            self.assertEqual(load_truth.call_args.kwargs["build_truth_by_locus"], keep_hom_ref_loci)
             # Loci are sampled per individual: HG002_10x's coverage suffix is dropped.
             self.assertEqual(set(individuals), {"HG002"} if individuals else set())
             return merged
@@ -539,25 +643,59 @@ class KeepHomRefLociTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._run([self._row("chr1-1-2-A", 0, 10.0)], {"1-1-2-A": 0.5}, row_sample_id=None)
 
-    def test_reference_repeats_and_hom_ref_truth_cover_only_truth_loci(self):
+    def test_real_eh_json_and_truth_files_keep_the_right_loci_and_check_every_json_locus(self):
+        # Nothing on the extraction path is mocked but the hash (to pick which hom-ref locus is sampled) and the
+        # catalog-agreement check (to see what it is given), so the locus filter decides what gets parsed.
+        def locus(locus_id, genotype, quick):
+            return dict(eh_json_tests._locus(genotype, quick=quick), LocusId=locus_id, ReadLength=150)
+
+        with tempfile.TemporaryDirectory() as d:
+            json_path = os.path.join(d, "S.json.gz")
+            with gzip.open(json_path, "wt") as f:
+                json.dump({"SampleParameters": {"SampleId": "S"}, "LocusResults": {
+                    "a": locus("chr1-10-40-CAG", "20/97", quick=False),   # variant
+                    "b": locus("chr1-100-112-CAG", "4/4", quick=True),    # hom-ref, sampled
+                    "c": locus("chr1-200-212-CAG", "4/4", quick=True),    # hom-ref, not sampled
+                    "d": locus("chr1-300-312-CAG", "4/4", quick=True)}}, f)  # not in the truth
+            tsv_path = os.path.join(d, "truth.tsv.gz")
+            bed_path = _write_truth_tsv_and_bed(tsv_path, [
+                dict(LocusId=locus_id, Chrom="chr1", NumRepeatsInReference=ref, NumRepeatsShortAllele=short,
+                     NumRepeatsLongAllele=long_, RepeatPurityShortAllele=short_purity,
+                     RepeatPurityLongAllele=long_purity)
+                for locus_id, ref, short, long_, short_purity, long_purity in (
+                    ("1-10-40-CAG", 10, 20, 97, 1.0, 1.0), ("1-100-112-CAG", 4, 4, 4, 0.9, 0.8),
+                    ("1-200-212-CAG", 4, 4, 4, 1.0, 1.0))])
+            fractions = {"1-10-40-CAG": 0.5, "1-100-112-CAG": 0.01, "1-200-212-CAG": 0.99}
+            with mock.patch.object(dataset, "_locus_hash_fraction", side_effect=lambda lid, ind: fractions[lid]), \
+                 mock.patch.object(dataset, "_assert_catalog_agreement") as check:
+                merged = dataset.extract_rows_and_join_truth([json_path], tsv_path, bed_path, "HG002_10x", "unit",
+                                                             keep_hom_ref_loci=True)
+        self.assertEqual(list(merged["locus_id"]), ["1-10-40-CAG", "1-10-40-CAG", "1-100-112-CAG", "1-100-112-CAG"])
+        self.assertEqual(list(merged["true"]), [20.0, 97.0, 4.0, 4.0])
+        # Each hom-ref allele gets its own allele's purity, though both have the reference count.
+        self.assertEqual(list(merged["purity"]), [1.0, 1.0, 0.9, 0.8])
+        self.assertEqual(list(merged["variant_locus"]), [True, True, False, False])
+        json_locus_ids, truth_locus_ids = check.call_args.args[:2]
+        self.assertEqual(json_locus_ids, {"1-10-40-CAG", "1-100-112-CAG", "1-200-212-CAG", "1-300-312-CAG"})
+        self.assertEqual(truth_locus_ids, {"1-10-40-CAG", "1-100-112-CAG", "1-200-212-CAG"})
+
+    def test_truth_by_locus_covers_only_truth_loci(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "truth.tsv.gz")
             _write_truth_tsv_and_bed(path, [
                 {"LocusId": "chr1-1-2-A", "Chrom": "chr1", "NumRepeatsInReference": 5,      # hom-ref
                  "NumRepeatsShortAllele": 5, "NumRepeatsLongAllele": 5,
-                 "RepeatPurityShortAllele": 0.9, "RepeatPurityLongAllele": 0.9},
+                 "RepeatPurityShortAllele": 0.9, "RepeatPurityLongAllele": 0.8},
                 {"LocusId": "1-3-4-A", "Chrom": "chr1", "NumRepeatsInReference": 5,         # variant
                  "NumRepeatsShortAllele": 5, "NumRepeatsLongAllele": 9,
                  "RepeatPurityShortAllele": 1.0, "RepeatPurityLongAllele": 1.0},
-                {"LocusId": "1-5-6-A", "Chrom": "chr1", "NumRepeatsInReference": 2,         # not a truth locus
+                {"LocusId": "1-2000-2001-A", "Chrom": "chr1", "NumRepeatsInReference": 2,   # outside the BED
                  "NumRepeatsShortAllele": 2, "NumRepeatsLongAllele": 2,
                  "RepeatPurityShortAllele": 1.0, "RepeatPurityLongAllele": 1.0},
             ])
-            out = dataset._load_reference_repeats_and_hom_ref_truth(path, {"1-1-2-A", "1-3-4-A"})
-        self.assertEqual(sorted(out.index), ["1-1-2-A", "1-3-4-A"])
-        self.assertEqual(list(out.loc[["1-1-2-A", "1-3-4-A"], "reference_repeats"]), [5.0, 5.0])
-        self.assertEqual(list(out.loc[["1-1-2-A", "1-3-4-A"], "is_hom_ref"]), [True, False])
-        self.assertEqual(out.at["1-1-2-A", "purity"], 0.9)
+            out = dataset._load_truth_from_genotypes_tsv(path, path + ".bed", build_truth_by_locus=True)[2]
+            self.assertIsNone(dataset._load_truth_from_genotypes_tsv(path, path + ".bed")[2])
+        self.assertEqual(out, {"1-1-2-A": (5.0, True, 0.9, 0.8), "1-3-4-A": (5.0, False, 1.0, 1.0)})
 
     def test_variant_only_readers_and_rebuild_check(self):
         df = pd.DataFrame({"eh": [1.0, 2.0, 3.0], "variant_locus": [True, False, True]})
@@ -741,7 +879,8 @@ class CheckFreshnessTest(unittest.TestCase):
         with mock.patch.object(dataset, "_gcs_stat", return_value=("samehash", self.lm - 100)), \
              mock.patch.object(dataset, "_local_md5", return_value="samehash"), \
              mock.patch.object(dataset, "_json_eh_version", return_value="old_sha"), \
-             mock.patch.object(dataset, "_bw2_head_sha", return_value="new_sha"):
+             mock.patch.object(dataset, "_bw2_head_sha", return_value="new_sha"), \
+             mock.patch.object(dataset, "_eh_build_is_current", return_value=False):
             with self.assertRaises(SystemExit):
                 dataset._check_freshness("d", [("json shard", "gs://r", self.local)])
 
@@ -810,9 +949,10 @@ class BuildComboTest(unittest.TestCase):
                  mock.patch.object(dataset, "_gcs_stat", return_value=("md5", 1.0)), \
                  mock.patch.object(dataset, "_json_eh_version", return_value="b1fbc23"), \
                  mock.patch.object(dataset.eh_json, "typical_read_length_in_file", return_value=150), \
-                 mock.patch.object(dataset.eh_json, "extract_rows", return_value=fake_rows), \
+                 mock.patch.object(dataset.eh_json, "extract_rows",
+                                   side_effect=extract_rows_through_locus_filter(fake_rows)), \
                  mock.patch.object(dataset, "_load_truth_from_genotypes_tsv",
-                                   return_value=(fake_tsv_df, {"1-1-2-A", "2-1-2-A"})):
+                                   return_value=(fake_tsv_df, {"1-1-2-A", "2-1-2-A"}, None)):
                 n = dataset.build_combo("sub", "HG002", "10x", "HG002_10x", d, force=True)
             self.assertEqual(n, 3)
             out_path = os.path.join(d, "sub", "HG002_10x.parquet")
@@ -867,8 +1007,7 @@ class SourcesRecordTest(unittest.TestCase):
             out_path, _, sources = self._built_parquet_without_downloads(d)
             with mock.patch.object(dataset, "_gcs_stat", return_value=("md5", 1.0)), \
                  mock.patch.object(dataset, "_bw2_head_sha", return_value="c0ffee1"), \
-                 mock.patch.object(dataset, "_past_build_only_commits", side_effect=lambda sha: sha), \
-                 mock.patch.object(dataset, "_bw2_files_changed_since", return_value=["ehunter/app/Main.cpp"]):
+                 mock.patch.object(dataset, "_eh_build_is_current", return_value=False):
                 self.assertFalse(dataset._parquet_reusable(out_path, sources, force=False))
 
     def test_rebuilt_from_a_record_in_the_older_format(self):
@@ -901,8 +1040,7 @@ class AssembleBranchTest(unittest.TestCase):
             os.makedirs(src_dir)
             # Every feature column must be present -- assemble_branch refuses parts that predate
             # the current contract (they would concat to all-NaN for the missing feature).
-            base = {c: 1.0 for c in features.FULL_FEATURES
-                    if c not in ("ci_asymmetry", "ci_over_eh")}
+            base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
             base["has_own_quality_metrics"] = True  # part of the contract, though not a feature
             base[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN] = False  # checked against short reads
             pd.DataFrame([
@@ -930,7 +1068,7 @@ class AssembleBranchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src_dir = os.path.join(d, "src")
             os.makedirs(src_dir)
-            base = {c: 1.0 for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
+            base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
             base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0,
                          "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
                          dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
@@ -959,7 +1097,7 @@ class AssembleBranchTest(unittest.TestCase):
     def _all_loci_part(path):
         """An all-loci source: 2 representative hom-ref loci, 1 pool-only hom-ref locus, 1 variant locus in the
         pool and 1 variant locus outside it."""
-        base = {c: 1.0 for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
+        base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
         base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 10.0,
                      "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
                      "all_loci_keep_probability": 0.5, dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
@@ -1007,7 +1145,7 @@ class AssembleBranchTest(unittest.TestCase):
                                         drop_truth_contradicted_by_short_reads=False)
 
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
-        base = {c: 1.0 for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
+        base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
         base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 12.0,
                      "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5})
         df = pd.DataFrame([dict(base, locus_id="1-1-2-A"), dict(base, locus_id="1-3-4-A")])
@@ -1029,9 +1167,84 @@ class AssembleBranchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "src"))
             self._part_with_one_contradicted_locus(os.path.join(d, "src", "a.parquet"), with_the_column=False)
-            with self.assertRaisesRegex(RuntimeError, "check_truth_genotypes_against_short_reads.py --mark"):
+            # The marking command names the data folder (and its held-out folder), not the default ones.
+            with self.assertRaisesRegex(RuntimeError, re.escape(
+                    "check_truth_genotypes_against_short_reads.py --mark --data-dir %s --heldout-data-dir %s`"
+                    % (d, os.path.join(dataset.HERE, "data_eval_43")))):
                 dataset.assemble_branch(d, "quick", "src")
             dataset.assemble_branch(d, "quick", "src", drop_truth_contradicted_by_short_reads=False)  # must not raise
+
+    def test_refuses_parts_marked_with_an_earlier_judging_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src"))
+            path = os.path.join(d, "src", "a.parquet")
+            self._part_with_one_contradicted_locus(path)
+            check_truth_genotypes_against_short_reads.write_truth_contradicted_column(
+                path, {"1-1-2-A"}, {"measurements": "a.tsv.gz", "judging_rule": "an-earlier-rule"})
+            with self.assertRaisesRegex(RuntimeError, "marked with a judging rule other than the current one(.|\\n)*"
+                                        "check_truth_genotypes_against_short_reads.py --mark --data-dir %s " % d):
+                dataset.assemble_branch(d, "quick", "src")
+            check_truth_genotypes_against_short_reads.write_truth_contradicted_column(
+                path, {"1-1-2-A"}, {"measurements": "a.tsv.gz",
+                                    "judging_rule": check_truth_genotypes_against_short_reads.judging_rule_fingerprint()})
+            dataset.assemble_branch(d, "quick", "src")  # must not raise
+
+
+class RebuildCommandForTest(unittest.TestCase):
+    def test_names_the_data_folder_that_owns_the_parquet(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            train_dir, heldout_dir = os.path.join(d, "train"), os.path.join(d, "eval")
+            os.makedirs(os.path.join(train_dir, dataset.SOURCE_SUBDIR))
+            os.makedirs(os.path.join(heldout_dir, "real_43"))
+            combo = os.path.join(train_dir, dataset.SOURCE_SUBDIR, "HG002_31x.parquet")
+            sample = os.path.join(heldout_dir, "real_43", "HG00438.parquet")
+            link = os.path.join(train_dir, dataset.SOURCE_SUBDIR, "HG00438.parquet")
+            write_contract_parquet(combo)
+            write_contract_parquet(sample)
+            os.symlink(sample, link)
+            # The rebuild loses the truth marks, so it is followed by the marking (of the held-out folder the training
+            # folder's promoted-sample links point into) and the assembly.
+            promoted = os.path.join(heldout_dir, "real_43", dataset.PROMOTED_HELDOUT_SAMPLES[0] + ".parquet")
+            write_contract_parquet(promoted)
+            os.symlink(promoted, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(promoted)))
+            self.assertEqual(dataset.rebuild_command_for(combo),
+                             "`python3 dataset.py --build-only --data-dir {t}`, then "
+                             "`python3 check_truth_genotypes_against_short_reads.py --mark --data-dir {t} "
+                             "--heldout-data-dir {h}` (after its measuring jobs: the same without --mark), then "
+                             "`python3 dataset.py --data-dir {t}`".format(t=train_dir, h=heldout_dir))
+            # The assembly keeps the training populations the folder has.
+            os.makedirs(os.path.join(train_dir, "parquet_all_loci"))
+            self.assertTrue(dataset.rebuild_command_for(combo).endswith(
+                "`python3 dataset.py --data-dir %s --keep-hom-ref-loci --training-population all_loci`" % train_dir))
+            # A promoted sample's link in the training tree is rebuilt where its target lives.
+            for path in (sample, link):
+                self.assertEqual(dataset.rebuild_command_for(path),
+                                 "python3 heldout.py --build-only --force --data-dir %s --samples HG00438" % heldout_dir)
+
+    def test_names_the_handoff_builder_for_its_parquets(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            os.makedirs(os.path.join(d, "real_43"))
+            sample = os.path.join(d, "real_43", "HG00438.parquet")
+            write_contract_parquet(sample)
+            open(sample + dataset.HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX, "w").close()
+            self.assertIn("build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly "
+                          "--out-heldout-data-dir %s " % d, dataset.rebuild_command_for(sample))
+
+    def test_names_the_handoff_builder_for_a_parquet_whose_record_alone_names_the_fix(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            os.makedirs(os.path.join(d, "real_43"))
+            sample = os.path.join(d, "real_43", "HG00438.parquet")
+            write_contract_parquet(sample)
+            with open(dataset._sources_record_path(sample), "w") as f:
+                json.dump({"cloud_versions": {}}, f)
+            self.assertIn("heldout.py --build-only", dataset.rebuild_command_for(sample))
+            with open(dataset._sources_record_path(sample), "w") as f:
+                json.dump({"cloud_versions": {}, "homopolymer_handoff_fix": {}}, f)
+            self.assertIn("build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly "
+                          "--out-heldout-data-dir %s " % d, dataset.rebuild_command_for(sample))
 
 
 class LinkPromotedHeldoutSamplesTest(unittest.TestCase):
@@ -1040,22 +1253,66 @@ class LinkPromotedHeldoutSamplesTest(unittest.TestCase):
             src = os.path.join(d, "src.parquet")
             pd.DataFrame({"eh": [1.0]}).to_parquet(src)
             with mock.patch.object(heldout, "build_sample", return_value=src) as m:
-                dataset._link_promoted_heldout_samples(d, force=False)
+                dataset._link_promoted_heldout_samples(d, os.path.join(d, "eval"), force=False)
                 self.assertEqual(m.call_count, len(dataset.PROMOTED_HELDOUT_SAMPLES))
+                self.assertEqual(m.call_args.args[1], os.path.join(d, "eval"))
                 for sample in dataset.PROMOTED_HELDOUT_SAMPLES:
                     dst = os.path.join(d, dataset.SOURCE_SUBDIR, "%s.parquet" % sample)
                     self.assertTrue(os.path.islink(dst))
                 # a second pass must not re-symlink or crash on an already-existing dst
-                dataset._link_promoted_heldout_samples(d, force=False)
+                dataset._link_promoted_heldout_samples(d, os.path.join(d, "eval"), force=False)
 
     def test_keep_hom_ref_loci_reaches_every_promoted_sample(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "src.parquet")
             pd.DataFrame({"eh": [1.0]}).to_parquet(src)
             with mock.patch.object(heldout, "build_sample", return_value=src) as m:
-                dataset._link_promoted_heldout_samples(d, force=False, keep_hom_ref_loci=True)
+                dataset._link_promoted_heldout_samples(d, os.path.join(d, "eval"), force=False, keep_hom_ref_loci=True)
             self.assertEqual(len(m.call_args_list), len(dataset.PROMOTED_HELDOUT_SAMPLES))
             self.assertTrue(all(c.kwargs["keep_hom_ref_loci"] for c in m.call_args_list))
+
+    def test_sync_replaces_stale_links_and_keeps_combo_files(self):
+        # The handoff builder links its own parquets with this, so a link into a previous held-out folder is replaced.
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ("P",)):
+            subdir = os.path.join(d, "data", dataset.SOURCE_SUBDIR)
+            os.makedirs(subdir)
+            old, new = os.path.join(d, "old.parquet"), os.path.join(d, "new.parquet")
+            for path in (old, new, os.path.join(subdir, "HG002_31x.parquet")):
+                open(path, "w").close()
+            os.symlink(old, os.path.join(subdir, "P.parquet"))
+            os.symlink(old, os.path.join(subdir, "Q.parquet"))
+            dataset.sync_promoted_sample_links(os.path.join(d, "data"), {"P": new})
+            self.assertEqual(os.path.realpath(os.path.join(subdir, "P.parquet")), os.path.realpath(new))
+            self.assertEqual(sorted(os.listdir(subdir)), ["HG002_31x.parquet", "P.parquet"])
+
+    def test_promoted_samples_come_from_the_held_out_folder_the_data_folder_links_into(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ("P",)):
+            data_dir = os.path.join(d, "data.x")
+            self.assertEqual(dataset.heldout_data_dir_of(data_dir), os.path.join(dataset.HERE, "data_eval_43"))
+            parquets = {}
+            for heldout_dir in ("eval.default", "eval.x"):
+                parquets[heldout_dir] = os.path.join(d, heldout_dir, "real_43", "P.parquet")
+                os.makedirs(os.path.dirname(parquets[heldout_dir]))
+                open(parquets[heldout_dir], "w").close()
+            link = os.path.join(data_dir, dataset.SOURCE_SUBDIR, "P.parquet")
+            os.makedirs(os.path.dirname(link))
+            os.symlink(parquets["eval.default"], link)
+            # A link into another held-out folder is replaced by one to the parquet built in the given folder.
+            with mock.patch.object(heldout, "build_sample", return_value=parquets["eval.x"]) as build_sample, \
+                    mock.patch.object(dataset, "build_combo"), mock.patch.object(dataset, "assemble_branch"), \
+                    mock.patch("sys.argv", ["dataset.py", "--data-dir", data_dir,
+                                            "--heldout-data-dir", os.path.join(d, "eval.x")]):
+                dataset.main()
+            self.assertEqual(build_sample.call_args.args[1], os.path.join(d, "eval.x"))
+            self.assertEqual(os.path.realpath(link), os.path.realpath(parquets["eval.x"]))
+            # Without --heldout-data-dir, the folder the links point into is used.
+            self.assertEqual(os.path.realpath(dataset.heldout_data_dir_of(data_dir)),
+                             os.path.realpath(os.path.join(d, "eval.x")))
+            with mock.patch.object(heldout, "build_sample", return_value=parquets["eval.x"]) as build_sample, \
+                    mock.patch.object(dataset, "build_combo"), mock.patch.object(dataset, "assemble_branch"), \
+                    mock.patch("sys.argv", ["dataset.py", "--data-dir", data_dir]):
+                dataset.main()
+            self.assertEqual(os.path.realpath(build_sample.call_args.args[1]), os.path.realpath(os.path.join(d, "eval.x")))
 
     def test_main_passes_keep_hom_ref_loci_to_combos_and_promoted_samples(self):
         with mock.patch.object(dataset, "build_combo") as build_combo, \
@@ -1104,16 +1361,32 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ()):
             self._setup(d)
+            # A rebuilt per-source parquet loses its truth marks, so the build, marking and assembly are separate.
             self.assertEqual(dataset.command_that_builds_branch_parquets(d, "parquet"),
-                             "`python3 dataset.py --data-dir %s`" % d)
+                             "`python3 dataset.py --build-only --data-dir {d}`, then "
+                             "`python3 check_truth_genotypes_against_short_reads.py --mark --data-dir {d} "
+                             "--heldout-data-dir {h}` (after its measuring jobs: the same without --mark), then "
+                             "`python3 dataset.py --data-dir {d}`".format(d=d, h=os.path.join(dataset.HERE, "data_eval_43")))
             with self.assertRaises(SystemExit) as raised:
                 dataset.assert_parquets_up_to_date(d, parquet_subdir="parquet_all_loci")
+            self.assertIn("`python3 dataset.py --build-only --data-dir %s --keep-hom-ref-loci`" % d, str(raised.exception))
             self.assertIn("`python3 dataset.py --data-dir %s --keep-hom-ref-loci --training-population all_loci`" % d,
                           str(raised.exception))
             part = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_31x.parquet")
             write_contract_parquet(part).assign(variant_locus=True).to_parquet(part, index=False)
-            self.assertEqual(dataset.command_that_builds_branch_parquets(d, "parquet"),
-                             "`python3 dataset.py --data-dir %s --keep-hom-ref-loci`" % d)
+            self.assertTrue(dataset.command_that_builds_branch_parquets(d, "parquet").endswith(
+                "`python3 dataset.py --data-dir %s --keep-hom-ref-loci`" % d))
+
+    def test_a_handoff_fixed_folder_is_rebuilt_by_the_handoff_builder_not_dataset_py(self):
+        with tempfile.TemporaryDirectory() as d:
+            part = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_10x.parquet")
+            os.makedirs(os.path.dirname(part))
+            write_contract_parquet(part)
+            open(part + dataset.HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX, "w").close()
+            command = dataset.command_that_builds_branch_parquets(d, "parquet")
+            self.assertIn("build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly --out-data-dir %s"
+                          % d, command)
+            self.assertNotIn("dataset.py --data-dir", command)
 
     def test_a_folder_with_spiked_samples_is_rebuilt_by_add_to_training_tables_not_dataset_py(self):
         # Its per-source parquets are links into another data folder, which a dataset.py rebuild would overwrite.
@@ -1191,9 +1464,6 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
 class DePromotedSymlinkCleanupTest(unittest.TestCase):
     """De-promoting a sample must remove its training-pool symlink, or it leaks: assemble_branch
     globs *.parquet for training while the sample is back in heldout.SAMPLES for evaluation.
-
-    Named apart from ``LinkPromotedHeldoutSamplesTest`` above -- reusing that name rebound it and
-    silently dropped that class's test from the suite.
     """
 
     def _setup(self, d):
@@ -1216,7 +1486,7 @@ class DePromotedSymlinkCleanupTest(unittest.TestCase):
                  mock.patch.object(heldout_module, "build_sample",
                                    side_effect=lambda s, dd, force, keep_hom_ref_loci:
                                    os.path.join(src_dir, "%s.parquet" % s)):
-                dataset._link_promoted_heldout_samples(os.path.join(d, "data"), force=False)
+                dataset._link_promoted_heldout_samples(os.path.join(d, "data"), src_dir, force=False)
             remaining = sorted(os.path.basename(p) for p in glob.glob(os.path.join(subdir, "*.parquet")))
             self.assertEqual(remaining, ["HG002_31x.parquet", "KEPT.parquet"])
 
@@ -1228,7 +1498,7 @@ class DePromotedSymlinkCleanupTest(unittest.TestCase):
             with mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ()), \
                  mock.patch.object(heldout_module, "build_sample",
                                    side_effect=AssertionError("nothing to build")):
-                dataset._link_promoted_heldout_samples(os.path.join(d, "data"), force=False)
+                dataset._link_promoted_heldout_samples(os.path.join(d, "data"), src_dir, force=False)
             remaining = sorted(os.path.basename(p) for p in glob.glob(os.path.join(subdir, "*.parquet")))
             self.assertEqual(remaining, ["HG002_31x.parquet"])
 
@@ -1472,15 +1742,14 @@ class AssertPartsShareFeatureContractTest(unittest.TestCase):
         df.to_parquet(path, index=False)
 
     def test_accepts_parts_carrying_the_full_contract(self):
-        cols = [c for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")]
+        cols = features.raw_columns_needed(features.FULL_FEATURES)
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "a.parquet")
             self._write(p, cols)
             dataset._assert_parts_share_feature_contract([p])  # no raise
 
     def test_rejects_a_part_missing_a_new_feature_column(self):
-        cols = [c for c in features.FULL_FEATURES
-                if c not in ("ci_asymmetry", "ci_over_eh", "coverage")]
+        cols = [c for c in features.raw_columns_needed(features.FULL_FEATURES) if c != "coverage"]
         with tempfile.TemporaryDirectory() as d:
             good = os.path.join(d, "new.parquet")
             stale = os.path.join(d, "old.parquet")

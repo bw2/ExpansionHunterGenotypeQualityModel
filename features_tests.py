@@ -2,6 +2,7 @@
 
 import os
 import re
+import tempfile
 import unittest
 
 import numpy as np
@@ -65,7 +66,7 @@ class EngineeredTest(unittest.TestCase):
     def test_values_and_missing_fill(self):
         df = pd.DataFrame({"eh": [10, 10], "ci_start": [8, np.nan], "ci_end": [14, 20],
                            "ci_width": [6, np.nan]})
-        out = features.add_engineered(df)
+        out, _ = features.build_matrix(df, "quick", names=["ci_asymmetry", "ci_over_eh"])
         # row0: ((14-10)-(10-8))/(6+1) = 2/7 ; ci_over_eh = 6/11
         self.assertAlmostEqual(out["ci_asymmetry"].iloc[0], 2.0 / 7.0)
         self.assertAlmostEqual(out["ci_over_eh"].iloc[0], 6.0 / 11.0)
@@ -76,8 +77,8 @@ class EngineeredTest(unittest.TestCase):
 
 class BuildMatrixTest(unittest.TestCase):
     def _raw_row(self):
-        row = {c: 1.0 for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
-        row.update({"ci_start": 1.0, "ci_end": 3.0})  # engineered inputs
+        row = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
+        row.update({"ci_start": 1.0, "ci_end": 3.0})
         return pd.DataFrame([row])
 
     def test_full_order_and_count(self):
@@ -94,11 +95,33 @@ class BuildMatrixTest(unittest.TestCase):
             features.build_matrix(self._raw_row(), "fast")
 
 
+class MissingFeatureColumnsTest(unittest.TestCase):
+    def _write(self, path, columns):
+        pd.DataFrame({c: [1.0] for c in columns}).to_parquet(path, index=False)
+
+    def test_reports_a_missing_raw_input_of_an_engineered_feature(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.parquet")
+            self._write(path, [c for c in features.raw_columns_needed(features.FULL_FEATURES)
+                               if c not in ("ci_start", "ci_end")])
+            self.assertEqual(features.missing_feature_columns([path]), {path: ["ci_end", "ci_start"]})
+
+    def test_model_requesting_only_an_engineered_feature_needs_its_raw_inputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.parquet")
+            self._write(path, ["eh", "ci_width"])
+            self.assertEqual(features.missing_feature_columns([path], ["ci_over_eh"]), {})
+            self.assertEqual(features.missing_feature_columns([path], ["ci_asymmetry"]),
+                             {path: ["ci_end", "ci_start"]})
+
+
 class FeatureContractTest(unittest.TestCase):
-    def test_full_is_quick_plus_flank_depths_and_inrepeat_total(self):
+    def test_full_is_quick_plus_full_only_features(self):
         self.assertEqual(features.FULL_FEATURES,
                          features.QUICK_FEATURES
-                         + ["left_flank_norm_depth", "right_flank_norm_depth", "inrepeat_total"])
+                         + ["hq_unamb_total", "left_flank_norm_depth", "right_flank_norm_depth",
+                            "inrepeat_total", "flank_norm_depth_diff", "min_flank_norm_depth",
+                            "inrepeat_over_cov", "inrepeat_frac"])
 
     def test_names_match_the_cpp_assembler(self):
         # The C++ consumer keeps its own copy of this list in GenotypeQualityFeatures.cpp
@@ -113,13 +136,19 @@ class FeatureContractTest(unittest.TestCase):
             "eh", "eh_minus_ref", "allele_rank",
             "n_alleles", "n_distinct_alleles",
             "ci_width", "ci_asymmetry", "ci_over_eh",
-            "spanning_total", "hq_unamb_total", "flanking_total",
+            "spanning_total", "flanking_total",
             "spanning_at_called", "spanning_above_called", "flanking_above_called",
             "support_frac", "flanking_frac",
             "coverage",
             "depth", "hq_unambiguous_reads", "strand_bias_phred",
             "mean_inserted_bases", "mean_deleted_bases",
             "reference_repeat_purity", "read_repeat_purity",
+            "het_gap", "het_gap_bp",
+            "eh_minus_spanning_mode_naive", "spanning_mode_naive_support",
+            "called_bp", "eh_minus_ref_bp", "log_eh_over_ref",
+            "depth_over_cov", "spanning_over_cov", "flanking_over_cov",
+            "hq_over_cov", "hq_over_depth",
+            "spanning_below_called", "spanning_above_frac", "flanking_above_frac",
         ], "feature list changed -- mirror it in GenotypeQualityFeatures.cpp's "
            "featureNamesForGenotypingRegime and GenotypeQualityFeaturesTest.cpp, then update this list")
 
@@ -150,9 +179,15 @@ class FeatureContractTest(unittest.TestCase):
                     "GenotypeConfidenceInterval": "20-20/90-105",
                     "CountsOfSpanningReads": "(20, 8)", "CountsOfFlankingReads": "(98, 2)",
                     "CountsOfHighQualityUnambiguousReads": "(20, 6)"}}}}}, sample_id="S")))
-        engineered = ("ci_asymmetry", "ci_over_eh")  # add_engineered rebuilds these from ci_start/ci_end
-        self.assertEqual([f for f in features.FULL_FEATURES
-                          if f not in engineered and f not in row], [])
+        # build_matrix computes engineered features from their raw inputs, so those must be emitted.
+        self.assertEqual([c for c in features.raw_columns_needed(features.FULL_FEATURES)
+                          if c not in row], [])
+
+    def test_every_engineered_feature_is_computed_from_its_declared_raw_inputs_alone(self):
+        for name in features.ENGINEERED_FEATURES:
+            df = pd.DataFrame({c: [2.0] for c in features._ENGINEERED_DEPS[name]})
+            X, _ = features.build_matrix(df, "full", names=[name])  # a KeyError means an undeclared input
+            self.assertEqual(list(X.columns), [name])
 
     def test_names_are_unique(self):
         self.assertEqual(len(set(features.FULL_FEATURES)), len(features.FULL_FEATURES))

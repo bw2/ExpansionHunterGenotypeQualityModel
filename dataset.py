@@ -4,7 +4,7 @@ For each ``(sample, coverage)`` combo on each genotyping branch this module:
 
   1. Idempotently downloads the EH JSON (``*.json.gz``) from ``EH_RESULTS_ROOT`` plus the
      tool-independent truth-genotypes TSV (``TRUTH_GENOTYPES_ROOT``, used for the actual truth join,
-     shared across a sample's coverages). Both come from the same run on the TRExplorer v2.1 catalog.
+     shared across a sample's coverages). Both are on the TRExplorer v2.1 catalog.
      A local file is kept only if it is present AND still current; ``_check_freshness`` re-downloads
      any local copy whose bucket object is newer (by last-modified) or whose content (md5) has changed.
   2. Filters the truth-genotypes TSV to primary-contig loci where the sample differs from the
@@ -24,24 +24,20 @@ so each expert trains on exactly the subpopulation it is served at deploy time:
   - ``full``  -- the full-genotyper FALLBACK rows (``genotyping_branch == "full"``: the loci
     the fast path punted on), routed to ``full_spanning`` / ``full_nonspanning``.
 
-This replaces the earlier design that sourced ``full`` from a separate low-mem-streaming
-``EHv5`` run over ALL loci -- an easier, different locus population than the fast-path fallback
-the full experts actually see at deploy, which left the full experts train/serve-skewed. The old
-leakage concern (optimized fallback rows colliding with ``EHv5`` full rows on the same loci) no
-longer applies: there is no ``EHv5`` pool to collide with, within one optimized run a locus is
-either fast-path-called OR fallback (never both), and ``quick`` / ``full`` are separate experts;
-cross-coverage repeats of a locus are held out together by the chromosome-clean CV.
+Within one run a locus is either fast-path-called OR fallback (never both), so the two branches
+never share a locus row, and ``quick`` / ``full`` are separate experts; cross-coverage repeats of a
+locus are held out together by the chromosome-clean CV.
 
 The tables built here hold real data only: the four COMBOS below (HG002 10x/20x/31x + CHM1_CHM13 46x)
 plus the 50 samples in PROMOTED_HELDOUT_SAMPLES (54 training sources), which ``main()`` symlinks into
 the same subdir so ``assemble_branch``'s glob picks them up. The shipped model also trains on spiked
 samples, which ``simulated_expansions/add_to_training_tables.py`` adds in a data folder of its own
 (``train_model.sh``). Determinism: no randomness anywhere in the ingestion path.
-Coding rules: no type hints, Google docstrings, ``print()``, ``gcloud`` (macOS).
 """
 
 import argparse
 import base64
+import bisect
 import email.utils
 import glob
 import gzip
@@ -60,11 +56,8 @@ import eh_json
 import features
 
 # ExpansionHunter-bw2 (optimized-streaming) results on the TRExplorer v2.1 catalog (5.65M loci), one
-# folder per sample label, written by
-# expansion_hunter_runs_and_truth_comparisons/run_expansion_hunter_on_selected_samples.py from
-# short_read_samples_with_truth_data.tsv: {EH_RESULTS_ROOT}/{sample_label}/json/<catalog name>.json.gz.
-# Re-genotyped on 2026-10-22 with ExpansionHunter-bw2 e90307c (Hail batches 8450427 and 8450428). The tables of the
-# 2026-10-17 model and earlier came from EH b1fbc23 outputs in .../tool_genotype_quality/expansion_hunter_v2.1.
+# folder per sample label: {EH_RESULTS_ROOT}/{sample_label}/json/<catalog name>.json.gz.
+# Re-genotyped on 2026-10-22 with ExpansionHunter-bw2 e90307c.
 EH_RESULTS_ROOT = "gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1_eh_e90307c"
 # Tool-independent truth on the same catalog, built directly from the dipcall/long-read-assembly
 # pipeline, one file per sample (not per sample+coverage -- truth doesn't depend on short-read coverage).
@@ -83,11 +76,11 @@ TRUTH_GENOTYPES_ROOT = ("gs://tandem-repeat-explorer/tool_genotype_quality/"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The truth genotyper reports the reference length both for a locus that matches the reference and for
 # one DipCall could not call, so a truth genotype only counts inside the sample's DipCall
-# high-confidence regions (the truth run leaves that filter to its readers, as compare_eh_to_truth.py
-# does). This table maps each sample_id to its DipCall BED. It is a copy, made on 2026-10-02, of the
-# sample_id / high_confidence_bed_path columns of
-# expansion_hunter_runs_and_truth_comparisons/short_read_samples_with_truth_data.tsv, the table the EH
-# and truth runs were launched from; re-copy it if that table changes.
+# high-confidence regions. The earlier truth_genotypes_v2.1_with_upstream_repeat_insertions/ release
+# left that filter to its readers; TRUTH_GENOTYPES_ROOT's release
+# already applies it, so re-applying it locally (`_load_truth_from_genotypes_tsv`) is an independent
+# consistency check that also keeps the earlier release usable. This table maps each sample_id to its
+# DipCall BED.
 HIGH_CONFIDENCE_BEDS_TSV = os.path.join(HERE, "high_confidence_beds.tsv")
 # Local checkout used only to compare a downloaded EH JSON's stamped build version against the
 # current ExpansionHunter-bw2 HEAD (see ``_check_freshness``). Skipped if not present.
@@ -147,7 +140,7 @@ _JSON_WRITER_LINES_THAT_CHANGE_NO_FIELD_EH_JSON_READS = {
 SOURCE_SUBDIR = "real_quick"
 
 # (sample, coverage label, sample label of its EH_RESULTS_ROOT folder) -- illumina WGS only. The
-# sample label comes from short_read_samples_with_truth_data.tsv, where the full-depth HG002 is plain
+# sample label comes from the table the EH runs were launched from, where the full-depth HG002 is plain
 # "HG002". Local parquets and downloads stay keyed by "<sample>_<coverage>".
 COMBOS = [
     ("HG002", "10x", "HG002_10x"),
@@ -302,7 +295,7 @@ def _gcs_stat(remote_path):
 
 
 def _local_md5(path):
-    """Returns the base64 md5 hash of a local file, in the same form ``_gcs_md5`` returns."""
+    """Returns the base64 md5 hash of a local file, in the same form ``_gcs_stat`` returns."""
     h = hashlib.md5()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -534,18 +527,38 @@ def rebuild_command_for(path):
     The two builders write to different trees and neither can rebuild the other's output, so a
     message that names one command unconditionally sends the reader to a no-op: ``heldout.py`` writes
     only ``<data_eval_43>/real_43/<sample>.parquet``, while the training-combo parquets under
-    ``data/<SOURCE_SUBDIR>/`` come only from ``dataset.py``. A parquet built with the hom-ref loci gets
-    ``--keep-hom-ref-loci``, or the rebuild would replace it with a variant-only one. A spiked sample's parquet
-    (``is_spiked_sample``) comes from ``simulated_expansions/spike_in_expansions.py tables`` in its work folder.
+    ``data/<SOURCE_SUBDIR>/`` come only from ``dataset.py``. The command names the data folder that owns
+    ``path`` (after resolving symlinks), so it rebuilds that file rather than the builder's default tree.
+    A parquet built with the hom-ref loci gets ``--keep-hom-ref-loci``, or the rebuild would replace it with
+    a variant-only one, and so does a folder with the all-loci population, whose assembly needs it. A training combo's rebuild is followed by the marking and assembly commands
+    (``_build_mark_and_assemble_commands``), assembling the training populations the folder already has; no
+    ``--force``, since a plain run already rebuilds an off-contract per-source parquet (``_parquet_reusable``). A
+    spiked sample's parquet (``is_spiked_sample``) comes from
+    ``simulated_expansions/spike_in_expansions.py tables`` in its work folder, and one built with the
+    homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) from
+    ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (the plain builders would replace it
+    with a plain e90307c table).
     """
-    keep_hom_ref_loci = " --keep-hom-ref-loci" if parquet_keeps_hom_ref_loci(path) else ""
-    if is_spiked_sample(os.path.splitext(os.path.basename(path))[0]):
+    real_path = os.path.realpath(path)
+    subdir = os.path.dirname(real_path)
+    data_dir = os.path.dirname(subdir)
+    sample = os.path.splitext(os.path.basename(path))[0]
+    heldout_tree = os.path.basename(subdir) == "real_43"
+    keep_hom_ref_loci = parquet_keeps_hom_ref_loci(path)
+    if is_spiked_sample(sample):
         return ("python3 simulated_expansions/spike_in_expansions.py tables --work-dir <the work folder of its spiked "
                 "samples>, then train_model.sh (or simulated_expansions/add_to_training_tables.py)")
-    if os.path.basename(os.path.dirname(os.path.realpath(path))) == "real_43":
-        return ("python3 heldout.py --build-only --force%s --samples %s"
-                % (keep_hom_ref_loci, os.path.splitext(os.path.basename(path))[0]))
-    return "python3 dataset.py --force%s" % keep_hom_ref_loci
+    if built_with_homopolymer_handoff_fix(path):
+        return ("python3 build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly %s %s <the other "
+                "output folder and the --current-*/--old-* folders it was built from> (after rebuilding the per-source "
+                "parquets it reads), as in README.md's Building the training tables"
+                % ("--out-heldout-data-dir" if heldout_tree else "--out-data-dir", data_dir))
+    if heldout_tree:
+        return ("python3 heldout.py --build-only --force --data-dir %s%s --samples %s"
+                % (data_dir, " --keep-hom-ref-loci" if keep_hom_ref_loci else "", sample))
+    populations = [p for p, s in BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.items()
+                   if os.path.isdir(os.path.join(data_dir, s))]
+    return _build_mark_and_assemble_commands(data_dir, keep_hom_ref_loci or "all_loci" in populations, populations)
 
 
 def parquet_contract_complaint(path):
@@ -674,8 +687,7 @@ def _parquet_reusable(out_path, sources, force):
 def _inside_high_confidence_regions(chrom, start_0based, end, bed_path):
     """Returns a boolean array: is each interval wholly inside a single region of ``bed_path``?
 
-    Same rule as expansion_hunter_runs_and_truth_comparisons/compare_eh_to_truth.is_fully_callable: DipCall's regions are
-    disjoint, so it is enough to find the last region starting at or before the interval and check that
+    DipCall's regions are disjoint, so it is enough to find the last region starting at or before the interval and check that
     it also covers the interval's end. ``chrom`` must use the BED's naming (both use ``chr``).
     """
     bed = pd.read_csv(bed_path, sep="\t", header=None, usecols=[0, 1, 2], names=["chrom", "start", "end"],
@@ -706,7 +718,8 @@ TRUTH_GENOTYPES_TSV_COLUMNS = ["LocusId", "Chrom", "Start0Based", "End", "Motif"
                                "RepeatPurityShortAllele", "RepeatPurityLongAllele"]
 
 
-def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_length=None):
+def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_length=None,
+                                   build_truth_by_locus=False):
     """Loads the tool-independent truth-genotypes TSV (see ``TRUTH_GENOTYPES_ROOT``), keeps the loci
     the model trains on, and reshapes them from wide (Short/Long allele columns) to long.
 
@@ -731,9 +744,11 @@ def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_l
     before filtering. A leading ``chr`` is stripped from every LocusId (EH's v2.1 LocusIds have none).
 
     Returns:
-        A ``(truth_df, truth_locus_ids)`` tuple. ``truth_df`` holds the variant loci in the
+        A ``(truth_df, truth_locus_ids, truth_by_locus)`` tuple. ``truth_df`` holds the variant loci in the
         ``{LocusId, allele_rank, true, purity, is_negative_locus}`` contract ``_join_truth`` expects;
         ``truth_locus_ids`` is the set of LocusIds passing filter (a), hom-ref loci included.
+        ``truth_by_locus`` is ``{locus_id: (reference_repeats, is_hom_ref, short_purity, long_purity)}`` over
+        ``truth_locus_ids`` with ``build_truth_by_locus``, else None.
     """
     df = pd.read_csv(tsv_path, sep="\t", compression="gzip", usecols=TRUTH_GENOTYPES_TSV_COLUMNS,
                      dtype={"LocusId": str, "Chrom": str}).drop_duplicates("LocusId")
@@ -755,11 +770,21 @@ def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_l
                                                 high_confidence_bed_path)
     genotyped_by_eh = (~_loci_eh_skips_for_read_length(df["Start0Based"], df["End"], df["Motif"], eh_read_length)
                        if eh_read_length else pd.Series(True, index=df.index))
-    truth_locus_ids = set(df.loc[primary & parseable & confident & genotyped_by_eh, "LocusId"])
+    truth_mask = primary & parseable & confident & genotyped_by_eh
+    truth_locus_ids = set(df.loc[truth_mask, "LocusId"])
+    truth_by_locus = None
+    if build_truth_by_locus:
+        # ANALYSIS_OK[imputation]: an unparseable purity stays NaN, as for the variant loci below.
+        truth_by_locus = dict(zip(
+            df.loc[truth_mask, "LocusId"].tolist(),
+            zip(ref.loc[truth_mask].to_numpy(np.float64).tolist(), (~variant.loc[truth_mask]).to_numpy(bool).tolist(),
+                *(pd.to_numeric(df.loc[truth_mask, c], errors="coerce").to_numpy(np.float64).tolist()
+                  for c in ("RepeatPurityShortAllele", "RepeatPurityLongAllele")))))
     df = df[primary & parseable & confident & variant]
     print("    truth catalog: %d loci -> %d on primary contigs with parseable counts inside the "
-          "high-confidence regions and not skipped by EH for %s bp reads -> %d variant"
-          % (n0, len(truth_locus_ids), eh_read_length, len(df)))
+          "high-confidence regions and not skipped by EH for %s bp reads -> %d of them variant (%d variant loci "
+          "kept for the join, including those EH skips)"
+          % (n0, len(truth_locus_ids), eh_read_length, int((truth_mask & variant).sum()), len(df)))
 
     short = df[["LocusId", "NumRepeatsShortAllele", "RepeatPurityShortAllele"]].rename(
         columns={"NumRepeatsShortAllele": "true", "RepeatPurityShortAllele": "purity"})
@@ -773,14 +798,14 @@ def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_l
     for c in ("true", "purity"):
         out[c] = pd.to_numeric(out[c], errors="coerce")
     out["is_negative_locus"] = False
-    return out[["LocusId", "allele_rank", "true", "purity", "is_negative_locus"]], truth_locus_ids
+    out = out[["LocusId", "allele_rank", "true", "purity", "is_negative_locus"]]
+    return out, truth_locus_ids, truth_by_locus
 
 
 # Locus-catalog agreement check (see ``_assert_catalog_agreement``): EH and the truth genotyped the
 # same catalog, so nearly every truth locus should have a JSON record. A global-only tolerance would
-# miss a gap concentrated in one allele-size range -- exactly the failure mode this exists to catch
-# (found live: large-allele truth loci silently absent from an older JSON download; the global gap was
-# small but the largest-allele bin was heavily affected).
+# miss a gap concentrated in one allele-size range, eg. large-allele truth loci missing from the JSON while
+# the global gap stays small.
 _CATALOG_MISMATCH_GLOBAL_MAX = 0.02   # flag if >2% of the sample's truth loci have no JSON record
 _CATALOG_MISMATCH_PERBIN_MAX = 0.15   # flag if any truth-allele-size bin is missing more than this
 _CATALOG_SIZE_BIN_EDGES = (20, 50, 100, 200)  # truth repeat-count bin edges (open-ended below/above)
@@ -877,6 +902,13 @@ def _locus_hash_fraction(locus_id, individual):
     return zlib.crc32(("all-loci|%s|%s" % (individual, locus_id)).encode()) / 2.0 ** 32
 
 
+def _hom_ref_keep_rate(branch, eh, motif_size):
+    """The keep rate (``HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN``) of one called allele of ``branch``."""
+    rates = HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN[branch]
+    size_bin = bisect.bisect_right(QUOTA_SIZE_BINS_BP, eh * motif_size) - 1
+    return rates[min(max(size_bin, 0), len(rates) - 1)]
+
+
 def _locus_keep_and_representative_rates(locus_rows):
     """``(keep rate, representative rate)`` of one locus from its rows (see HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN).
 
@@ -890,63 +922,39 @@ def _locus_keep_and_representative_rates(locus_rows):
     for row in locus_rows:
         if row["eh"] is None or not row["motif_size"]:
             continue
-        rates = HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN[row["genotyping_branch"]]
-        representative_rates.append(rates[0])
-        size_bin = int(np.digitize(row["eh"] * row["motif_size"], QUOTA_SIZE_BINS_BP)) - 1
-        keep_rates.append(rates[min(max(size_bin, 0), len(rates) - 1)])
+        representative_rates.append(HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN[row["genotyping_branch"]][0])
+        keep_rates.append(_hom_ref_keep_rate(row["genotyping_branch"], row["eh"], row["motif_size"]))
     return (max(keep_rates), min(representative_rates)) if keep_rates else (0.0, 0.0)
 
 
-def _load_reference_repeats_and_hom_ref_truth(tsv_path, truth_locus_ids):
-    """Per truth locus (``truth_locus_ids``), its reference repeat count and, for hom-ref loci, their truth.
-
-    A DataFrame indexed by LocusId (no ``chr``) with ``reference_repeats`` (NumRepeatsInReference, the truth
-    TSV's integer count, not the JSON's reference length over the motif size, which can be fractional: the
-    count compare_eh_to_truth.py measures distances from), ``is_hom_ref`` (both truth alleles equal it), and
-    ``purity`` (RepeatPurityShortAllele, used as a hom-ref locus's truth purity, as
-    ``_load_truth_from_genotypes_tsv`` does for variant loci). A second, narrower read of the TSV, so that loader
-    and its contract stay as they are.
-    """
-    columns = ["LocusId", "NumRepeatsInReference", "NumRepeatsShortAllele", "NumRepeatsLongAllele",
-               "RepeatPurityShortAllele"]
-    df = pd.read_csv(tsv_path, sep="\t", compression="gzip", usecols=columns, dtype={"LocusId": str}
-                     ).drop_duplicates("LocusId")
-    df["LocusId"] = df["LocusId"].str.replace(r"^chr", "", regex=True)
-    df = df[df["LocusId"].isin(truth_locus_ids)]
-    # ANALYSIS_OK[imputation]: truth_locus_ids only holds loci with parseable counts, so no NaN survives here.
-    ref = pd.to_numeric(df["NumRepeatsInReference"], errors="coerce")
-    is_hom_ref = ((pd.to_numeric(df["NumRepeatsShortAllele"], errors="coerce") == ref)
-                  & (pd.to_numeric(df["NumRepeatsLongAllele"], errors="coerce") == ref))
-    # ANALYSIS_OK[imputation]: an unparseable purity stays NaN, as in _load_truth_from_genotypes_tsv.
-    purity = pd.to_numeric(df["RepeatPurityShortAllele"], errors="coerce")
-    return pd.DataFrame({"reference_repeats": ref.to_numpy(np.float64), "is_hom_ref": is_hom_ref.to_numpy(bool),
-                         "purity": purity.to_numpy(np.float64)},
-                        index=pd.Index(df["LocusId"].to_numpy(), name="LocusId"))
-
-
-def _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_by_locus, individual):
+def _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_by_locus, individual,
+                        keep_all_hom_ref_loci=False):
     """The rows of one locus that ``extract_rows_and_join_truth`` keeps, with the all-loci columns added.
 
     Without ``truth_by_locus`` (the default extraction): the rows of a variant truth locus, unchanged. With it
-    (``_load_reference_repeats_and_hom_ref_truth``): also the rows of a hom-ref locus whose
-    ``_locus_hash_fraction`` (for this ``individual``) falls below its keep rate, with ``true`` (the reference
-    count) and ``purity`` from ``truth_by_locus``. Every kept row then carries ``variant_locus``,
-    ``truth_reference_repeats``, the locus's ``all_loci_keep_probability``, ``in_all_loci_pool`` (the locus would
-    be kept at that rate whether or not it is a variant, so this subset favors neither) and
-    ``all_loci_representative`` (kept at the branch's lowest rate, an equal-probability sample of all loci).
+    (the ``_load_truth_from_genotypes_tsv`` truth of every truth locus):
+    also the rows of a hom-ref locus whose ``_locus_hash_fraction`` (for this
+    ``individual``) falls below its keep rate (or every called hom-ref locus when ``keep_all_hom_ref_loci`` is
+    True, e.g. for simulated-expansion matched controls), with ``true`` (the reference count) and ``purity``
+    from ``truth_by_locus``. Every kept row then carries ``variant_locus``, ``truth_reference_repeats``, the
+    locus's ``all_loci_keep_probability``, ``in_all_loci_pool`` (the locus would be kept at that rate whether
+    or not it is a variant, so this subset favors neither) and ``all_loci_representative`` (kept at the
+    branch's lowest rate, an equal-probability sample of all loci).
     """
     is_variant_locus = locus_id in variant_truth_locus_ids
     if truth_by_locus is None:
         return locus_rows if is_variant_locus else []
-    is_truth_locus = locus_id in truth_by_locus.index
-    if not is_variant_locus and not (is_truth_locus and truth_by_locus.at[locus_id, "is_hom_ref"]):
+    entry = truth_by_locus.get(locus_id)
+    if not is_variant_locus and not (entry is not None and entry[1]):
         return []
     keep_rate, representative_rate = _locus_keep_and_representative_rates(locus_rows)
+    if keep_all_hom_ref_loci and keep_rate > 0.0:
+        keep_rate, representative_rate = 1.0, 1.0
     hash_fraction = _locus_hash_fraction(locus_id, individual)
     if not is_variant_locus and hash_fraction >= keep_rate:
         return []
     # A variant locus that is not a truth locus (one EH skips for the read length) has no reference count.
-    reference_repeats = truth_by_locus.at[locus_id, "reference_repeats"] if is_truth_locus else np.nan
+    reference_repeats, _, short_purity, long_purity = entry if entry is not None else (np.nan, False, np.nan, np.nan)
     for row in locus_rows:
         row["variant_locus"] = is_variant_locus
         row["truth_reference_repeats"] = reference_repeats
@@ -955,14 +963,15 @@ def _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_by_
         row["all_loci_representative"] = hash_fraction < representative_rate
         if not is_variant_locus:
             row["true"] = reference_repeats
-            row["purity"] = truth_by_locus.at[locus_id, "purity"]
+            row["purity"] = long_purity if row["allele_rank"] else short_purity
             row["is_negative_locus"] = False
     return locus_rows
 
 
 def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_bed_path, row_sample_id,
                                 source_desc, keep_hom_ref_loci=False,
-                                allow_sample_with_no_variant_truth_loci=False):
+                                allow_sample_with_no_variant_truth_loci=False,
+                                keep_all_hom_ref_loci=False):
     """Extracts the EH rows at the sample's variant truth loci and joins their truth.
 
     Shared by the training combos (``build_combo``) and the held-out samples
@@ -981,7 +990,9 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
 
     With ``keep_hom_ref_loci``, a sample of the hom-ref truth loci is kept too, and every row gets the
     all-loci columns (see ``_kept_rows_of_locus``). Rows are grouped by locus as
-    they stream, so a locus is kept or dropped whole.
+    they stream, so a locus is kept or dropped whole. With ``keep_all_hom_ref_loci`` (used for
+    small targeted panels such as simulated-expansion matched controls), 100% of called hom-ref loci
+    are kept rather than hash-thinned at 2%.
 
     ``allow_sample_with_no_variant_truth_loci`` turns a truth file with no variant locus at all from an error into
     whatever rows the sample does have (its kept hom-ref loci, or none). A whole-genome truth file lists millions of
@@ -989,11 +1000,10 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     truth file and the default keeps raising. It is for a sample whose truth covers a handful of loci, where being
     hom-ref at every one of them is ordinary (the simulated expansions' matched controls).
     """
-    truth_df, truth_locus_ids = _load_truth_from_genotypes_tsv(
-        genotypes_tsv_path, high_confidence_bed_path, eh_json.typical_read_length_in_file(json_paths[0]))
+    truth_df, truth_locus_ids, truth_map = _load_truth_from_genotypes_tsv(
+        genotypes_tsv_path, high_confidence_bed_path, eh_json.typical_read_length_in_file(json_paths[0]),
+        build_truth_by_locus=keep_hom_ref_loci)
     variant_truth_locus_ids = set(truth_df["LocusId"])
-    truth_by_locus = (_load_reference_repeats_and_hom_ref_truth(genotypes_tsv_path, truth_locus_ids)
-                      if keep_hom_ref_loci else None)
     if keep_hom_ref_loci and not row_sample_id:
         raise ValueError("%s: keep_hom_ref_loci needs row_sample_id, which names the individual the hom-ref loci "
                          "are sampled for" % source_desc)
@@ -1002,8 +1012,33 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     variant_chunks, hom_ref_chunks, json_locus_ids = [], [], set()
     variant_rows, hom_ref_rows = [], []
 
+    def _should_parse_locus(locus_result):
+        lid = str(locus_result.get("LocusId") or "").removeprefix("chr")
+        json_locus_ids.add(lid)
+        if lid in variant_truth_locus_ids:
+            return True
+        if truth_map is None:
+            return False
+        entry = truth_map.get(lid)
+        if entry is None or not entry[1]:
+            return False
+        if keep_all_hom_ref_loci:
+            return True
+        hf = _locus_hash_fraction(lid, individual)
+        for v in (locus_result.get("Variants") or {}).values():
+            if not v.get("QuickGenotype", False):
+                return True
+            gt = eh_json.parse_genotype(v.get("Genotype"))
+            motif_size = len(v.get("RepeatUnit") or "")
+            if gt and motif_size:
+                for eh_val in gt:
+                    if hf < _hom_ref_keep_rate(eh_json.BRANCH_QUICK, eh_val, motif_size):
+                        return True
+        return False
+
     def keep_locus(locus_id, locus_rows):
-        kept = _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_by_locus, individual)
+        kept = _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_map, individual,
+                                   keep_all_hom_ref_loci=keep_all_hom_ref_loci)
         (variant_rows if locus_id in variant_truth_locus_ids else hom_ref_rows).extend(kept)
         for rows, chunks in ((variant_rows, variant_chunks), (hom_ref_rows, hom_ref_chunks)):
             if len(rows) >= _ROWS_PER_CHUNK:
@@ -1012,13 +1047,12 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
 
     for path in json_paths:
         locus_id, locus_rows = None, []
-        for row in eh_json.extract_rows(path, sample_id=row_sample_id):
-            row_locus_id = re.sub(r"^chr", "", str(row["locus_id"]))
+        for row in eh_json.extract_rows(path, sample_id=row_sample_id, locus_filter=_should_parse_locus):
+            row_locus_id = str(row["locus_id"]).removeprefix("chr")
             if row_locus_id != locus_id:
                 if locus_rows:
                     keep_locus(locus_id, locus_rows)
                 locus_id, locus_rows = row_locus_id, []
-                json_locus_ids.add(row_locus_id)
             row["locus_id"] = row_locus_id
             locus_rows.append(row)
         if locus_rows:
@@ -1092,6 +1126,40 @@ def write_per_source_parquet(out_path, json_local, genotypes_tsv_local, high_con
     return merged
 
 
+def build_per_source_parquet(out_path, sample, sample_label, row_sample_id, source_desc, json_dl_dir, truth_dl_dir,
+                             force, keep_hom_ref_loci):
+    """Downloads + joins one source and writes its per-source parquet, unless the one at ``out_path`` is reusable.
+
+    Shared by ``build_combo`` and ``heldout.build_sample``. ``sample_label`` names the source's ``EH_RESULTS_ROOT``
+    folder, ``sample`` its truth sample id; the JSON shards are downloaded into ``json_dl_dir`` and the truth TSV and
+    BED into ``truth_dl_dir``. ``row_sample_id``, ``source_desc`` and ``keep_hom_ref_loci`` are passed to
+    ``write_per_source_parquet``.
+
+    Returns:
+        The written rows, or None when the cached parquet was reused.
+    """
+    json_remote = _list_json_inputs(sample_label)
+    truth_sources = _truth_sources(sample, truth_dl_dir)
+    sources = [("json shard %d" % i, r, os.path.join(json_dl_dir, os.path.basename(r)))
+               for i, r in enumerate(json_remote)] + truth_sources
+    # Checked even when the parquet cache below is about to be reused -- an --force-free run must
+    # still detect that the inputs it would otherwise silently keep trusting have moved on. Deletes any
+    # locally-stale (bucket-newer / content-changed) copy so _download re-fetches it below.
+    _check_freshness(source_desc, sources)
+    if _parquet_reusable(out_path, sources, force or lacks_all_loci_columns(out_path, keep_hom_ref_loci)):
+        return None
+
+    print("    %s: %d JSON file(s) + 1 truth TSV + 1 high-confidence BED" % (source_desc, len(json_remote)), flush=True)
+    cloud_versions = _cloud_versions(sources)
+    json_local = _download(json_remote, json_dl_dir)
+    genotypes_tsv_local, high_confidence_bed_local = _download([r for _, r, _ in truth_sources], truth_dl_dir)
+    # _check_freshness could only judge shards that already existed locally. Anything just fetched
+    # (a first download, or a refreshed object) is judged here, before it is parsed into features.
+    assert_eh_build_matches(source_desc, [("json shard %d" % i, p) for i, p in enumerate(json_local)])
+    return write_per_source_parquet(out_path, json_local, genotypes_tsv_local, high_confidence_bed_local,
+                                    row_sample_id, source_desc, keep_hom_ref_loci, sources, cloud_versions)
+
+
 def build_combo(subdir, sample, cov_label, sample_label, data_dir, force, keep_hom_ref_loci=False):
     """Downloads + joins one combo and writes its per-combo parquet (all rows, both branches).
 
@@ -1101,38 +1169,17 @@ def build_combo(subdir, sample, cov_label, sample_label, data_dir, force, keep_h
     out_path = os.path.join(data_dir, subdir, "%s_%s.parquet" % (sample, cov_label))
     print("=== %s %s -> %s ===" % (sample, cov_label, out_path))
 
-    dl_dir = os.path.join(data_dir, subdir, "_downloads", "%s_%s" % (sample, cov_label))
     # Sample-level (not sample+coverage-level) dir for the truth TSV and BED, which don't depend on
     # coverage. _record_sources_and_remove_downloads deletes them after each build, so each of HG002's
     # 3 coverages downloads them again (~150MB), the price of not keeping every sample's downloads.
-    genotypes_dl_dir = os.path.join(data_dir, subdir, "_downloads", sample)
-    json_remote = _list_json_inputs(sample_label)
-    json_locals = [os.path.join(dl_dir, os.path.basename(r)) for r in json_remote]
-    truth_sources = _truth_sources(sample, genotypes_dl_dir)
-    # Checked even when the parquet cache below is about to be reused -- an --force-free run must
-    # still detect that the inputs it would otherwise silently keep trusting have moved on. Deletes any
-    # locally-stale (bucket-newer / content-changed) copy so _download re-fetches it below.
-    json_sources = [("json shard %d" % i, r, l) for i, (r, l) in enumerate(zip(json_remote, json_locals))]
-    _check_freshness("%s %s" % (sample, cov_label), json_sources + truth_sources)
-
-    if _parquet_reusable(out_path, json_sources + truth_sources, force or lacks_all_loci_columns(
-            out_path, keep_hom_ref_loci)):
+    merged = build_per_source_parquet(out_path, sample, sample_label, "%s_%s" % (sample, cov_label),
+                                      "%s %s" % (sample, cov_label),
+                                      os.path.join(data_dir, subdir, "_downloads", "%s_%s" % (sample, cov_label)),
+                                      os.path.join(data_dir, subdir, "_downloads", sample), force, keep_hom_ref_loci)
+    if merged is None:
         n = len(pd.read_parquet(out_path, columns=["eh"]))
         print("    parquet up-to-date; skipping (use --force to rebuild)  [%d rows]" % n)
         return n
-
-    print("    %d JSON file(s) + 1 truth TSV + 1 high-confidence BED" % len(json_remote))
-    cloud_versions = _cloud_versions(json_sources + truth_sources)
-    json_local = _download(json_remote, dl_dir)
-    genotypes_tsv_local, high_confidence_bed_local = _download([r for _, r, _ in truth_sources], genotypes_dl_dir)
-    # _check_freshness could only judge shards that already existed locally. Anything just fetched
-    # (a first download, or a refreshed object) is judged here, before it is parsed into features.
-    assert_eh_build_matches("%s %s" % (sample, cov_label),
-                            [("json shard %d" % i, p) for i, p in enumerate(json_local)])
-
-    merged = write_per_source_parquet(out_path, json_local, genotypes_tsv_local, high_confidence_bed_local,
-                                      "%s_%s" % (sample, cov_label), "%s %s" % (sample, cov_label), keep_hom_ref_loci,
-                                      json_sources + truth_sources, cloud_versions)
     matched = int(merged["true"].notna().sum())
     print("    %d rows, %d matched truth (%.4f), %d quick / %d full"
           % (len(merged), matched, matched / max(len(merged), 1),
@@ -1158,33 +1205,193 @@ def parquets_without_the_short_read_truth_check(paths):
     return [p for p in paths if TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN not in pq.ParquetFile(p).schema_arrow.names]
 
 
-def assert_parquets_were_checked_against_short_reads(paths):
-    """Raises if any parquet in ``paths`` lacks ``TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN``, naming them and the
-    commands that mark them.
+def assert_parquets_were_checked_against_short_reads(paths, accepted_judging_rules=()):
+    """Raises if any parquet in ``paths`` lacks ``TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN``, or was marked with a
+    judging rule other than the current one or ``accepted_judging_rules`` (fingerprints of earlier rules whose marks
+    are kept on purpose, e.g. to train on the same labels as an earlier model), naming them and the commands that
+    mark them. A parquet whose column
+    carries no marking record (a spiked sample's, set to False when its table is written) is not checked for its rule.
 
     Raises:
         RuntimeError: if a parquet was never marked by ``check_truth_genotypes_against_short_reads.py --mark`` (or was
-            rebuilt since).
+            rebuilt since), or was marked with an earlier judging rule.
     """
-    unmarked = parquets_without_the_short_read_truth_check(paths)
-    if unmarked:
+    import check_truth_genotypes_against_short_reads as truth_check  # local: it imports this module
+    unmarked = sorted(parquets_without_the_short_read_truth_check(paths))
+    rule = truth_check.judging_rule_fingerprint()
+    accepted = {rule, *accepted_judging_rules}
+    stale = sorted(p for p in paths
+                   if (truth_check.parquet_check_record(p) or {}).get("judging_rule", rule) not in accepted)
+    if unmarked or stale:
+        # The marking command names the folders of the first such parquet: a held-out sample's (real_43/) or a
+        # training data folder's (whose promoted-sample links name its held-out folder).
+        first = (unmarked or stale)[0]
+        folder = os.path.dirname(os.path.dirname(first))
+        if os.path.basename(os.path.dirname(first)) == "real_43":
+            command = check_truth_genotypes_against_short_reads_command("<its training data folder>", folder)
+        else:
+            command = check_truth_genotypes_against_short_reads_command(folder, heldout_data_dir_of(folder))
+        if stale and not unmarked:
+            raise RuntimeError(
+                "%d per-source parquet(s) were marked with a judging rule other than the current one (%s): %s. Mark "
+                "them again with `%s`, or keep every truth label (dataset.py "
+                "--keep-truth-labels-contradicted-by-short-reads; for heldout.py, leave out "
+                "--drop-truth-labels-contradicted-by-short-reads)."
+                % (len(stale), rule, ", ".join(stale[:5]) + (" ..." if len(stale) > 5 else ""), command))
         raise RuntimeError(
             "%d per-source parquet(s) lack the %s column (never marked, or rebuilt since): %s. Mark them with "
-            "`python3 check_truth_genotypes_against_short_reads.py --mark` (first launch the measuring jobs without "
-            "--mark if it reports people as not measured), or keep every truth label (dataset.py "
-            "--keep-truth-labels-contradicted-by-short-reads; for heldout.py, leave out "
+            "`%s` (first launch the measuring jobs without --mark if it reports people as not measured), or keep "
+            "every truth label (dataset.py --keep-truth-labels-contradicted-by-short-reads; for heldout.py, leave out "
             "--drop-truth-labels-contradicted-by-short-reads)."
             % (len(unmarked), TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN,
-               ", ".join(sorted(unmarked)[:5]) + (" ..." if len(unmarked) > 5 else "")))
+               ", ".join(unmarked[:5]) + (" ..." if len(unmarked) > 5 else ""), command))
 
 
-def label_and_filter(df, drop_truth_contradicted_by_short_reads=False):
+def _relabel_hom_calls_from_dropped_twins(df, valid_before_own_filter, no_own_metrics, eh, true, motif,
+                                          keep_hom_twin_true=False):
+    """Updates ``true`` (and ``purity``, when present) on each kept diploid homozygous row using its dropped ``rank=1`` twin.
+
+    ExpansionHunter emits a single ``AlleleQualityMetrics`` entry for a homozygous diploid call
+    (``has_own_quality_metrics=True`` on ``allele_rank=0``, ``False`` on ``allele_rank=1``).
+    Historically, dropping ``allele_rank=1`` before labeling compared the single emitted entry only
+    to the shorter truth allele, hiding missed heterozygous expansions (e.g. a ``10/10`` call on
+    true ``10/50`` was labeled ``OK`` with ``t=0``).
+
+    Before dropping the ``no_own_metrics`` twin, this pairs each valid kept row with its valid
+    dropped twin at the same locus (same ``[individual?, sample_id?, locus_id]`` and equal ``eh``):
+      - If both truth alleles pass tolerance: keep ``rank=0``'s ``true`` (``OK``).
+      - If exactly one truth allele fails tolerance: target the failing allele.
+      - If both truth alleles fail tolerance: target whichever has the larger ``|log(eh / true)|``
+        (tie-breaking toward ``rank=1`` so missed expansions are preferred over contractions).
+
+    Updating ``true`` before ``features.add_labels`` means both the direction head
+    (``pOk``/``pTooShort``/``pTooLong``) and the length head (``t = log(eh) - log(true)`` ->
+    ``PredictedLengthCorrectionFactor``) reflect the homozygous genotype call as a whole.
+    When ``keep_hom_twin_true`` is True, also records the other truth allele of each paired diploid
+    homozygous call in ``hom_twin_true`` (NaN elsewhere) so held-out evaluation can report true
+    2-allele diploid MAE alongside 1-row MAE.
+    """
+    if keep_hom_twin_true:
+        df["hom_twin_true"] = np.nan
+    twin_mask = valid_before_own_filter & no_own_metrics
+    if not twin_mask.any():
+        return
+    kept_mask = valid_before_own_filter & ~no_own_metrics
+    if not kept_mask.any():
+        return
+
+    key_cols = [c for c in ("individual", "sample_id", "locus_id") if c in df.columns]
+    if not key_cols:
+        return
+
+    r1 = df.loc[twin_mask, key_cols].copy()
+    r1["_eh1"] = eh.loc[twin_mask].to_numpy(dtype=float)
+    r1["_true1"] = true.loc[twin_mask].to_numpy(dtype=float)
+    has_purity = "purity" in df.columns
+    if has_purity:
+        r1["_purity1"] = df.loc[twin_mask, "purity"].to_numpy()
+    # Guard against any duplicate locus keys (e.g. multi-variant locus) by keeping the first twin.
+    r1 = r1.drop_duplicates(subset=key_cols, keep="first")
+
+    r0 = df.loc[kept_mask, key_cols].copy()
+    r0["_orig_idx"] = df.index[kept_mask]
+    r0["_eh0"] = eh.loc[kept_mask].to_numpy(dtype=float)
+    r0["_true0"] = true.loc[kept_mask].to_numpy(dtype=float)
+    r0["_motif0"] = motif.loc[kept_mask].to_numpy(dtype=float)
+
+    paired = r0.merge(r1, on=key_cols, how="inner")
+    if paired.empty:
+        return
+
+    # Only pair rows with matching called allele size (same homozygous call).
+    eh0 = paired["_eh0"].to_numpy(dtype=float)
+    eh1 = paired["_eh1"].to_numpy(dtype=float)
+    same_call = np.isclose(eh0, eh1, rtol=0.0, atol=1e-9)
+    if not same_call.any():
+        return
+    paired = paired[same_call]
+    eh0 = eh0[same_call]
+    t0 = paired["_true0"].to_numpy(dtype=float)
+    t1 = paired["_true1"].to_numpy(dtype=float)
+    m0 = paired["_motif0"].to_numpy(dtype=float)
+
+    d0 = features.direction_codes(eh0, t0, features.tol_repeats(m0 * np.round(t0)))
+    d1 = features.direction_codes(eh0, t1, features.tol_repeats(m0 * np.round(t1)))
+    err0 = np.abs(np.log(eh0) - np.log(t0))
+    err1 = np.abs(np.log(eh0) - np.log(t1))
+
+    use_r1 = ((d0 == features.OK) & (d1 != features.OK)) | (
+        (d0 != features.OK) & (d1 != features.OK) & (err1 >= err0 - 1e-12)
+    )
+    if keep_hom_twin_true:
+        # Record the non-selected truth allele so {true, hom_twin_true} is the exact diploid truth pair.
+        df.loc[paired["_orig_idx"].to_numpy(), "hom_twin_true"] = np.where(use_r1, t0, t1)
+    if use_r1.any():
+        target_idx = paired["_orig_idx"].to_numpy()[use_r1]
+        df.loc[target_idx, "true"] = t1[use_r1]
+        # Keep each truth allele's purity with its repeat count.
+        if has_purity:
+            df.loc[target_idx, "purity"] = paired["_purity1"].to_numpy()[use_r1]
+
+
+def row_eligibility(df):
+    """Returns ``label_and_filter``'s row-eligibility checks, computed from its narrow input columns only.
+
+    Shared by ``label_and_filter`` and the capped held-out sampler (``heldout._load_sampled_for_eval``), which
+    picks its rows from these columns before reading any feature column, so both select the same population.
+
+    Args:
+        df: Rows with ``chrom`` (``_chrom_from_locus``), ``eh``, ``true``, ``motif_size``, ``is_negative_locus``
+            and, when the parquet has it, ``has_own_quality_metrics``.
+
+    Returns:
+        ``(eh, true, motif, valid, drops, no_own_metrics)``: the numeric ``eh`` / ``true`` / ``motif_size`` Series;
+        the rows that pass every check before the quality-metrics ownership filter; ``{drop reason: rows}`` of
+        those checks (applied in order, each counting only the rows still kept); and the rows ExpansionHunter
+        gives no quality metrics of their own.
+    """
+    # ANALYSIS_OK[imputation]: NaN eh/true/motif drive the missing_eh_or_true/missing_motif_size drops below.
+    eh = pd.to_numeric(df["eh"], errors="coerce")
+    true = pd.to_numeric(df["true"], errors="coerce")
+    motif = pd.to_numeric(df["motif_size"], errors="coerce")
+    negative = df["is_negative_locus"].fillna(False).astype(bool)
+
+    # ExpansionHunter scores the model once per AlleleQualityMetrics entry, and emits only ONE entry
+    # for a homozygous or hemizygous call. The extractor still yields one row per genotype copy (the
+    # accuracy-by-size report's truth join needs two rows per locus). Before dropping the rank-1 twin,
+    # label_and_filter folds its truth allele into rank-0's target so missed heterozygous alleles (e.g. 10/10
+    # on true 10/50) are labeled TOO_SHORT with t = log(10/50) rather than OK. Parquets built before this
+    # column existed have no such marker, so they are left alone rather than silently half-filtered --
+    # the freshness guards catch those separately.
+    # ANALYSIS_OK[imputation]: eh_json always writes a bool here, so a NaN can only come from concatenating
+    # a parquet that lacks the column; such rows are kept, matching the whole-column fallback below.
+    no_own_metrics = (~df["has_own_quality_metrics"].fillna(True).astype(bool)
+                      if "has_own_quality_metrics" in df.columns
+                      else pd.Series(False, index=df.index))
+
+    valid = pd.Series(True, index=df.index)
+    drops = {}
+    for name, bad in (("chrM_or_unknown_contig", df["chrom"].isna()),
+                      ("negative_control_locus", negative),
+                      ("missing_eh_or_true", eh.isna() | true.isna()),
+                      ("nonpositive_eh_or_true", (eh <= 0) | (true <= 0)),
+                      ("missing_motif_size", motif.isna() | (motif <= 0))):
+        bad = bad & valid
+        drops[name] = int(bad.sum())
+        valid &= ~bad
+    return eh, true, motif, valid, drops, no_own_metrics
+
+
+def label_and_filter(df, drop_truth_contradicted_by_short_reads=False, keep_hom_twin_true=False):
     """Adds ``chrom`` + the q/direction labels and drops unusable rows.
 
     Drops chrM/unknown contigs, negative-control loci, missing/non-positive ``eh``/``true``, missing
     motif, and alleles ExpansionHunter never scores (``has_own_quality_metrics`` False -- the second
     genotype copy of a homozygous call), then derives the labels + genotyping-regime routing via
-    ``features.add_labels``.
+    ``features.add_labels``. Before dropping a homozygous call's ``has_own_quality_metrics=False``
+    twin, its truth allele is folded into the kept ``rank=0`` row (``_relabel_hom_calls_from_dropped_twins``)
+    so a homozygous call's single emitted ``AlleleQualityMetrics`` entry is labeled by the worst/failing
+    truth allele of the diploid genotype (both direction and ``t = log(eh) - log(true)``).
     Shared by the training-pool assembly and the held-out-sample benchmark so both apply identical
     filtering. Does NOT filter on truth repeat purity -- impure loci are kept in both training and
     eval (purity is available to the report's opt-in stratification pill via ``accuracy_by_size.py``
@@ -1202,37 +1409,18 @@ def label_and_filter(df, drop_truth_contradicted_by_short_reads=False):
     """
     df = df.copy()
     df["chrom"] = _chrom_from_locus(df["locus_id"])
-    # ANALYSIS_OK[imputation]: NaN eh/true/motif drive the missing_eh_or_true/missing_motif_size drops below.
-    eh = pd.to_numeric(df["eh"], errors="coerce")
-    true = pd.to_numeric(df["true"], errors="coerce")
-    motif = pd.to_numeric(df["motif_size"], errors="coerce")
-    negative = df["is_negative_locus"].fillna(False).astype(bool)
-
-    # ExpansionHunter scores the model once per AlleleQualityMetrics entry, and emits only ONE entry
-    # for a homozygous or hemizygous call. The extractor still yields one row per genotype copy (the
-    # accuracy-by-size report's truth join needs two rows per locus), so a hom call's rank-1 row is a
-    # row inference can never produce: same features as its rank-0 twin, but joined to the LONG truth
-    # allele. Training and isotonic calibration must not see them. Parquets built before this column
-    # existed have no such marker, so they are left alone rather than silently half-filtered -- the
-    # freshness guards catch those separately.
-    # ANALYSIS_OK[imputation]: eh_json always writes a bool here, so a NaN can only come from concatenating
-    # a parquet that lacks the column; such rows are kept, matching the whole-column fallback below.
-    no_own_metrics = (~df["has_own_quality_metrics"].fillna(True).astype(bool)
-                      if "has_own_quality_metrics" in df.columns
-                      else pd.Series(False, index=df.index))
+    eh, true, motif, keep, drops, no_own_metrics = row_eligibility(df)
 
     truth_contradicted = (df[TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN].to_numpy(bool)
                           if drop_truth_contradicted_by_short_reads and TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN in df.columns
                           else np.zeros(len(df), bool))
 
-    keep = pd.Series(True, index=df.index)
-    drops = {}
-    for name, bad in (("chrM_or_unknown_contig", df["chrom"].isna()),
-                      ("negative_control_locus", negative),
-                      ("missing_eh_or_true", eh.isna() | true.isna()),
-                      ("nonpositive_eh_or_true", (eh <= 0) | (true <= 0)),
-                      ("missing_motif_size", motif.isna() | (motif <= 0)),
-                      ("no_own_quality_metrics", no_own_metrics),
+    # Fold homozygous rank-1 truth into rank-0 before dropping no_own_metrics (excluding short-read-contradicted loci).
+    valid_for_pairing = keep & ~pd.Series(truth_contradicted, index=df.index)
+    _relabel_hom_calls_from_dropped_twins(df, valid_for_pairing, no_own_metrics, eh, true, motif,
+                                          keep_hom_twin_true=keep_hom_twin_true)
+
+    for name, bad in (("no_own_quality_metrics", no_own_metrics),
                       ("truth_contradicted_by_short_reads", pd.Series(truth_contradicted, index=df.index))):
         bad = bad & keep
         drops[name] = int(bad.sum())
@@ -1328,15 +1516,18 @@ def _quota_cells_and_level(motif_size, eh, idx, cap, by_motif_size_category=Fals
     return cell, cells, counts, lo
 
 
-def _quota_top_up(motif_size, eh, idx, chosen, cap, seed):
+def _quota_top_up(motif_size, eh, idx, chosen, cap, seed, by_motif_size_category=True):
     """Returns extra rows of ``idx`` (not in ``chosen``) that bring each quota cell up to its quota.
 
-    The quota is ``quota_sample``'s for ``cap`` rows of ``idx``; rows already in ``chosen`` count toward
-    it, so only cells ``chosen`` under-fills (the rare ones) get extra rows.
+    The quota is ``quota_sample``'s for ``cap`` rows of ``idx`` (by default across all nine motif-size
+    categories so rare motif categories are not starved before ``train.py --quota-by-motif-size-category``
+    sees them); rows already in ``chosen`` count toward it, so only cells ``chosen`` under-fills (the rare
+    ones) get extra rows.
     """
     if not cap or idx.size <= cap:
         return idx[:0]
-    cell, cells, counts, level = _quota_cells_and_level(motif_size, eh, idx, cap)
+    cell, cells, counts, level = _quota_cells_and_level(
+        motif_size, eh, idx, cap, by_motif_size_category=by_motif_size_category)
     already = np.isin(idx, chosen)
     rng = np.random.default_rng(seed)
     extra = []
@@ -1360,43 +1551,35 @@ def _cap_all_loci_rows_per_genotyping_regime(df, cap, seed):
     new extraction. Without that option, ``train.py --training-population all_loci`` fits the length head on the
     rows of this parquet where the out-of-fold gate fires, as the variant-loci recipe does on its own population.
     """
-    motif, eh = df["motif_size"].to_numpy(float), df["eh"].to_numpy(float)
-    in_pool, representative = df["in_all_loci_pool"].to_numpy(bool), df["all_loci_representative"].to_numpy(bool)
-    kept, kept_representative = [], []
-    for regime in sorted(df["genotyping_regime"].unique()):
-        in_regime = (df["genotyping_regime"] == regime).to_numpy()
-        pool, uniform = np.where(in_regime & in_pool)[0], np.where(in_regime & representative)[0]
-        if uniform.size > cap:
-            uniform = np.sort(np.random.default_rng(seed).choice(uniform, cap, replace=False))
-        # A pool within the cap is kept whole, as quota_sample would keep it (_quota_top_up adds nothing then).
-        extra = (np.setdiff1d(pool, uniform) if pool.size <= cap
-                 else _quota_top_up(motif, eh, pool, uniform, cap, seed + 1))
-        kept += [uniform, extra]
-        kept_representative += [np.ones(uniform.size, bool), np.zeros(extra.size, bool)]
-    if not kept:
-        return df.iloc[:0].assign(representative=True)
-    rows = np.concatenate(kept)
-    order = np.argsort(rows, kind="stable")
-    return df.iloc[rows[order]].assign(representative=np.concatenate(kept_representative)[order]).reset_index(drop=True)
+    return _cap_rows_per_genotyping_regime(df, cap, seed, df["in_all_loci_pool"].to_numpy(bool),
+                                           df["all_loci_representative"].to_numpy(bool))
 
 
-def _cap_rows_per_genotyping_regime(df, cap, seed):
+def _cap_rows_per_genotyping_regime(df, cap, seed, in_pool=None, is_representative=None):
     """Caps each ``genotyping_regime`` at ``cap`` representative rows plus a training-only quota top-up.
 
     Keeps a seeded uniform sample of at most ``cap`` rows per regime, marked ``representative`` True:
     early stopping, isotonic calibration and the report's CV test rows draw only from these, so the
     frequencies they estimate match what ExpansionHunter scores. It then adds the rows ``quota_sample``
-    would have kept with its default cells (homopolymer or not x called size bin) but the uniform sample
-    missed (``_quota_top_up``, mostly rare large alleles), marked ``representative`` False, which only ever
-    join training rows. ``quota_sample``'s motif-size categories are not topped up this way.
+    would have kept with its motif-size-category cells (nine motif-size categories x called size bin) that
+    the uniform sample missed (``_quota_top_up``, preserving rare motif categories and large alleles),
+    marked ``representative`` False, which only ever join training rows.
+
+    ``in_pool`` and ``is_representative`` (boolean arrays, default all True) restrict the top-up and the uniform
+    sample to those rows (see ``_cap_all_loci_rows_per_genotyping_regime``).
     """
     motif, eh = df["motif_size"].to_numpy(float), df["eh"].to_numpy(float)
+    in_pool = np.ones(len(df), bool) if in_pool is None else in_pool
+    is_representative = np.ones(len(df), bool) if is_representative is None else is_representative
     kept, representative = [], []
     for regime in sorted(df["genotyping_regime"].unique()):
-        idx = np.where((df["genotyping_regime"] == regime).to_numpy())[0]
-        uniform = (idx if idx.size <= cap
-                   else np.sort(np.random.default_rng(seed).choice(idx, cap, replace=False)))
-        extra = _quota_top_up(motif, eh, idx, uniform, cap, seed + 1)
+        in_regime = (df["genotyping_regime"] == regime).to_numpy()
+        pool, uniform = np.where(in_regime & in_pool)[0], np.where(in_regime & is_representative)[0]
+        if uniform.size > cap:
+            uniform = np.sort(np.random.default_rng(seed).choice(uniform, cap, replace=False))
+        # A pool within the cap is kept whole, as quota_sample would keep it (_quota_top_up adds nothing then).
+        extra = (np.setdiff1d(pool, uniform) if pool.size <= cap
+                 else _quota_top_up(motif, eh, pool, uniform, cap, seed + 1))
         kept += [uniform, extra]
         representative += [np.ones(uniform.size, bool), np.zeros(extra.size, bool)]
     if not kept:
@@ -1422,6 +1605,23 @@ def person_of_sample(individual):
     return _SPIKED_SAMPLE_RE.sub("", str(individual))
 
 
+# The summary build_per_source_parquets_with_homopolymer_handoff_fix.py writes next to each per-source parquet it builds.
+HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX = ".homopolymer_handoff_fix.json"
+
+
+def built_with_homopolymer_handoff_fix(parquet_path):
+    """True when the per-source parquet ``parquet_path`` (after resolving symlinks) was built by
+    build_per_source_parquets_with_homopolymer_handoff_fix.py: its ``HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX`` summary is
+    next to it, or its record of sources names the fix (a folder copied without the summaries keeps only the record)."""
+    real_path = os.path.realpath(parquet_path)
+    if os.path.exists(real_path + HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX):
+        return True
+    if not os.path.exists(_sources_record_path(real_path)):
+        return False
+    with open(_sources_record_path(real_path)) as f:
+        return "homopolymer_handoff_fix" in json.load(f)
+
+
 def holds_spiked_samples(data_dir):
     """True when ``data_dir/real_quick/`` holds spiked samples' parquets, i.e. it was built by
     ``simulated_expansions/add_to_training_tables.py`` from links to another data folder's per-source parquets, which
@@ -1445,8 +1645,11 @@ BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION = {"variant_loci": "parquet", "all_
 
 
 def assemble_branch(data_dir, branch, subdir, training_population="variant_loci",
-                    drop_truth_contradicted_by_short_reads=True):
+                    drop_truth_contradicted_by_short_reads=True, accepted_judging_rules=()):
     """Assembles one branch's per-combo parquets, labels + filters, writes data/<population subdir>/<branch>.
+
+    ``accepted_judging_rules``: earlier truth-check judging rules whose marks are accepted
+    (``assert_parquets_were_checked_against_short_reads``).
 
     With ``drop_truth_contradicted_by_short_reads`` (the default), the rows whose truth genotype the person's own short
     reads contradict are left out (``label_and_filter``), and every part must have been marked by
@@ -1470,24 +1673,25 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
         return
     _assert_parts_share_feature_contract(parts)
     if drop_truth_contradicted_by_short_reads:
-        assert_parquets_were_checked_against_short_reads(parts)
+        assert_parquets_were_checked_against_short_reads(parts, accepted_judging_rules)
     if training_population == "all_loci":
         without_all_loci_columns = [p for p in parts if lacks_all_loci_columns(p, keep_hom_ref_loci=True)]
         if without_all_loci_columns:
             raise RuntimeError("%d per-source parquet(s) were built without hom-ref loci, so the all-loci "
                                "population cannot be assembled; rebuild with --keep-hom-ref-loci: %s"
                                % (len(without_all_loci_columns), ", ".join(without_all_loci_columns[:5])))
+    import pyarrow.parquet as pq
     cap_rows = (_cap_all_loci_rows_per_genotyping_regime if training_population == "all_loci"
                 else _cap_rows_per_genotyping_regime)
     kept_parts, drops, n0 = [], {}, 0
     for part in parts:
-        part_df = pd.read_parquet(part)
-        if training_population == "variant_loci":
-            part_df = variant_locus_rows(part_df)
-        # Both branches are carved from the same optimized-streaming run by genotyping_branch:
-        # quick = fast-path QuickGenotype rows; full = full-genotyper fallback rows (the deploy-matched
-        # subpopulation the full experts are served).
-        part_df = part_df[part_df["genotyping_branch"] == ("quick" if branch == "quick" else "full")].reset_index(drop=True)
+        # Push branch (and variant_locus for variant_loci recipe) down into PyArrow so only needed
+        # rows are decoded into pandas (huge win for full branch, ~5% of rows per parquet).
+        schema_names = set(pq.ParquetFile(part).schema_arrow.names)
+        row_filters = [("genotyping_branch", "=", branch)]
+        if training_population == "variant_loci" and "variant_locus" in schema_names:
+            row_filters.append(("variant_locus", "=", True))
+        part_df = pd.read_parquet(part, filters=row_filters).reset_index(drop=True)
         n0 += len(part_df)
         part_df, part_drops = label_and_filter(
             part_df, drop_truth_contradicted_by_short_reads=drop_truth_contradicted_by_short_reads)
@@ -1518,14 +1722,24 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
     print("  wrote %d rows -> %s" % (len(df), out_path))
 
 
-def _link_promoted_heldout_samples(data_dir, force, keep_hom_ref_loci=False):
+def heldout_data_dir_of(data_dir):
+    """Returns the held-out data folder (``heldout.py``'s ``--data-dir``) that ``data_dir``'s promoted-sample links
+    point into (``<it>/real_43/<sample>.parquet``), or ``data_eval_43`` when ``data_dir`` has no such link yet."""
+    for sample in PROMOTED_HELDOUT_SAMPLES:
+        link = os.path.join(data_dir, SOURCE_SUBDIR, "%s.parquet" % sample)
+        if os.path.islink(link):
+            return os.path.dirname(os.path.dirname(os.path.realpath(link)))
+    return os.path.join(HERE, "data_eval_43")
+
+
+def _link_promoted_heldout_samples(data_dir, heldout_data_dir, force, keep_hom_ref_loci=False):
     """Syncs the training subdir's promoted-sample symlinks to ``PROMOTED_HELDOUT_SAMPLES``.
 
-    Builds each promoted sample's parquet via ``heldout.build_sample`` under ``data_eval_43/real_43/``
+    Builds each promoted sample's parquet via ``heldout.build_sample`` under ``<heldout_data_dir>/real_43/``
     if it isn't already there (same schema as a per-combo training parquet), then symlinks it into the
     training subdir instead of re-downloading; ``assemble_branch`` picks it up via its ``*.parquet``
-    glob. Imports ``heldout`` lazily here (not at module level) since ``heldout`` itself imports
-    ``dataset``. ``force`` and ``keep_hom_ref_loci`` are threaded through from ``main()`` so ``--force``
+    glob. A link to any other file (eg. into another held-out folder) is replaced. Imports ``heldout``
+    lazily here (not at module level) since ``heldout`` itself imports ``dataset``. ``force`` and ``keep_hom_ref_loci`` are threaded through from ``main()`` so ``--force``
     also rebuilds promoted-sample parquets instead of silently reusing stale ones, and
     ``--keep-hom-ref-loci`` reaches these 50 of the 54 training sources too.
 
@@ -1536,14 +1750,25 @@ def _link_promoted_heldout_samples(data_dir, force, keep_hom_ref_loci=False):
     filesystem). Only symlinks are removed -- the real per-combo parquets are never touched.
     """
     import heldout
+    sync_promoted_sample_links(data_dir, {
+        sample: heldout.build_sample(sample, heldout_data_dir, force=force, keep_hom_ref_loci=keep_hom_ref_loci)
+        for sample in PROMOTED_HELDOUT_SAMPLES})
+
+
+def sync_promoted_sample_links(data_dir, parquet_by_sample):
+    """Symlinks each promoted sample's parquet (``parquet_by_sample``) into ``data_dir``'s training subdir.
+
+    A link to any other file is replaced, and links of samples not in ``PROMOTED_HELDOUT_SAMPLES`` are removed
+    (see ``_link_promoted_heldout_samples``). Only symlinks are touched.
+    """
     subdir = os.path.join(data_dir, SOURCE_SUBDIR)
-    for sample in PROMOTED_HELDOUT_SAMPLES:
-        src = heldout.build_sample(sample, os.path.join(HERE, "data_eval_43"), force=force,
-                                   keep_hom_ref_loci=keep_hom_ref_loci)
+    for sample, src in parquet_by_sample.items():
         dst = os.path.join(subdir, "%s.parquet" % sample)
-        if not os.path.exists(dst):
+        if os.path.islink(dst) and os.path.realpath(dst) != os.path.realpath(src):
+            os.remove(dst)
+        if not os.path.lexists(dst):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.symlink(src, dst)
+            os.symlink(os.path.abspath(src), dst)  # absolute, as a relative target would resolve from subdir
     orphaned = [p for p in sorted(glob.glob(os.path.join(subdir, "*.parquet")))
                 if os.path.islink(p)
                 and os.path.splitext(os.path.basename(p))[0] not in PROMOTED_HELDOUT_SAMPLES]
@@ -1564,7 +1789,7 @@ def _upstream_source_files(data_dir):
       branch parquet older than its own direct input, which no JSON/TSV mtime reflects.
     - the raw EH JSON shards, truth-genotypes TSVs and high-confidence BEDs for the training combos (under
       ``data_dir/<SOURCE_SUBDIR>/_downloads``) and for the promoted held-out samples (under
-      ``data_eval_43/real_43/_downloads/<sample>``). Only the promoted samples' download dirs are
+      ``<heldout_data_dir_of(data_dir)>/real_43/_downloads/<sample>``). Only the promoted samples' download dirs are
       scanned there -- the other held-out samples never feed the training pool, so a newer download
       of one of them must not flag the pool as stale.
     """
@@ -1573,8 +1798,9 @@ def _upstream_source_files(data_dir):
     files += glob.glob(os.path.join(combo_dl, "**", "*.json.gz"), recursive=True)
     files += glob.glob(os.path.join(combo_dl, "**", "*.tandem_repeat_genotypes.tsv.gz"), recursive=True)
     files += glob.glob(os.path.join(combo_dl, "**", "*.dip.bed.gz"), recursive=True)
+    heldout_downloads = os.path.join(heldout_data_dir_of(data_dir), "real_43", "_downloads")
     for sample in PROMOTED_HELDOUT_SAMPLES:
-        sample_dl = os.path.join(HERE, "data_eval_43", "real_43", "_downloads", sample)
+        sample_dl = os.path.join(heldout_downloads, sample)
         files += glob.glob(os.path.join(sample_dl, "*.json.gz"))
         files += glob.glob(os.path.join(sample_dl, "*.tandem_repeat_genotypes.tsv.gz"))
         files += glob.glob(os.path.join(sample_dl, "*.dip.bed.gz"))
@@ -1586,9 +1812,14 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
 
     No ``--force``: a plain run rebuilds every per-source parquet whose sources changed or that is off-contract
     (``_parquet_reusable``) and always re-assembles, while ``--force`` would rebuild (and re-download) them all.
-    The command passes ``--keep-hom-ref-loci`` for the all-loci population, and for today's once the per-source
-    parquets keep the hom-ref loci: a rebuild without it would replace them with variant-only parquets. A folder that
-    holds spiked samples (``holds_spiked_samples``) is rebuilt by ``simulated_expansions/add_to_training_tables.py``.
+    The commands pass ``--keep-hom-ref-loci`` for the all-loci population, and for today's once the per-source
+    parquets keep the hom-ref loci: a rebuild without it would replace them with variant-only parquets. A rebuilt
+    per-source parquet has to be marked again before the assembly, so the build, marking and assembly are separate
+    commands (``_build_mark_and_assemble_commands``). A folder that holds spiked samples (``holds_spiked_samples``) is
+    rebuilt by ``simulated_expansions/add_to_training_tables.py``, and one whose per-source parquets were built with the
+    homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) by
+    ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (a ``dataset.py`` run would replace them with plain
+    e90307c tables).
     """
     population = {s: p for p, s in BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.items()}[parquet_subdir]
     if holds_spiked_samples(data_dir):
@@ -1598,13 +1829,39 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
         if population != "variant_loci":
             command += " --training-population %s" % population
         return "`%s`" % command
-    command = "python3 dataset.py --data-dir %s" % data_dir
-    if population != "variant_loci" or any(
-            parquet_keeps_hom_ref_loci(p) for p in glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet"))):
-        command += " --keep-hom-ref-loci"
-    if population != "variant_loci":
-        command += " --training-population %s" % population
-    return "`%s`" % command
+    if any(built_with_homopolymer_handoff_fix(p) for p in glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet"))):
+        return ("`python3 build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly --out-data-dir %s "
+                "--out-heldout-data-dir <its held-out folder> <the --current-*/--old-* folders it was built from>` "
+                "(after rebuilding the per-source parquets it reads), then check_truth_genotypes_against_short_reads.py "
+                "(its jobs, then --mark) on both output folders, then the same command without --skip-assembly, as in "
+                "README.md's Building the training tables" % data_dir)
+    return _build_mark_and_assemble_commands(
+        data_dir, population != "variant_loci" or any(
+            parquet_keeps_hom_ref_loci(p) for p in glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet"))),
+        [population])
+
+
+def _build_mark_and_assemble_commands(data_dir, keep_hom_ref_loci, training_populations):
+    """Returns the commands, each in backquotes, that rebuild ``data_dir``'s per-source parquets (``--build-only``),
+    mark them (``check_truth_genotypes_against_short_reads_command``) and assemble its ``training_populations``.
+
+    The marking sits between the two because a rebuilt per-source parquet loses its short-read truth marks and the
+    assembly refuses unmarked parquets (``assert_parquets_were_checked_against_short_reads``).
+    """
+    options = "--data-dir %s%s" % (data_dir, " --keep-hom-ref-loci" if keep_hom_ref_loci else "")
+    populations = ("" if list(training_populations) in ([], ["variant_loci"])
+                   else "".join(" --training-population %s" % p for p in training_populations))
+    return ("`python3 dataset.py --build-only %s`, then `%s` (after its measuring jobs: the same without --mark), "
+            "then `python3 dataset.py %s%s`"
+            % (options,
+               check_truth_genotypes_against_short_reads_command(data_dir, heldout_data_dir_of(data_dir)), options,
+               populations))
+
+
+def check_truth_genotypes_against_short_reads_command(data_dir, heldout_data_dir):
+    """Returns the command that marks the per-source parquets of ``data_dir`` and ``heldout_data_dir``."""
+    return ("python3 check_truth_genotypes_against_short_reads.py --mark --data-dir %s --heldout-data-dir %s"
+            % (data_dir, heldout_data_dir))
 
 
 def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_subdir="parquet"):
@@ -1651,6 +1908,9 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.path.join(HERE, "data"))
+    parser.add_argument("--heldout-data-dir",
+                        help="heldout.py's --data-dir, where the promoted samples' parquets are built and linked from "
+                             "(default: the folder --data-dir's promoted-sample links point into, else data_eval_43)")
     parser.add_argument("--force", action="store_true", help="rebuild even if parquets exist")
     parser.add_argument("--keep-hom-ref-loci", action="store_true",
                         help="also keep a sample of the loci where the truth equals the reference, with the "
@@ -1683,7 +1943,8 @@ def main():
     for sample, cov_label, sample_label in COMBOS:
         build_combo(SOURCE_SUBDIR, sample, cov_label, sample_label, args.data_dir, args.force,
                     keep_hom_ref_loci=args.keep_hom_ref_loci)
-    _link_promoted_heldout_samples(args.data_dir, args.force, keep_hom_ref_loci=args.keep_hom_ref_loci)
+    _link_promoted_heldout_samples(args.data_dir, args.heldout_data_dir or heldout_data_dir_of(args.data_dir),
+                                   args.force, keep_hom_ref_loci=args.keep_hom_ref_loci)
     if args.build_only:
         return
     for training_population in args.training_population or ["variant_loci"]:

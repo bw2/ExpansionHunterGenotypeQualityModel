@@ -17,8 +17,7 @@ The allele call ``eh`` always comes from the JSON ``Genotype`` field, never from
 any precomputed TSV column. A no-call locus still emits rows (``eh`` None) so the
 accuracy-by-size report can count the uncalled truth alleles as "No Call"; those
 rows are dropped before training. Only the columns the deployable model and its
-report actually consume are emitted (the audit/debug columns from earlier
-iterations are intentionally dropped). Pure functions, no global state, no randomness.
+report actually consume are emitted. Pure functions, no global state, no randomness.
 """
 
 import gzip
@@ -145,18 +144,15 @@ def parse_reference_region(s):
 def naive_spanning_mode(spanning):
     """``(size, n_reads)`` with the most spanning reads at the locus, or ``(None, 0)`` without spanning reads.
 
-    Sizes seen in only 1 read are dropped first when any size has 2 or more; ties go to the first listed size.
-    The same definition as ``original/eh_json_features.py`` (``_trim_singletons`` then ``_densest``), stored for
-    later experiments, not a model input.
+    Ties go to the first listed size. Feeds the ``eh_minus_spanning_mode_naive`` and
+    ``spanning_mode_naive_support`` model features (see ``features.QUICK_FEATURES``).
     """
-    multi_read_sizes = [(size, n) for size, n in spanning if n >= 2]
-    candidates = multi_read_sizes or spanning
-    return max(candidates, key=lambda size_and_n: size_and_n[1]) if candidates else (None, 0)
+    return max(spanning, key=lambda size_and_n: size_and_n[1], default=(None, 0))
 
 
 def other_allele_call(genotype, rank):
     """The other allele's call for allele ``rank``: the other copy of a two-allele call, the nearest-sized other
-    allele when there are more than 2, and None for a one-allele call (``original/eh_json_features._sister_eh``)."""
+    allele when there are more than 2, and None for a one-allele call."""
     if len(genotype) <= 1:
         return None
     if len(genotype) == 2:
@@ -186,16 +182,25 @@ def _aqm_for_allele(aqm_alleles, aqm_by_number, rank, eh):
     return aqm or {}
 
 
-# A no-call locus is emitted as this many rows (ranks 0..N-1). The truth catalog always carries two
-# alleles per locus (Short/Long), so two no-call rows join one-to-one with the two truth alleles.
+# A no-call locus is emitted as this many rows (ranks 0..N-1) unless the locus record's ``AlleleCount`` says
+# otherwise. The truth catalog always carries two alleles per locus (Short/Long), so two no-call rows join
+# one-to-one with the two truth alleles.
 NO_CALL_RANKS = 2
 
 
 def _no_call_rows(locus_result, sample_id, branch, motif_size, reference_repeat_purity,
                   ref_size_bp, num_ref):
-    """Yields ``NO_CALL_RANKS`` no-call rows for one uncalled variant (eh + read fields None)."""
-    for rank in range(NO_CALL_RANKS):
+    """Yields one no-call row (eh + read fields None) per expected allele of one uncalled variant.
+
+    The expected allele count is the locus record's ``AlleleCount`` (1 at a hemizygous locus, such as chrX
+    in a male, where a call would also have one allele), else ``NO_CALL_RANKS``.
+    """
+    for rank in range(locus_result.get("AlleleCount", NO_CALL_RANKS)):
         yield {
+            # A no-call has no genotype and so no per-allele quality metrics. These rows exist only
+            # for the report's truth join and are dropped from training by `missing_eh_or_true`
+            # before the has_own_quality_metrics filter is ever consulted.
+            "has_own_quality_metrics": False,
             "locus_id": locus_result.get("LocusId"),
             "sample_id": sample_id,
             "allele_rank": rank,
@@ -205,10 +210,6 @@ def _no_call_rows(locus_result, sample_id, branch, motif_size, reference_repeat_
             "num_repeats_in_reference": num_ref,
             "eh": None,
             "eh_minus_ref": None,
-            # A no-call has no genotype and so no per-allele quality metrics. These rows exist only
-            # for the report's truth join and are dropped from training by `missing_eh_or_true`
-            # before the has_own_quality_metrics filter is ever consulted.
-            "has_own_quality_metrics": False,
             "n_alleles": None,
             "n_distinct_alleles": None,
             "ci_start": None,
@@ -230,21 +231,21 @@ def _no_call_rows(locus_result, sample_id, branch, motif_size, reference_repeat_
             "mean_deleted_bases": None,
             "read_repeat_purity": None,
             "genotyping_branch": branch,
-            "left_flank_norm_depth": None,
-            "right_flank_norm_depth": None,
-            "inrepeat_total": None,
             "eh_minus_spanning_mode_naive": None,
             "spanning_mode_naive_support": None,
             "het_gap": None,
+            "left_flank_norm_depth": None,
+            "right_flank_norm_depth": None,
+            "inrepeat_total": None,
         }
 
 
 def extract_variant_rows(variant, locus_result, sample_id):
     """Yields one row dict per allele of a single EH variant.
 
-    A no-call (``Genotype`` == ``"./."`` / empty) still yields ``NO_CALL_RANKS`` rows with ``eh`` (and
-    every read/allele-specific field) set to None -- only the catalog fields (motif, reference size,
-    repeat purity) are populated. The truth join then attaches ``true`` per ``(locus_id, allele_rank)``
+    A no-call (``Genotype`` == ``"./."`` / empty) still yields one row per expected allele (``_no_call_rows``)
+    with ``eh`` (and every read/allele-specific field) set to None -- only the catalog fields (motif, reference
+    size, repeat purity) are populated. The truth join then attaches ``true`` per ``(locus_id, allele_rank)``
     so the accuracy-by-size report can count these as "No Call" (a truth allele EH left uncalled). They
     carry ``eh=None`` on purpose, so ``dataset.label_and_filter`` drops them (``missing_eh_or_true``)
     before training -- they exist only for the report side, never the model fit.
@@ -328,7 +329,7 @@ def extract_variant_rows(variant, locus_result, sample_id):
             "mean_deleted_bases": aqm.get("MeanDeletedBasesWithinRepeats"),
             "read_repeat_purity": aqm.get("ReadRepeatPurity"),
             "genotyping_branch": branch,
-            # Stored for later experiments, not model inputs.
+            # Model features (see features.QUICK_FEATURES).
             "eh_minus_spanning_mode_naive": (eh - spanning_mode_size) if spanning_mode_size is not None else None,
             "spanning_mode_naive_support": spanning_mode_support,
             "het_gap": (eh - other_eh) if other_eh is not None else None,
@@ -346,13 +347,15 @@ def extract_variant_rows(variant, locus_result, sample_id):
         yield row
 
 
-def extract_rows(eh_json, sample_id=None):
+def extract_rows(eh_json, sample_id=None, locus_filter=None):
     """Yields per-allele row dicts for every variant in an EH JSON path or parsed dict.
 
     Args:
         eh_json: Path to a ``.json`` / ``.json.gz`` file, or an already-parsed dict.
         sample_id: Overrides the JSON ``SampleParameters.SampleId`` (used to stamp the
             sample+coverage key from the GCS path).
+        locus_filter: Optional ``predicate(locus_result) -> bool``; when supplied, loci for which
+            it returns False skip variant/count/CI parsing entirely.
 
     Yields:
         Per-allele row dicts (see ``extract_variant_rows``).
@@ -366,10 +369,14 @@ def extract_rows(eh_json, sample_id=None):
         sid = sample_id or _sample_id_in_file(eh_json)
         with _open_binary(eh_json) as f:
             for _, locus_result in ijson.kvitems(f, "LocusResults", use_float=True):
+                if locus_filter is not None and not locus_filter(locus_result):
+                    continue
                 for variant in (locus_result.get("Variants") or {}).values():
                     yield from extract_variant_rows(variant, locus_result, sid)
         return
     sid = sample_id or (eh_json.get("SampleParameters") or {}).get("SampleId")
     for locus_result in eh_json.get("LocusResults", {}).values():
+        if locus_filter is not None and not locus_filter(locus_result):
+            continue
         for variant in (locus_result.get("Variants") or {}).values():
             yield from extract_variant_rows(variant, locus_result, sid)

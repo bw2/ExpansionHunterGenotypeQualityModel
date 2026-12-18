@@ -2,7 +2,7 @@
 Batch, one job per source next to its ExpansionHunter JSON, then downloads them to where the local builders keep them.
 
 Built locally one source at a time (``dataset.py`` and ``heldout.py --build-only``), the 135 sources take about a day
-and ~95 GB of downloads on this RAM-limited machine. Each job here runs the same code on one source
+and ~95 GB of downloads. Each job here runs the same code on one source
 (``dataset.write_per_source_parquet``, shipped into the job with the modules it imports) and writes the source's
 parquet and the record of the cloud versions it was built from (``<name>.parquet.sources.json``) to --output-dir.
 Every parquet keeps a sample of the loci where the truth equals the reference (``keep_hom_ref_loci``), so it serves
@@ -10,15 +10,22 @@ both training populations: today's recipe keeps only its variant-locus rows (``d
 
 ``--download`` then copies each parquet and its record to the path the local builders write: ``data/real_quick/`` for
 the 4 training combos (``dataset.build_combo``), ``data_eval_43/real_43/`` for the 50 promoted and 81 held-out samples
-(``heldout.build_sample``). There ``dataset.py --keep-hom-ref-loci`` and ``heldout.py --build-only --keep-hom-ref-loci``
-reuse them without extracting again, because ``dataset._parquet_reusable`` accepts a parquet whose record matches the
-current cloud versions of its sources and whose EH build still counts as current against ExpansionHunter-bw2 HEAD. The
+(``heldout.build_sample``). There ``dataset.py --keep-hom-ref-loci`` and
+``heldout.py --data-dir data_eval_43 --build-only --keep-hom-ref-loci`` reuse them without extracting again, because
+``dataset._parquet_reusable`` accepts a parquet whose record matches the current cloud versions of its sources and whose EH build still counts as current against ExpansionHunter-bw2 HEAD. The
 cloud versions are read here, before the jobs read the files, so a source that changes after that is rebuilt locally
-rather than trusted. A downloaded parquet replaces the local one, so it has to be marked again by
-``check_truth_genotypes_against_short_reads.py --mark`` before ``dataset.py`` assembles the training tables.
+rather than trusted. A built source whose record names other cloud versions than the current ones (eg. one built
+before a new truth release) is not downloaded. A downloaded parquet replaces the local one, so it has to be marked again by
+``check_truth_genotypes_against_short_reads.py --mark`` before ``dataset.py`` assembles the training tables. When the
+downloaded parquets' EH build no longer counts as current (as for the e90307c run of ``dataset.EH_RESULTS_ROOT``), the
+local builders refuse them, and ``--download`` points instead to the two-run homopolymer hand-off workflow of README.md's
+Building the training tables.
 
 Outputs already in --output-dir are not built again (step_pipeline skips a job whose outputs exist). After a change to
-the extraction code, pass ``--force-build-step`` to rebuild them.
+the extraction code, pass ``--force-build-step`` to rebuild them. The output paths name only the EH run and the source,
+so before launching, the record of every built source is compared with the current cloud versions of its inputs, and
+the launch is refused while a source built from other versions (eg. an earlier truth release) would be skipped; rebuild
+such sources with ``-s <name> --force-build-step``.
 
 Usage:
     python3 build_per_source_parquets_on_hail_batch.py --dry-run
@@ -35,10 +42,9 @@ example, today's extraction of the EH b1fbc23 run, for the homopolymer hand-off 
         --eh-results-root gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1
     python3 build_per_source_parquets_on_hail_batch.py --download \\
         --eh-results-root gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1 \\
-        --data-dir data.eh_b1fbc23_jsons_extracted_with_todays_code \\
-        --heldout-data-dir data_eval_43.eh_b1fbc23_jsons_extracted_with_todays_code
+        --data-dir data.eh_b1fbc23_jsons_extracted_with_new_truth \\
+        --heldout-data-dir data_eval_43.eh_b1fbc23_jsons_extracted_with_new_truth
 
-Coding rules: no type hints, Google docstrings, ``print()``.
 """
 
 import concurrent.futures
@@ -60,10 +66,11 @@ SCRIPT_NAME = os.path.basename(os.path.abspath(__file__))
 
 # The modules a job imports: this script, dataset.py and what dataset.py imports.
 CODE_FILES_SHIPPED_INTO_EACH_JOB = (SCRIPT_NAME, "dataset.py", "eh_json.py", "features.py")
-# The packages those modules import. Each job installs the versions installed here, so a parquet built in a job is the
-# same as one built on this machine (pandas 3, for example, would store the string columns differently).
+# The packages those modules import. Each job installs the versions installed where the batch is launched, so a parquet
+# built in a job is serialized the same way as one built locally (pandas 3, for example, would store the string columns
+# differently).
 PACKAGES_THE_EXTRACTION_IMPORTS = ("numpy", "pandas", "pyarrow", "ijson")
-# The same Python as this machine's python3 (3.11.13).
+# Python 3.11.13.
 PYTHON_IMAGE = "python:3.11.13-slim@sha256:9bffe4353b925a1656688797ebc68f9c525e79b1d377a764d232182a519eeec4"
 # The first argument that makes this script build one source inside a job instead of launching the batch.
 BUILD_ONE_SOURCE_IN_JOB_ARG = "--build-one-source-in-job"
@@ -178,49 +185,97 @@ def upload_code_bundle(output_dir, dry_run):
     return cloud_path
 
 
-def download_built_parquets(sources, output_dir, staging_dir):
-    """Copies each source's parquet and record from ``output_dir`` to its ``local_parquet_path``, replacing what is there.
+def built_records_and_stale_sources(sources, cloud_versions_by_name, output_dir, staging_dir):
+    """Downloads into ``staging_dir`` the record of each source whose parquet and record are in ``output_dir``.
 
-    Every built source is copied, even one whose local record equals the built one: the record names only the inputs
-    and their EH build, so a variant-only parquet built locally from the same inputs, or an earlier build of the same
-    job, has the same record. The files are downloaded into ``staging_dir`` first and then moved into place, the
-    parquet before its record, so an interrupted download never pairs a new record with an old parquet.
     ``staging_dir`` is emptied first: ``dataset._download`` skips a file that is already there, which would keep a file
-    left by an interrupted earlier download. A source with no built parquet yet is reported and skipped.
+    left by an interrupted earlier download. The output paths name only the EH run and the source, not the truth
+    inputs, so a source built before a new truth release has the same paths as a current one; comparing its record's
+    cloud versions with the current ones tells them apart.
 
     Returns:
-        The number of sources copied.
+        ``(records, stale)``: ``records`` maps the name of each built source to its downloaded record, and ``stale``
+        lists the names of the built sources whose record names other cloud versions of their inputs than
+        ``cloud_versions_by_name``.
     """
     for leftover in glob.glob(os.path.join(staging_dir, "*")):
         os.remove(leftover)
     built = _names_in_cloud_folder(output_dir)
-    missing = [s["name"] for s in sources
-               if s["name"] + ".parquet" not in built or s["name"] + ".parquet.sources.json" not in built]
+    names = [s["name"] for s in sources
+             if s["name"] + ".parquet" in built and s["name"] + ".parquet.sources.json" in built]
+    records = dict(zip(names, dataset._download(
+        ["%s/%s.parquet.sources.json" % (output_dir, name) for name in names], staging_dir)))
+    stale = []
+    for name, record in records.items():
+        with open(record) as f:
+            if json.load(f).get("cloud_versions") != cloud_versions_by_name[name]:
+                stale.append(name)
+    return records, stale
+
+
+def download_built_parquets(sources, cloud_versions_by_name, output_dir, staging_dir):
+    """Copies each source's parquet and record from ``output_dir`` to its ``local_parquet_path``, replacing what is there.
+
+    Every built source whose record names the current cloud versions of its inputs (``cloud_versions_by_name``) is
+    copied, even one whose local record equals the built one: the record names only the inputs and their EH build, so
+    a variant-only parquet built locally from the same inputs, or an earlier build of the same job, has the same record.
+    The files are downloaded into ``staging_dir`` first (see ``built_records_and_stale_sources``) and then moved into
+    place, the parquet before its record, so an interrupted download never pairs a new record with an old parquet. A
+    source with no built parquet yet, or one built from other versions of its inputs, is reported and skipped.
+
+    Returns:
+        The number of sources copied.
+    """
+    records, stale = built_records_and_stale_sources(sources, cloud_versions_by_name, output_dir, staging_dir)
+    missing = [s["name"] for s in sources if s["name"] not in records]
     if missing:
         print("not built yet, skipped: %s" % ", ".join(missing))
-    ready = [s for s in sources if s["name"] not in missing]
-    records = dataset._download(["%s/%s.parquet.sources.json" % (output_dir, s["name"]) for s in ready], staging_dir)
+    if stale:
+        print("built from other cloud versions of their inputs than the current ones (rebuild them with -s <name> "
+              "--force-build-step), skipped: %s" % ", ".join(stale))
+    ready = [s for s in sources if s["name"] in records and s["name"] not in stale]
     parquets = dataset._download(["%s/%s.parquet" % (output_dir, s["name"]) for s in ready], staging_dir)
-    for source, record, parquet in zip(ready, records, parquets):
+    for source, parquet in zip(ready, parquets):
         os.makedirs(os.path.dirname(source["local_parquet_path"]), exist_ok=True)
         os.replace(parquet, source["local_parquet_path"])
-        os.replace(record, dataset._sources_record_path(source["local_parquet_path"]))
+        os.replace(records[source["name"]], dataset._sources_record_path(source["local_parquet_path"]))
     print("downloaded %d built source(s)" % len(ready))
     return len(ready)
 
 
+def eh_builds_not_current(sources):
+    """Returns the EH builds named in the local records of ``sources`` that no longer count as current against
+    ExpansionHunter-bw2 HEAD (``dataset._eh_build_is_current``); none when that checkout is absent, as
+    ``dataset._parquet_reusable`` then skips the check."""
+    head = dataset._bw2_head_sha()
+    if head is None:
+        return []
+    builds = set()
+    for source in sources:
+        record_path = dataset._sources_record_path(source["local_parquet_path"])
+        if os.path.exists(record_path):
+            with open(record_path) as f:
+                builds.update(json.load(f).get("eh_build_by_json", {}).values())
+    return sorted(build for build in builds if not dataset._eh_build_is_current(build, head))
+
+
 def _names_in_cloud_folder(folder):
-    """Returns the base names of the files directly in a cloud folder."""
+    """Returns the base names of the files directly in a cloud folder; none when the folder holds nothing yet."""
     import hailtop.fs as hfs  # local: only the launcher needs it
-    return {os.path.basename(entry.path.rstrip("/")) for entry in hfs.ls(folder)}
+    try:
+        return {os.path.basename(entry.path.rstrip("/")) for entry in hfs.ls(folder)}
+    except FileNotFoundError:  # hfs.ls raises it for a prefix with no objects, eg. a new --output-dir
+        return set()
 
 
 def add_build_step(bp, source, remote_sources, cloud_versions, code_bundle_cloud_path, args):
     """Adds the job that builds one source from its ``(label, remote)`` list (``cloud_sources_and_versions``)."""
     from step_pipeline import Localize  # local: only the launcher needs it
+    # The timeout is 3x the slowest job measured: over three full runs of all 135 sources (2 CPUs, highmem), the jobs
+    # took 14-20 minutes each.
     step = bp.new_step("Build per-source parquet: %s" % source["name"], arg_suffix="build-step", step_number=1,
                        image=PYTHON_IMAGE, cpu=args.cpu, memory=args.memory, storage=args.storage,
-                       localize_by=Localize.COPY, output_dir=args.output_dir)
+                       localize_by=Localize.COPY, output_dir=args.output_dir, timeout=3600)
     local_code_bundle = step.input(code_bundle_cloud_path)
     job_sources = [(label, remote, step.input(remote).local_path) for label, remote in remote_sources]
     pins = ["%s==%s" % (package, importlib.metadata.version(package)) for package in PACKAGES_THE_EXTRACTION_IMPORTS]
@@ -272,29 +327,45 @@ def launch_or_download():
             parser.error("unknown source(s): %s" % ", ".join(unknown))
         sources = [s for s in sources if s["name"] in args.source]
 
-    if args.download:
-        download_built_parquets(sources, args.output_dir,
-                                os.path.join(args.data_dir, "_per_source_parquets_from_hail_batch"))
-        if another_run:
-            print("these parquets come from another run's JSONs, so dataset.py and heldout.py will not reuse them")
-        else:
-            print("next: python3 check_truth_genotypes_against_short_reads.py --mark (after its measuring jobs: the same "
-                  "without --mark); python3 dataset.py --keep-hom-ref-loci --training-population variant_loci "
-                  "--training-population all_loci; python3 heldout.py --build-only --keep-hom-ref-loci")
-        return
-
-    bp.set_name("build_per_source_parquets_on_hail_batch: %d source(s) -> %s" % (len(sources), args.output_dir))
-    # Only the outputs: step_pipeline cannot parse a listing that includes the code/ subfolder.
-    bp.precache_file_paths(os.path.join(args.output_dir, "*.parquet*"))
     print("reading the cloud versions of %d source(s)" % len(sources), flush=True)
     with concurrent.futures.ThreadPoolExecutor(PARALLEL_CLOUD_VERSION_READS) as pool:
         versions = list(pool.map(lambda source: cloud_sources_and_versions(source, args.eh_results_root), sources))
     unknown = [s["name"] for s, (_, cloud_versions) in zip(sources, versions) if [None, None] in cloud_versions.values()]
     if unknown:
-        sys.exit("could not read the cloud version of every input of %s; nothing submitted" % ", ".join(unknown))
+        sys.exit("could not read the cloud version of every input of %s; nothing done" % ", ".join(unknown))
+    cloud_versions_by_name = {s["name"]: cloud_versions for s, (_, cloud_versions) in zip(sources, versions)}
+    staging_dir = os.path.join(args.data_dir, "_per_source_parquets_from_hail_batch")
+
+    if args.download:
+        download_built_parquets(sources, cloud_versions_by_name, args.output_dir, staging_dir)
+        stale_builds = eh_builds_not_current(sources)
+        if another_run:
+            print("these parquets come from another run's JSONs, so dataset.py and heldout.py will not reuse them")
+        elif stale_builds:
+            print("these parquets' EH build (%s) no longer counts as current against ExpansionHunter-bw2 HEAD, so "
+                  "dataset.py and heldout.py will refuse them; build the training tables with the two-run homopolymer "
+                  "hand-off workflow in README.md's Building the training tables instead" % ", ".join(stale_builds))
+        else:
+            dirs = "--data-dir %s --heldout-data-dir %s" % (shlex.quote(args.data_dir),
+                                                             shlex.quote(args.heldout_data_dir))
+            print("next: python3 check_truth_genotypes_against_short_reads.py %s --mark (after its measuring jobs: the "
+                  "same without --mark); python3 dataset.py %s --keep-hom-ref-loci --training-population variant_loci "
+                  "--training-population all_loci; python3 heldout.py --data-dir %s --build-only --keep-hom-ref-loci"
+                  % (dirs, dirs, shlex.quote(args.heldout_data_dir)))
+        return
+
+    bp.set_name("build_per_source_parquets_on_hail_batch: %d source(s) -> %s" % (len(sources), args.output_dir))
+    # Only the outputs: step_pipeline cannot parse a listing that includes the code/ subfolder.
+    bp.precache_file_paths(os.path.join(args.output_dir, "*.parquet*"))
+    stale = built_records_and_stale_sources(sources, cloud_versions_by_name, args.output_dir, staging_dir)[1]
     code_bundle_cloud_path = upload_code_bundle(args.output_dir, args.dry_run)
     for source, (remote_sources, cloud_versions) in zip(sources, versions):
         add_build_step(bp, source, remote_sources, cloud_versions, code_bundle_cloud_path, args)
+    args = bp.parse_known_args()  # again, now that the steps have added their --force-* options
+    if stale and not (args.force or args.force_build_step or args.force_step1):
+        sys.exit("%s were built from other cloud versions of their inputs than the current ones (eg. an earlier truth "
+                 "release), and step_pipeline would skip them as already built; rebuild them with -s <name> "
+                 "--force-build-step; nothing submitted" % ", ".join(stale))
     bp.run()
 
 

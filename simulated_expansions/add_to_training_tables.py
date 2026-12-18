@@ -55,6 +55,10 @@ def main():
                         help="a folder of spiked samples' per-source parquets (spike_in_expansions.py tables), such as "
                              "make_spiked_samples.sh's work_spiked_samples/tables; repeatable")
     parser.add_argument("--out-data-dir", required=True)
+    parser.add_argument("--accept-judging-rule", action="append", default=[],
+                        help="also accept per-source parquets marked with this earlier truth-check judging rule "
+                             "fingerprint (check_truth_genotypes_against_short_reads.judging_rule_fingerprint), to train "
+                             "on the same truth labels as a model assembled before the rule changed; repeatable")
     parser.add_argument("--training-population", choices=sorted(dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION),
                         action="append",
                         help="which branch parquets to assemble, as for dataset.py: variant_loci and/or all_loci "
@@ -65,7 +69,8 @@ def main():
     print("linked %d base and %d spiked per-source parquets into %s" % (n_base, n_spiked, args.out_data_dir))
     for population in args.training_population or ["variant_loci"]:
         for branch in ("quick", "full"):
-            dataset.assemble_branch(args.out_data_dir, branch, dataset.SOURCE_SUBDIR, training_population=population)
+            dataset.assemble_branch(args.out_data_dir, branch, dataset.SOURCE_SUBDIR, training_population=population,
+                                    accepted_judging_rules=args.accept_judging_rule)
 
 
 if __name__ == "__main__":
