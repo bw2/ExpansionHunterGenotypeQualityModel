@@ -3,18 +3,22 @@ held-out HPRC benchmark, printing per-regime metric deltas. Run at the end of ``
 
 Both models are applied UNCHANGED (no fitting) to the same held-out parquets -- the samples in
 ``heldout.SAMPLES``, absent from either model's training pool -- and to the same rows, via
-``heldout.run_eval`` with the per-sample allele cap the report uses (``gen_datasets.EVAL_CAP_DEFAULT``).
+``heldout.eval_models_single_pass`` with the per-sample, per-genotyping-regime allele cap the report uses
+(``gen_datasets.EVAL_CAP_DEFAULT``).
 
-Results are reported per genotyping regime AND per motif stratum (homopolymer vs non-homopolymer;
-``run_eval`` keeps them apart, and homopolymers are over half of the alleles EH scores). The verdict
-counts only gated MAE, as a per-sample paired difference with a bootstrap interval over samples; gate
-decision accuracy, 3-class direction accuracy, the median and the net-helped count are printed as
-context. The per-sample statistic and its interval are also given without
-``heldout.FASTPATH_DIAGNOSIS_SAMPLES``, which were used during model development. The evaluated
-population is variant loci only (truth differs from the reference) and one row per emitted
-quality-metric entry; the printout says so. Held-out parquets built with
-``--keep-hom-ref-loci`` also get the all-loci early-warning section (``heldout.all_loci_early_warning_multi``),
-printed after the verdict and not counted in it.
+Results are reported per genotyping regime AND per motif stratum (homopolymer vs non-homopolymer; the
+evaluation keeps them apart, and homopolymers are over half of the alleles EH scores). Every check is a
+per-sample paired difference with a bootstrap interval over samples, won or lost only when the interval
+excludes 0. The MAE verdict counts gated MAE per stratum; gate decision accuracy, 3-class direction accuracy,
+the median and the net-helped count are printed as context. The per-sample statistic and its interval are
+also given without ``heldout.FASTPATH_DIAGNOSIS_SAMPLES``, which were used during model development. The MAE
+population is variant loci only (truth differs from the reference) and one row per emitted quality-metric
+entry; the printout says so. Held-out parquets built with ``--keep-hom-ref-loci`` also get the all-loci
+checks: the quick early warning (``heldout.all_loci_early_warning_multi``: AUC of misses, recall at 1% and 5%)
+and full_spanning (``heldout.all_loci_full_spanning_multi``: NLL, AUC of errors, share of hom-ref calls equal
+to the reference with pOk < 0.5). Each row set's verdict (every held-out row, and the rows whose truth the
+short reads don't contradict) counts them with the MAE strata, and the combined verdict reports a regression
+when a row set loses any check or the clinical ship gate (``SHIP_GATE_RUNS``) fails.
 
 The "previous model" defaults to the model compiled into the local ExpansionHunter-bw2 checkout's binary
 (``dataset.EXPANSIONHUNTER_BW2_REPO``, ``~/code/ExpansionHunter-bw2``: the file ``ehunter/CMakeLists.txt`` sets
@@ -99,18 +103,10 @@ def _bootstrap_mean_interval(values):
 
 
 def _paired_statistics(prev_per_sample, new_per_sample, n_key, sum_key, samples):
-    """Returns the per-sample paired comparison of one stratum: ``prev_mean_over_samples``,
-    ``new_mean_over_samples``, ``deltas`` (new - prev, one per sample with alleles), ``interval`` (bootstrap 95% of
-    the deltas' mean) and ``winner`` ("new", "prev", "tie", or "too few samples" below ``MIN_SAMPLES_FOR_VERDICT``)."""
-    prev_maes, new_maes = _per_sample_gated_maes(prev_per_sample, new_per_sample, n_key, sum_key, samples)
-    deltas = new_maes - prev_maes
-    low, high = _bootstrap_mean_interval(deltas)
-    # A bootstrap over a handful of samples gives an interval far too narrow to mean anything
-    # (one sample gives [d, d]), so such a stratum is reported but never decides the verdict.
-    winner = ("too few samples" if len(deltas) < MIN_SAMPLES_FOR_VERDICT
-              else "new" if high < 0 else "prev" if low > 0 else "tie")
-    return {"prev_mean_over_samples": prev_maes.mean(), "new_mean_over_samples": new_maes.mean(), "deltas": deltas,
-            "interval": (low, high), "winner": winner}
+    """Returns ``_paired_metric_statistics`` of the gated MAEs (lower is better) of the ``samples`` with alleles in
+    one stratum, or None when none of them has any."""
+    return _paired_metric_statistics(*_per_sample_gated_maes(prev_per_sample, new_per_sample, n_key, sum_key, samples),
+                                     higher_is_better=False)
 
 
 def _assert_same_alleles(prev, new, where):
@@ -126,8 +122,8 @@ def paired_gated_mae_comparison(prev, new, samples):
     The statistic is the per-sample paired difference in gated MAE (new - prev) with a bootstrap 95% interval over
     samples. A stratum is won only when the interval excludes 0, and one with fewer than ``MIN_SAMPLES_FOR_VERDICT``
     samples cannot be won or lost. Every sample counts equally, however many alleles it has, so the winner follows
-    the mean of the per-sample gated MAEs (``prev_mean_over_samples`` / ``new_mean_over_samples``), which can differ
-    from the run_eval ``mae_gated`` pooled over alleles.
+    the mean of the per-sample gated MAEs (``prev_mean`` / ``new_mean``), which can differ from the run_eval
+    ``mae_gated`` pooled over alleles.
 
     Raises:
         ValueError: If a stratum's allele count or raw MAE differs between the two results, which happens only when
@@ -135,10 +131,9 @@ def paired_gated_mae_comparison(prev, new, samples):
 
     Returns:
         One dict per regime and stratum that has alleles: ``regime``, ``stratum``, ``prev`` and ``new`` (that
-        stratum's run_eval metrics), ``prev_mean_over_samples`` / ``new_mean_over_samples``, ``deltas`` (one per
-        sample), ``interval``, ``winner`` ("new", "prev", "tie" or "too few samples"), and ``prev_without_diagnosis``
-        / ``new_without_diagnosis`` / ``interval_without_diagnosis``, the same per-sample mean and paired interval
-        without ``heldout.FASTPATH_DIAGNOSIS_SAMPLES``.
+        stratum's run_eval metrics), ``_paired_statistics``' keys (among them ``prev_mean`` / ``new_mean``,
+        ``deltas``, ``interval`` and ``winner``), and ``without_diagnosis``, the same statistics without
+        ``heldout.FASTPATH_DIAGNOSIS_SAMPLES`` (None when only they have alleles in the stratum).
     """
     without_diagnosis = [s for s in samples if s not in heldout.FASTPATH_DIAGNOSIS_SAMPLES]
     rows = []
@@ -149,13 +144,11 @@ def paired_gated_mae_comparison(prev, new, samples):
             if not p.get("n"):
                 continue
             _assert_same_alleles(p, n, "%s, %s" % (rk, stratum))
-            prev_kept, new_kept = _per_sample_gated_maes(p_regime["per_sample"], n_regime["per_sample"],
-                                                         n_key, sum_key, without_diagnosis)
             rows.append({
                 "regime": rk, "stratum": stratum, "prev": p, "new": n,
                 **_paired_statistics(p_regime["per_sample"], n_regime["per_sample"], n_key, sum_key, samples),
-                "prev_without_diagnosis": prev_kept.mean(), "new_without_diagnosis": new_kept.mean(),
-                "interval_without_diagnosis": tuple(_bootstrap_mean_interval(new_kept - prev_kept))})
+                "without_diagnosis": _paired_statistics(p_regime["per_sample"], n_regime["per_sample"], n_key,
+                                                        sum_key, without_diagnosis)})
     return rows
 
 
@@ -203,6 +196,8 @@ def _paired_metric_statistics(prev_vals, new_vals, higher_is_better):
         return None
     deltas = new_vals - prev_vals
     low, high = _bootstrap_mean_interval(deltas)
+    # A bootstrap over a handful of samples gives an interval far too narrow to mean anything
+    # (one sample gives [d, d]), so such a check is reported but never decides the verdict.
     if len(deltas) < MIN_SAMPLES_FOR_VERDICT:
         winner = "too few samples"
     elif higher_is_better:
@@ -266,8 +261,11 @@ def paired_full_spanning_all_loci_comparison(fs_prev, fs_new, samples):
     return rows
 
 
-# Known-pathogenic-expansions clinical ship gate limits (see
-# report/genotype_quality_model_with_simulated_expansions_20261104/report.md).
+# Clinical ship gate limits per minicram run: (``run`` in the findings TSV, label, max_doubted,
+# min_under_too_short). Of the 30 confirmed pathogenic expansions, the new model may doubt (pTooLong >= 0.5) at most
+# max_doubted, and of their under-calls (called certainly below the pathogenic minimum, or below the validated size;
+# 18 of the 30) it must say at least min_under_too_short are too short (pTooShort >= 0.5). These are the acceptance
+# criteria for shipping a new model.
 SHIP_GATE_RUNS = (("seeking_on_minicram", "seeking", 7, 12),
                   ("optimized_streaming_on_minicram", "optimized-streaming", 6, 12))
 
@@ -283,21 +281,6 @@ def default_ship_gate_paths():
     if candidates and os.path.isdir(jsons_dir):
         return candidates[-1], jsons_dir
     return None, None
-
-
-def _score_ship_gate_rows(rows_df, compiled_model):
-    """Scores a DataFrame of clinical minicram long-allele rows with a compiled model."""
-    out = np.full((len(rows_df), M.N_CLASSES), np.nan, dtype=np.float64)
-    regimes = np.asarray(
-        features.genotyping_regime_of(rows_df["genotyping_branch"], rows_df["spanning_at_called"]), dtype=object)
-    for regime in features.GENOTYPING_REGIMES:
-        mask = regimes == regime
-        if not mask.any():
-            continue
-        comp, branch, names = compiled_model["regimes"][regime]
-        X, _ = features.build_matrix(rows_df.iloc[mask], branch, names)
-        out[mask] = M.round_like_emitted(M.predict_proba_json(comp, X))
-    return out
 
 
 def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minicram_results_dir):
@@ -333,9 +316,11 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
             continue
         df = pd.DataFrame(extracted)
         meta_df = pd.DataFrame(meta)
-        prev_proba = _score_ship_gate_rows(df, prev_compiled)
-        new_proba = _score_ship_gate_rows(df, new_compiled)
+        prev_proba = M.predict_proba_of_compiled(df, prev_compiled)
+        new_proba = M.predict_proba_of_compiled(df, new_compiled)
 
+        # ANALYSIS_OK[imputation]: nothing is imputed. A case without a measured validated_size is an under-call
+        # only when certainly short, and one without a long_call or pathogenic_min is neither.
         long_call = pd.to_numeric(meta_df["long_call"], errors="coerce")
         pathogenic_min = pd.to_numeric(meta_df["pathogenic_min"], errors="coerce")
         validated = pd.to_numeric(meta_df.get("validated_size", np.nan), errors="coerce")
@@ -373,6 +358,18 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
     return {"checks": checks, "failures": failures, "passed": not failures}
 
 
+def _verdict_sentence(wins, unit, mixed):
+    """Returns the verdict sentence for ``wins`` ({winner: number of ``unit``, e.g. "strata"}), which is ``mixed``
+    when each model wins some."""
+    judged = wins["new"] + wins["prev"] + wins["tie"]
+    return ("NEW is better in %d of %d judged %s, worse in none" % (wins["new"], judged, unit)
+            if wins["new"] and not wins["prev"]
+            else "PREVIOUS is better in %d of %d judged %s, worse in none" % (wins["prev"], judged, unit)
+            if wins["prev"] and not wins["new"]
+            else mixed if wins["new"] and wins["prev"]
+            else "NO CLEAR DIFFERENCE")
+
+
 def verdict_of(rows):
     """Returns ``(verdict sentence, {winner: number of strata})`` for ``paired_gated_mae_comparison`` rows.
 
@@ -383,14 +380,7 @@ def verdict_of(rows):
     wins = {"new": 0, "prev": 0, "tie": 0, "too few samples": 0}
     for row in rows:
         wins[row["winner"]] += 1
-    judged = wins["new"] + wins["prev"] + wins["tie"]
-    verdict = ("NEW is better in %d of %d judged strata, worse in none" % (wins["new"], judged)
-               if wins["new"] and not wins["prev"]
-               else "PREVIOUS is better in %d of %d judged strata, worse in none" % (wins["prev"], judged)
-               if wins["prev"] and not wins["new"]
-               else "MIXED: each model is better in some strata" if wins["new"] and wins["prev"]
-               else "NO CLEAR DIFFERENCE")
-    return verdict, wins
+    return _verdict_sentence(wins, "strata", "MIXED: each model is better in some strata"), wins
 
 
 def compare(new_model, prev_model, data_dir, max_alleles, ship_gate_findings=None, ship_gate_jsons_dir=None,
@@ -516,15 +506,9 @@ def _print_row_set_comparison(samples, prev, new, ew_prev, ew_new, row_set, fs_p
                 lost_labels.append(r["label"])
     wins["lost_labels"] = lost_labels
     if ew_rows or fs_rows:
-        judged = wins["new"] + wins["prev"] + wins["tie"]
-        all_verdict = ("NEW is better in %d of %d judged checks, worse in none" % (wins["new"], judged)
-                       if wins["new"] and not wins["prev"]
-                       else "PREVIOUS is better in %d of %d judged checks, worse in none" % (wins["prev"], judged)
-                       if wins["prev"] and not wins["new"]
-                       else "MIXED (lost: %s)" % ", ".join(lost_labels) if wins["new"] and wins["prev"]
-                       else "NO CLEAR DIFFERENCE")
         print("\n  ROW-SET VERDICT (MAE + all-loci): %s  (new: %d, prev: %d, tie: %d, too few: %d)"
-              % (all_verdict, wins["new"], wins["prev"], wins["tie"], wins["too few samples"]))
+              % (_verdict_sentence(wins, "checks", "MIXED (lost: %s)" % ", ".join(lost_labels)),
+                 wins["new"], wins["prev"], wins["tie"], wins["too few samples"]))
     return wins
 
 
@@ -542,13 +526,14 @@ def print_paired_comparison(rows, samples):
                   % ("diploid 2-allele gated MAE", p["diploid_mae_gated"], n["diploid_mae_gated"],
                      p["diploid_mae_raw"], p["diploid_n"]))
         print("     %-34s prev %-9.4f new %-9.4f -> %s"
-              % ("gated MAE, mean over samples", row["prev_mean_over_samples"], row["new_mean_over_samples"],
-                 row["winner"]))
+              % ("gated MAE, mean over samples", row["prev_mean"], row["new_mean"], row["winner"]))
         print("     %-34s mean %+.4f, 95%% interval [%+.4f, %+.4f]; new better in %d of %d samples"
               % ("paired per-sample delta", deltas.mean(), low, high, int((deltas < 0).sum()), len(deltas)))
-        print("     %-34s prev %-9.4f new %-9.4f paired delta 95%% interval [%+.4f, %+.4f]"
-              % ("mean over samples, without %d diagnosis" % n_diagnosis, row["prev_without_diagnosis"],
-                 row["new_without_diagnosis"], *row["interval_without_diagnosis"]))
+        without = row["without_diagnosis"]
+        if without:
+            print("     %-34s prev %-9.4f new %-9.4f paired delta 95%% interval [%+.4f, %+.4f]"
+                  % ("mean over samples, without %d diagnosis" % n_diagnosis, without["prev_mean"],
+                     without["new_mean"], *without["interval"]))
         for label, pv, nv, fmt in (
                 ("gate decision accuracy (pOk<0.5)", p["gate_decision_accuracy"], n["gate_decision_accuracy"], "%-9.4f"),
                 ("direction accuracy (argmax)", p["p_ok_accuracy"], n["p_ok_accuracy"], "%-9.4f"),
@@ -572,8 +557,8 @@ def print_motif_size_category_comparison(rows):
                                                        "paired delta [95% interval]", "winner"))
     for row in rows:
         print("     %-17s %-6s %9d %9.4f %9.4f %+7.1f%% %+.4f [%+.4f, %+.4f]  %s"
-              % (row["regime"], row["category"], row["prev"]["n"], row["prev_mean_over_samples"],
-                 row["new_mean_over_samples"], 100 * (row["new_mean_over_samples"] / row["prev_mean_over_samples"] - 1),
+              % (row["regime"], row["category"], row["prev"]["n"], row["prev_mean"],
+                 row["new_mean"], 100 * (row["new_mean"] / row["prev_mean"] - 1),
                  row["deltas"].mean(), row["interval"][0], row["interval"][1], row["winner"]))
 
 

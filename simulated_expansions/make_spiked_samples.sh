@@ -93,7 +93,8 @@ run_step() {
         --reference-fasta "${REFERENCE_FASTA:?set REFERENCE_FASTA}" --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" ;;
     check-parity)
       spike_in_expansions check-parity --work-dir "$SPIKED_SAMPLES_WORK_DIR" --training-tables-dir "$TRAINING_TABLES_DIR" \
-        --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" --gcs-dir "${GCS_DIR:?set GCS_DIR}/check_parity" ;;
+        --billing-project "${BILLING_PROJECT:?set BILLING_PROJECT}" --gcs-dir "${GCS_DIR:?set GCS_DIR}/check_parity" \
+        ${person_args[@]+"${person_args[@]}"} ;;
     spike)
       move_earlier_spiked_samples_aside "$SPIKED_SAMPLES_WORK_DIR"
       spike_in_expansions spike --work-dir "$SPIKED_SAMPLES_WORK_DIR" --training-tables-dir "$TRAINING_TABLES_DIR" \

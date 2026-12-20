@@ -64,10 +64,11 @@ class PairedGatedMaeComparisonTest(unittest.TestCase):
         self.assertEqual(compare_models.verdict_of(rows),
                          ("MIXED: each model is better in some strata", {"new": 1, "prev": 1, "tie": 1,
                                                                          "too few samples": 0}))
-        self.assertEqual([r["new_mean_over_samples"] - r["prev_mean_over_samples"] for r in rows], [-0.5, 0.5, 0.0])
+        self.assertEqual([r["new_mean"] - r["prev_mean"] for r in rows], [-0.5, 0.5, 0.0])
         # Without the diagnosis samples (none of S00-S11), the same per-sample statistic and its interval.
-        self.assertEqual([r["new_without_diagnosis"] - r["prev_without_diagnosis"] for r in rows], [-0.5, 0.5, 0.0])
-        self.assertEqual(rows[0]["interval_without_diagnosis"], (-0.5, -0.5))
+        self.assertEqual([r["without_diagnosis"]["new_mean"] - r["without_diagnosis"]["prev_mean"] for r in rows],
+                         [-0.5, 0.5, 0.0])
+        self.assertEqual(rows[0]["without_diagnosis"]["interval"], (-0.5, -0.5))
         # A one-sided verdict says how many of the judged strata it rests on.
         self.assertEqual(compare_models.verdict_of(rows[:1] + rows[2:])[0],
                          "NEW is better in 1 of 2 judged strata, worse in none")
@@ -77,6 +78,16 @@ class PairedGatedMaeComparisonTest(unittest.TestCase):
         few_new, _ = self._result({r: (lambda i: 0.5) for r in ("quick", "full_spanning", "full_nonspanning")}, 5)
         self.assertEqual({r["winner"] for r in compare_models.paired_gated_mae_comparison(few_prev, few_new, few)},
                          {"too few samples"})
+
+    def test_the_without_diagnosis_statistics_leave_out_the_diagnosis_samples(self):
+        regimes = ("quick", "full_spanning", "full_nonspanning")
+        prev, samples = self._result({r: (lambda i: 1.0) for r in regimes})
+        new, _ = self._result({r: (lambda i: 5.0 if i == 0 else 0.5) for r in regimes})
+        with mock.patch.object(compare_models.heldout, "FASTPATH_DIAGNOSIS_SAMPLES", ("S00",)):
+            rows = compare_models.paired_gated_mae_comparison(prev, new, samples)
+        self.assertEqual([len(r["deltas"]) for r in rows], [12, 12, 12])
+        self.assertEqual([r["without_diagnosis"]["n_samples"] for r in rows], [11, 11, 11])
+        self.assertEqual(rows[0]["without_diagnosis"]["interval"], (-0.5, -0.5))
 
 
 class MotifSizeCategoryComparisonTest(unittest.TestCase):
@@ -96,7 +107,7 @@ class MotifSizeCategoryComparisonTest(unittest.TestCase):
         self.assertEqual([(r["regime"], r["category"], r["winner"]) for r in rows][:2],
                          [("quick", "1", "prev"), ("quick", "3", "new")])
         self.assertEqual(len(rows), 2 * 3)
-        self.assertAlmostEqual(rows[1]["new_mean_over_samples"] - rows[1]["prev_mean_over_samples"], -1.0)
+        self.assertAlmostEqual(rows[1]["new_mean"] - rows[1]["prev_mean"], -1.0)
 
     def test_categories_that_scored_different_alleles_are_not_paired(self):
         prev, samples = self._result({"3": 2.0})

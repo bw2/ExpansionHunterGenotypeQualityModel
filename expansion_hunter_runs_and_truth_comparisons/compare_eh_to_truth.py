@@ -1,8 +1,7 @@
 """Compare one sample's ExpansionHunter genotypes to its assembly-derived truth genotypes, and write
 the per-locus result as arrays aligned to the catalog's own row order.
 
-Runs on one sample. run_comparison_on_selected_samples.py runs it once per sample on Hail Batch, and
-build_accuracy_table.py sums the resulting arrays across samples.
+Runs on one sample. run_comparison_on_selected_samples.py runs it once per sample on Hail Batch.
 
 Why arrays rather than a TSV: the catalog holds 5,657,854 locus definitions, so a per-sample TSV would
 be ~5.7 hundred million rows across 100 samples, and re-parsing that locally costs hours. Positions in

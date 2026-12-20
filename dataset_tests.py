@@ -143,12 +143,13 @@ class QuotaSampleTest(unittest.TestCase):
         self.assertEqual(int((extra >= 90).sum()), 9)                   # the rare cell reaches all 10
 
     def test_top_up_preserves_rare_motif_size_categories_by_default(self):
-        # 900 dinucleotide rows + 15 motif-6 rows + 10 motif-25 rows at the same called size:
-        # 2-group top-up would lump motifs 2, 6, and 25 together and drop most of motifs 6 and 25.
+        # 900 dinucleotide rows + 15 motif-6 rows + 10 motif-25 rows at the same called size (150 bp):
+        # 2-group top-up would lump motifs 2, 6, and 25 together and drop every motif-6 and motif-25 row.
         motif = np.array([2.0] * 900 + [6.0] * 15 + [25.0] * 10)
-        eh = np.full(motif.size, 20.0)
+        eh = 150 / motif
         idx = np.arange(motif.size)
         chosen = np.arange(100)                                         # uniform sample hit only motif 2
+        self.assertEqual(dataset._quota_top_up(motif, eh, idx, chosen, 100, 1, by_motif_size_category=False).size, 0)
         extra = dataset._quota_top_up(motif, eh, idx, chosen, 100, 1)
         self.assertEqual(int((motif[extra] == 6.0).sum()), 15)          # every motif-6 row kept
         self.assertEqual(int((motif[extra] == 25.0).sum()), 10)         # every motif-25 row kept
@@ -629,6 +630,14 @@ class KeepHomRefLociTest(unittest.TestCase):
         other = [dataset._locus_hash_fraction(locus, "HG00738") for locus in loci]
         kept_by_both = sum(a < 0.1 and b < 0.1 for a, b in zip(values, other))
         self.assertLess(kept_by_both, 30)  # about 10 expected for independent 10% samples of 1,000 loci
+
+    def test_locus_hash_fraction_samples_independently_for_equal_length_names_and_locus_ids(self):
+        loci = ["1-%09d-%09d-CAG" % (1000 * i, 1000 * i + 30) for i in range(20000)]
+        kept = {individual: np.array([dataset._locus_hash_fraction(locus, individual) < 0.02 for locus in loci])
+                for individual in ("NA18906", "HG02841", "HG00738", "HG03492")}
+        for a, b in itertools.combinations(kept, 2):
+            # 8 expected for independent 2% samples of 20,000 loci (a CRC32 of the same keys gives NA18906 and HG02841 168, the rest 0).
+            self.assertTrue(8 / 3 < (kept[a] & kept[b]).sum() < 8 * 3, (a, b, (kept[a] & kept[b]).sum()))
 
     def test_no_call_loci_are_left_out_of_the_all_loci_sample(self):
         rows = [self._row("chr1-1-2-A", 0, None, branch="full"), self._row("chr1-1-2-A", 1, None, branch="full"),

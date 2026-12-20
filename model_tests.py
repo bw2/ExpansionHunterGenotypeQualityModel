@@ -129,6 +129,17 @@ class RoundTripTest(unittest.TestCase):
         np.testing.assert_allclose(M.predict_proba_json(comp, self.Xca),
                                    M.predict_proba(dmodel, self.Xca), atol=1e-6)
 
+    def test_a_compiled_model_scores_rows_by_their_regime_and_leaves_regimes_it_lacks_nan(self):
+        dmodel = M.train_direction(self.Xtr, self.ytr, self.Xca, self.yca, n_iter=15)
+        comp = M.compile_genotyping_regime(M.serialize_genotyping_regime(M.train_q_median(self.Xtr, self.ttr, n_iter=15),
+                                                                         dmodel))
+        names = list(self.Xca.columns)
+        rows = self.Xca.iloc[:6].assign(genotyping_branch=["quick", "full"] * 3, spanning_at_called=3.0)
+        with mock.patch.object(M.features, "build_matrix", side_effect=lambda df, branch, names: (df[names], names)):
+            proba = M.predict_proba_of_compiled(rows, {"regimes": {"quick": (comp, "quick", names)}})
+        np.testing.assert_array_equal(proba[::2], M.round_like_emitted(M.predict_proba_json(comp, self.Xca.iloc[:6:2])))
+        self.assertTrue(np.isnan(proba[1::2]).all())  # full-branch rows: no heads for their regime
+
     def test_early_stop_truncation_matches_fresh_fit_exactly(self):
         qreg = M.train_q_median(self.Xtr, self.ttr, self.Xca, self.tca)
         qreg_fresh = M.train_q_median(self.Xtr, self.ttr, n_iter=qreg.n_iter_)
@@ -212,15 +223,17 @@ class FullLogitCalibratorTest(unittest.TestCase):
         def nll(cal):
             p = M._apply_logit_calibrator(cal, logits)
             return -np.mean(np.log(p[np.arange(y.size), y]))
-        full, diagonal = M._fit_full_logit_calibrator(logits, y), M._fit_logit_calibrator(logits, y)
+        full, diagonal = (M._fit_logit_calibrator(logits, y, diagonal=False),
+                          M._fit_logit_calibrator(logits, y, diagonal=True))
         off_diagonal = np.asarray(full["W"]) * (1 - np.eye(M.N_CLASSES))
         self.assertGreater(np.abs(off_diagonal).max(), 0.01)
         self.assertLessEqual(nll(full), nll(diagonal) + 1e-9)
 
     def test_returns_the_identity_when_a_class_is_missing(self):
         logits = np.zeros((4, M.N_CLASSES))
-        self.assertEqual(M._fit_full_logit_calibrator(logits, [0, 1, 0, 1]),
-                         {"W": np.eye(M.N_CLASSES).tolist(), "b": [0.0] * M.N_CLASSES})
+        for diagonal in (True, False):
+            self.assertEqual(M._fit_logit_calibrator(logits, [0, 1, 0, 1], diagonal),
+                             {"W": np.eye(M.N_CLASSES).tolist(), "b": [0.0] * M.N_CLASSES})
 
 
 class FeatureNamesOfTest(unittest.TestCase):

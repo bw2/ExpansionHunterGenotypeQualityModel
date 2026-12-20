@@ -426,7 +426,8 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
              mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
              mock.patch.object(train.M, "serialize_genotyping_regime",
                                return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
-             mock.patch.object(train.M, "verify_genotyping_regime"), mock.patch("builtins.print"):
+             mock.patch.object(train.M, "verify_genotyping_regime"), \
+             mock.patch.object(train, "training_provenance", return_value={}), mock.patch("builtins.print"):
             train.main()
         self.assertEqual(balance_by_regime, {features.GENOTYPING_REGIME_QUICK: False,
                                              features.GENOTYPING_REGIME_FULL_SPANNING: False,
@@ -463,7 +464,7 @@ class RecipeTest(unittest.TestCase):
         recipe = {"full_nonspanning": {"direction_calibration": "full_logit"},
                   "quick": {"training_population": "all_loci", "length_head_training_population": "variant_loci",
                             "hom_ref_locus_direction_training_rows": 500000, "hom_ref_importance_weight": "sqrt_ratio"}}
-        settings = train.regime_settings_from_recipe(recipe, self.DEFAULTS)
+        settings = train.regime_settings_from_recipe(recipe)
         self.assertEqual(list(settings), ["quick", "full_nonspanning"])
         self.assertEqual(settings["full_nonspanning"], dict(self.DEFAULTS, direction_calibration="full_logit"))
         self.assertEqual(settings["quick"]["hom_ref_importance_weight"], "sqrt_ratio")
@@ -471,11 +472,29 @@ class RecipeTest(unittest.TestCase):
 
     def test_refuses_unknown_regimes_settings_and_settings_that_dont_go_together(self):
         with self.assertRaisesRegex(ValueError, "unknown genotyping regimes"):
-            train.regime_settings_from_recipe({"fast": {}}, self.DEFAULTS)
+            train.regime_settings_from_recipe({"fast": {}})
         with self.assertRaisesRegex(ValueError, "unknown settings"):
-            train.regime_settings_from_recipe({"quick": {"train_cap": 5}}, self.DEFAULTS)
+            train.regime_settings_from_recipe({"quick": {"train_cap": 5}})
         with self.assertRaisesRegex(ValueError, "requires hom_ref_locus_direction_training_rows"):
-            train.regime_settings_from_recipe({"quick": {"hom_ref_importance_weight": "ratio"}}, self.DEFAULTS)
+            train.regime_settings_from_recipe({"quick": {"hom_ref_importance_weight": "ratio"}})
+
+    def test_fit_genotyping_regime_gets_each_setting_and_balances_only_full_nonspanning(self):
+        settings = dict(self.DEFAULTS, training_population="all_loci", length_head_training_population="variant_loci",
+                        hom_ref_locus_direction_training_rows=500, quota_by_motif_size_category=True,
+                        full_nonspanning_balance_too_long_and_too_short_by_called_size=True,
+                        hom_ref_importance_weight="sqrt_ratio", direction_calibration="full_logit",
+                        spiked_sample_direction_weight=20.0)
+        population = train.dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION
+        for regime in features.GENOTYPING_REGIMES:
+            with mock.patch.object(train, "fit_genotyping_regime") as fit:
+                train.fit_genotyping_regime_from_settings(regime, "data", 1000, settings, exclude_chroms={"1"})
+            fit.assert_called_once_with(
+                regime, "data", 1000, parquet_subdir=population["all_loci"],
+                length_head_parquet_subdir=population["variant_loci"], hom_ref_locus_direction_training_rows=500,
+                quota_by_motif_size_category=True,
+                balance_too_long_and_too_short_by_called_size=regime == features.GENOTYPING_REGIME_FULL_NONSPANNING,
+                hom_ref_importance_weight="sqrt_ratio", direction_calibration="full_logit", spiked_sample_weight=20.0,
+                exclude_chroms={"1"})
 
 
 class TrainingProvenanceTest(unittest.TestCase):
@@ -522,7 +541,8 @@ class RegimesOptionTest(unittest.TestCase):
                  mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
                  mock.patch.object(train.M, "serialize_genotyping_regime",
                                    return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
-                 mock.patch.object(train.M, "verify_genotyping_regime"), mock.patch("builtins.print"):
+                 mock.patch.object(train.M, "verify_genotyping_regime"), \
+                 mock.patch.object(train, "training_provenance", return_value={}), mock.patch("builtins.print"):
                 train.main()
             self.assertEqual(trained, [features.GENOTYPING_REGIME_FULL_SPANNING,
                                        features.GENOTYPING_REGIME_FULL_NONSPANNING])
@@ -532,6 +552,13 @@ class RegimesOptionTest(unittest.TestCase):
                               features.GENOTYPING_REGIME_FULL_NONSPANNING])
             self.assertEqual(written["feature_names"]["quick"], features.QUICK_FEATURES)
             self.assertEqual(written["feature_names"]["full"], features.FULL_FEATURES)
+
+    def test_direction_calibration_and_spiked_sample_weight_get_their_own_default_output_name(self):
+        self.assertIn("_direction_calibration_full_logit.", train._default_out(direction_calibration="full_logit"))
+        self.assertIn("_spiked_sample_direction_weight_20.",
+                      train._default_out(spiked_sample_direction_weight=20.0))
+        self.assertEqual(train._default_out(direction_calibration=None, spiked_sample_direction_weight=None),
+                         train._default_out())
 
     def test_a_subset_of_regimes_gets_its_own_default_output_name(self):
         self.assertEqual(train._default_out(regimes=list(features.GENOTYPING_REGIMES)), train._default_out())

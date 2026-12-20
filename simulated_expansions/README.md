@@ -38,6 +38,7 @@ It runs `spike_in_expansions.py`'s steps in this order; naming steps runs only t
 | `spike` | the spiked samples: simulated reads of expanded alleles aligned with bwa and merged into the person's (see below) | `work_spiked_samples/spiked/` |
 | `genotype` | on Hail Batch: their ExpansionHunter calls | `work_spiked_samples/spiked/` |
 | `tables` | their per-source parquets | `work_spiked_samples/tables/` |
+| `genotype-seeking`, `tables-seeking` | the same two steps in ExpansionHunter's seeking mode, which sends every locus to the full genotyper (the training runs' optimized-streaming mode calls short expansions on its fast path), with the samples numbered apart (`table_label`) so `tables_seeking/` can be added to `SPIKED_TABLES_DIRS` next to `tables/` | `work_spiked_samples/tables_seeking/` |
 | `downsample` | a copy of each spiked sample whose person is above its drawn 15-30x target, at that target, and a matched control of the person's own reads (see "Lower coverage") | `work_lower_coverage_copies_of_spiked_samples/spiked/` |
 | `genotype-lower-coverage`, `tables-lower-coverage` | the same two steps for those | `work_lower_coverage_copies_of_spiked_samples/tables/` |
 
@@ -62,7 +63,8 @@ version of the code. Running the steps now gives different samples and rows:
   structured allele's truth purity (`RepeatPurity*` in its truth, `simulated_allele_purity` in the manifest) now scores
   every block in the one reference-motif rotation best for the whole allele (then: each block in its own best
   rotation), which lowers it for STARD7's AAATG block from 4/5 to 3/5 per copy (`HG01074_spiked_0`: 0.8974 rather
-  than the shipped 0.9487).
+  than the shipped 0.9487). Loci whose expanded motif is the reference one now also get the near-threshold sizes (see
+  "Sizes" below), which the shipped samples lack (PABPN1's were 36, 45 and 54 bp).
 - `downsample`: a person's coverage is now the median fragment start rate over all their rows at loci that are not
   hemizygous (then: over the sample's own loci, a male's chrX loci included, which halved it for samples of only
   chrX loci), and a sample whose person is already at or below its drawn target is now skipped (then: copied at
@@ -89,12 +91,15 @@ parquets (`TRAINING_TABLES_DIR`, `TABLES` below), and needs the bwa index at `BW
 setting.
 
 `check-parity` must report no differences, and the script stops if it does: a difference means a spiked minicram would
-not be genotyped the way the training reads were. The shipped samples' check covered 14 of the 45 people (the 6 pilot
+not be genotyped the way the training reads were. It stops before genotyping where the training runs' JSONs
+(`dataset.EH_RESULTS_ROOT`) record another ExpansionHunter build than the image's (`TRAINING_IMAGE_EH_BUILD`), whose
+rows can differ on the same reads: the baseline must be a run of the image's build. The shipped samples' check covered 14 of the 45 people (the 6 pilot
 people and 8 more), with no difference at any of the 60 loci; the script checks all 45, so a difference for one of the
 other 31 is new information rather than a failure to reproduce, and leaving the step out (naming the other steps) runs
 the steps the shipped samples went through. Genotyping runs on Hail Batch in the training runs' ExpansionHunter
 image with their settings
-(optimized-streaming mode, `--max-depth 150`, motif composition output for all loci, their UCSC hg38 reference), because
+(optimized-streaming mode (seeking mode in `genotype-seeking`), `--max-depth 150`, motif composition output for all
+loci, their UCSC hg38 reference), because
 a macOS build of the same ExpansionHunter commit gives slightly different read depths, strand bias and indel sizes at the
 loci the full genotyper calls, where many long simulated expansions go (some simulated alleles, such as short
 expansions and missed ones, get quick-genotyper calls).
@@ -123,9 +128,12 @@ expansions and missed ones, get quick-genotyper calls).
   reported sizes, 5.5 and 5 kb) or below all of them (the polyalanine loci, such as ARX, HOXA13, PABPN1 and PHOX2B,
   whose expansions stay under 150 bp, and the polyglutamine ones whose patients' alleles start under it, such as HTT's
   and AR's). That is about 2 more sizes per locus, 126 over the 60, of which 115 are not already among the sizes above
-  in whole copies. Only sizes longer than the person's own allele are kept.
-  VWA1, with no reported pathogenic sizes, gets none. STRchive counts a locus's copies over its own repeat region, which
-  at PABPN1 and RUNX2 takes in 13 and 9 bp of alanine codons next to the training catalog's locus; the simulated alleles
+  in whole copies. At loci whose expanded motif is the reference one, `pathogenic_min` (`disease_loci.tsv`) to 5
+  copies past it (`NEAR_THRESHOLD_EXTRA_COPIES`) are simulated too, no longer than the largest reported allele
+  (`near_threshold_sizes_bp`): most patients of loci such as PABPN1 and the polyalanine loci carry alleles just past
+  the threshold, where a call is otherwise taken for an over-call. So VWA1, with no reported pathogenic sizes, gets 3
+  to 8 copies (30-80 bp). Only sizes longer than the person's own allele are kept. STRchive counts a locus's copies
+  over its own repeat region, which at PABPN1 and RUNX2 takes in 13 and 9 bp of alanine codons next to the training catalog's locus; the simulated alleles
   keep those bases in their flanks, so their alanine tracts are 3 to 4 codons longer than the patients'.
 - **Carriers and patients** (`simulated_genotypes`): each size once as a carrier's simulated allele, which pairs with
   the person's own allele, and at the loci of autosomal recessive diseases (`AR` in `disease_loci.tsv`: CSTB, EIF4A3,

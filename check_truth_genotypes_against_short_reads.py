@@ -149,6 +149,12 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
         return (abs(repeats - truth_allele) >= MIN_REPEATS_DIFFERENCE
                 and abs(repeats - truth_allele) * motif_size >= MIN_BP_DIFFERENCE)
 
+    def largest_cluster_size(repeat_counts):
+        """The most of ``repeat_counts`` within 1 repeat of a common length. The common length need not be one of
+        them: reads at 6 and 8 repeats are within 1 repeat of 7."""
+        return max((sum(abs(v - center) <= 1 for v in repeat_counts)
+                    for center in {v + d for v in repeat_counts for d in (-1, 0, 1)}), default=0)
+
     spanning = [r for r in reads if r[0] == "s"]
     # A spanning read with no bases between its flanks (the repeat deleted) has no base quality to judge (-1); both of
     # its flanks matched next to each other, so it counts as clean.
@@ -167,10 +173,8 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
         for allele in {truth_short, truth_long})
     homozygous = truth_short == truth_long
 
-    far = [v for v in clean_spanning if far_from(v, truth_short) and far_from(v, truth_long)]
-    # The common length need not be one a read shows: reads at 6 and 8 repeats are within 1 repeat of 7.
-    centers = {v + d for v in far for d in (-1, 0, 1)}
-    largest_cluster = max((sum(abs(w - center) <= 1 for w in far) for center in centers), default=0)
+    largest_cluster = largest_cluster_size(
+        [v for v in clean_spanning if far_from(v, truth_short) and far_from(v, truth_long)])
     if (largest_cluster >= MIN_READS_SHOWING_AN_ALLELE_THE_TRUTH_LACKS
             and largest_cluster >= MIN_FRACTION_SHOWING_AN_ALLELE_THE_TRUTH_LACKS * len(spanning)
             and (homozygous or spannable_truth_allele_without_support)):
@@ -180,15 +184,12 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
     robust = [r for r in longer if r[2] >= MIN_BASE_QUALITY and (r[0] == "s" or not r[3])]
     robust_reads_show_an_allele_too_long_to_span = (
         sum(r[4] > MAX_SPANNABLE_ALLELE_BP for r in robust) >= MIN_ROBUST_READS_TOO_LONG_TO_SPAN)
-    longer_spanning = [r[1] for r in longer if r[0] == "s"]
-    longer_spanning_centers = {v + d for v in longer_spanning for d in (-1, 0, 1)}
-    largest_longer_spanning_cluster = max(
-        (sum(abs(w - c) <= 1 for w in longer_spanning) for c in longer_spanning_centers), default=0)
     if (len(longer) >= MIN_READS_SHOWING_AN_ALLELE_THE_TRUTH_LACKS
             and len(longer) >= MIN_FRACTION_SHOWING_AN_ALLELE_THE_TRUTH_LACKS * len(reads)
             and len(robust) >= MIN_ROBUST_READS_LONGER_THAN_TRUTH
             and (robust_reads_show_an_allele_too_long_to_span
-                 or largest_longer_spanning_cluster >= MIN_SPANNING_READS_LONGER_THAN_TRUTH_WHEN_SPANNABLE)
+                 or largest_cluster_size([r[1] for r in longer if r[0] == "s"])
+                 >= MIN_SPANNING_READS_LONGER_THAN_TRUTH_WHEN_SPANNABLE)
             and (homozygous or truth_long * motif_size > MAX_SPANNABLE_ALLELE_BP
                  or spannable_truth_allele_without_support)):
         return READS_LONGER_THAN_THE_TRUTH

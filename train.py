@@ -46,13 +46,15 @@ HOM_REF_IMPORTANCE_WEIGHT_MODES = ("none", "ratio", "sqrt_ratio")
 def _default_out(training_population="variant_loci", length_head_training_population=None,
                  hom_ref_locus_direction_training_rows=None, quota_by_motif_size_category=False,
                  full_nonspanning_balance_too_long_and_too_short_by_called_size=False,
-                 regimes=features.GENOTYPING_REGIMES, hom_ref_importance_weight="none"):
+                 regimes=features.GENOTYPING_REGIMES, hom_ref_importance_weight="none", direction_calibration=None,
+                 spiked_sample_direction_weight=None):
     """Returns the default dated output path (today's date).
 
     A non-default training population, q-median head population, number of hom-ref-locus direction rows, quota by
-    motif-size category, full_nonspanning too-long / too-short balancing, hom-ref importance weighting or subset
-    of ``regimes`` (in ``features.GENOTYPING_REGIMES`` order) goes into the name, before the date (which
-    ``compare_models._model_sort_key`` reads), so such a model never overwrites today's default one.
+    motif-size category, full_nonspanning too-long / too-short balancing, hom-ref importance weighting, direction
+    calibration, spiked-sample direction weight or subset of ``regimes`` (in ``features.GENOTYPING_REGIMES`` order)
+    goes into the name, before the date (which ``compare_models._model_sort_key`` reads), so such a model never
+    overwrites today's default one.
     """
     today = datetime.date.today().strftime("%Y%m%d")
     choices = "" if training_population == "variant_loci" else "_" + training_population
@@ -66,6 +68,10 @@ def _default_out(training_population="variant_loci", length_head_training_popula
         choices += "_quota_by_motif_size_category"
     if full_nonspanning_balance_too_long_and_too_short_by_called_size:
         choices += "_full_nonspanning_too_long_too_short_balanced_by_called_size"
+    if direction_calibration is not None:
+        choices += "_direction_calibration_%s" % direction_calibration
+    if spiked_sample_direction_weight is not None:
+        choices += "_spiked_sample_direction_weight_%g" % spiked_sample_direction_weight
     if list(regimes) != list(features.GENOTYPING_REGIMES):
         choices += "_only_" + "_".join(regimes)
     return os.path.join(HERE, "model",
@@ -640,11 +646,13 @@ def training_provenance(data_dir, parquet_subdirs, training_args):
     }
 
 
-# The settings a --recipe file can give each genotyping regime: train.py's options of the same names (dashes as
-# underscores), which without --recipe apply to every regime trained.
-RECIPE_KEYS = ("training_population", "length_head_training_population", "hom_ref_locus_direction_training_rows",
-               "quota_by_motif_size_category", "full_nonspanning_balance_too_long_and_too_short_by_called_size",
-               "hom_ref_importance_weight", "direction_calibration", "spiked_sample_direction_weight")
+# The settings a --recipe file can give each genotyping regime, with their defaults: train.py's options of the same
+# names (dashes as underscores), which without --recipe apply to every regime trained.
+RECIPE_DEFAULTS = {"training_population": "variant_loci", "length_head_training_population": None,
+                   "hom_ref_locus_direction_training_rows": None, "quota_by_motif_size_category": False,
+                   "full_nonspanning_balance_too_long_and_too_short_by_called_size": False,
+                   "hom_ref_importance_weight": "none", "direction_calibration": None,
+                   "spiked_sample_direction_weight": None}
 
 
 def settings_problem(settings):
@@ -662,9 +670,9 @@ def settings_problem(settings):
     return None
 
 
-def regime_settings_from_recipe(recipe, defaults):
+def regime_settings_from_recipe(recipe):
     """``{regime: settings}`` in ``features.GENOTYPING_REGIMES`` order from a recipe (``{regime: {key: value}}``), each
-    regime's settings being ``defaults`` (train.py's option defaults) updated with its recipe entries.
+    regime's settings being ``RECIPE_DEFAULTS`` updated with its recipe entries.
 
     Raises:
         ValueError: on an unknown regime or setting, or settings that can't be used together.
@@ -676,15 +684,43 @@ def regime_settings_from_recipe(recipe, defaults):
     for regime in features.GENOTYPING_REGIMES:
         if regime not in recipe:
             continue
-        unknown = sorted(set(recipe[regime]) - set(RECIPE_KEYS))
+        unknown = sorted(set(recipe[regime]) - set(RECIPE_DEFAULTS))
         if unknown:
-            raise ValueError("unknown settings for %s in the recipe: %s (known: %s)" % (regime, unknown, RECIPE_KEYS))
-        settings = dict(defaults, **recipe[regime])
+            raise ValueError("unknown settings for %s in the recipe: %s (known: %s)"
+                             % (regime, unknown, list(RECIPE_DEFAULTS)))
+        settings = dict(RECIPE_DEFAULTS, **recipe[regime])
         problem = settings_problem(settings)
         if problem:
             raise ValueError("%s: %s" % (regime, problem))
         settings_by_regime[regime] = settings
     return settings_by_regime
+
+
+def parquet_subdirs_of(settings):
+    """``(parquet_subdir, length_head_parquet_subdir)`` of a regime's settings' training populations, the second
+    None without a length_head_training_population."""
+    length_head_population = settings["length_head_training_population"]
+    return (dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[settings["training_population"]],
+            None if length_head_population is None
+            else dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[length_head_population])
+
+
+def fit_genotyping_regime_from_settings(genotyping_regime, data_dir, train_cap, settings, exclude_chroms=()):
+    """``fit_genotyping_regime`` with a regime's settings (``{RECIPE_DEFAULTS key: value}``); the
+    full_nonspanning_balance_too_long_and_too_short_by_called_size setting applies to the full_nonspanning regime only.
+    """
+    parquet_subdir, length_head_parquet_subdir = parquet_subdirs_of(settings)
+    return fit_genotyping_regime(
+        genotyping_regime, data_dir, train_cap, parquet_subdir=parquet_subdir,
+        length_head_parquet_subdir=length_head_parquet_subdir,
+        hom_ref_locus_direction_training_rows=settings["hom_ref_locus_direction_training_rows"],
+        quota_by_motif_size_category=settings["quota_by_motif_size_category"],
+        balance_too_long_and_too_short_by_called_size=(
+            settings["full_nonspanning_balance_too_long_and_too_short_by_called_size"]
+            and genotyping_regime == features.GENOTYPING_REGIME_FULL_NONSPANNING),
+        hom_ref_importance_weight=settings["hom_ref_importance_weight"],
+        direction_calibration=settings["direction_calibration"],
+        spiked_sample_weight=settings["spiked_sample_direction_weight"], exclude_chroms=exclude_chroms)
 
 
 def main():
@@ -695,11 +731,12 @@ def main():
                                       "--length-head-training-population / --hom-ref-locus-direction-training-rows / "
                                       "--quota-by-motif-size-category / "
                                       "--full-nonspanning-balance-too-long-and-too-short-by-called-size / "
+                                      "--hom-ref-importance-weight / --direction-calibration / "
+                                      "--spiked-sample-direction-weight / "
                                       "subset of --regimes (as _only_<regime>...) before the date")
     parser.add_argument("--train-cap", type=int, default=1_000_000,
                         help="max train rows per genotyping_regime fit (0 = no cap)")
     parser.add_argument("--training-population", choices=sorted(dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION),
-                        default="variant_loci",
                         help="which assembled branch parquets to train on (dataset.py --training-population)")
     parser.add_argument("--length-head-training-population",
                         choices=sorted(dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION),
@@ -730,11 +767,13 @@ def main():
                              "can calls shorter than the first edge, which share the regime's trees and calibrators "
                              "(default: unweighted)"
                              % ", ".join(str(edge) for edge in TOO_LONG_TOO_SHORT_BALANCING_CALLED_BP_BIN_EDGES))
-    parser.add_argument("--hom-ref-importance-weight", choices=HOM_REF_IMPORTANCE_WEIGHT_MODES, default="none",
+    parser.add_argument("--hom-ref-importance-weight", choices=HOM_REF_IMPORTANCE_WEIGHT_MODES,
                         help="with --hom-ref-locus-direction-training-rows: upweight hom-ref-locus rows in the "
-                             "direction head so their total weight matches the representative all-loci hom-ref:variant "
-                             "ratio ('ratio') or its square root ('sqrt_ratio'), preventing the training prior shift "
-                             "from distorting eh==ref probabilities and logit calibration (default: none)")
+                             "direction head by the factor that makes their total weight match the representative "
+                             "all-loci hom-ref:variant ratio ('ratio'), or by its square root ('sqrt_ratio', which "
+                             "puts the total ratio at the geometric mean of the sampled and representative ratios), "
+                             "preventing the training prior shift from distorting eh==ref probabilities and logit "
+                             "calibration (default: none)")
     parser.add_argument("--direction-calibration", choices=("logit", "full_logit", "isotonic"),
                         help="direction-head calibration: 'logit' (6-parameter positive-diagonal), 'full_logit' "
                              "(12-parameter unconstrained, as in the full_genotyper regimes of ExpansionHunter's "
@@ -749,15 +788,15 @@ def main():
                              "underscores, %s); a regime's unlisted settings take the options' defaults. Trains every "
                              "regime the file lists, in one run, so a model whose regimes need different recipes comes "
                              "from one command (needs --out; can't be combined with those options or --regimes)"
-                             % ", ".join(RECIPE_KEYS))
+                             % ", ".join(RECIPE_DEFAULTS))
     parser.add_argument("--regimes", nargs="+", choices=features.GENOTYPING_REGIMES,
                         help="train only these genotyping regimes (default: all three); skips fitting regimes that "
                              "will be discarded when combining two models with "
                              "combine_genotyping_regimes_of_two_models.py")
+    parser.set_defaults(**RECIPE_DEFAULTS)
     args = parser.parse_args()
-    defaults = {key: parser.get_default(key) for key in RECIPE_KEYS}
     if args.recipe:
-        given = [key for key in RECIPE_KEYS if getattr(args, key) != defaults[key]]
+        given = [key for key in RECIPE_DEFAULTS if getattr(args, key) != RECIPE_DEFAULTS[key]]
         if given or args.regimes:
             parser.error("--recipe sets each regime's settings; drop %s"
                          % ", ".join("--" + key.replace("_", "-") for key in given + (["regimes"] if args.regimes else [])))
@@ -766,11 +805,11 @@ def main():
         with open(args.recipe) as f:
             recipe = json.load(f)
         try:
-            settings_by_regime = regime_settings_from_recipe(recipe, defaults)
+            settings_by_regime = regime_settings_from_recipe(recipe)
         except ValueError as e:
             parser.error(str(e))
     else:
-        settings = {key: getattr(args, key) for key in RECIPE_KEYS}
+        settings = {key: getattr(args, key) for key in RECIPE_DEFAULTS}
         problem = settings_problem(settings)
         if problem:
             parser.error(problem)
@@ -781,19 +820,14 @@ def main():
                                             args.hom_ref_locus_direction_training_rows,
                                             args.quota_by_motif_size_category,
                                             args.full_nonspanning_balance_too_long_and_too_short_by_called_size,
-                                            regimes, hom_ref_importance_weight=args.hom_ref_importance_weight)
+                                            regimes, hom_ref_importance_weight=args.hom_ref_importance_weight,
+                                            direction_calibration=args.direction_calibration,
+                                            spiked_sample_direction_weight=args.spiked_sample_direction_weight)
     # Before training, so a bad --out path fails at once.
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
-    def subdirs_of(settings):
-        parquet_subdir = dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[settings["training_population"]]
-        length_head_population = settings["length_head_training_population"]
-        length_head_parquet_subdir = (None if length_head_population is None
-                                      else dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[length_head_population])
-        return parquet_subdir, length_head_parquet_subdir
-
     # Refuse to train on parquets that are missing or older than their upstream JSON/TSV sources.
-    for subdir in sorted({s for settings in settings_by_regime.values() for s in subdirs_of(settings) if s}):
+    for subdir in sorted({s for settings in settings_by_regime.values() for s in parquet_subdirs_of(settings) if s}):
         dataset.assert_parquets_up_to_date(args.data_dir, parquet_subdir=subdir)
 
     genotyping_regimes_json = {}
@@ -803,18 +837,8 @@ def main():
     for genotyping_regime, settings in settings_by_regime.items():
         print("==== %s ====" % genotyping_regime, flush=True)
         print("  [%s] settings: %s" % (genotyping_regime, json.dumps(settings, sort_keys=True)), flush=True)
-        parquet_subdir, length_head_parquet_subdir = subdirs_of(settings)
-        qreg, dmodel, branch, names, X_check = fit_genotyping_regime(
-            genotyping_regime, args.data_dir, args.train_cap or None, parquet_subdir=parquet_subdir,
-            length_head_parquet_subdir=length_head_parquet_subdir,
-            hom_ref_locus_direction_training_rows=settings["hom_ref_locus_direction_training_rows"],
-            quota_by_motif_size_category=settings["quota_by_motif_size_category"],
-            balance_too_long_and_too_short_by_called_size=(
-                settings["full_nonspanning_balance_too_long_and_too_short_by_called_size"]
-                and genotyping_regime == features.GENOTYPING_REGIME_FULL_NONSPANNING),
-            hom_ref_importance_weight=settings["hom_ref_importance_weight"],
-            direction_calibration=settings["direction_calibration"],
-            spiked_sample_weight=settings["spiked_sample_direction_weight"])
+        qreg, dmodel, branch, names, X_check = fit_genotyping_regime_from_settings(
+            genotyping_regime, args.data_dir, args.train_cap or None, settings)
         feat_names[branch] = names
         genotyping_regimes_json[genotyping_regime] = M.serialize_genotyping_regime(qreg, dmodel)
         M.verify_genotyping_regime(genotyping_regime, qreg, dmodel, genotyping_regimes_json[genotyping_regime], X_check)
@@ -823,7 +847,7 @@ def main():
                  len(genotyping_regimes_json[genotyping_regime]["direction"]["trees"])), flush=True)
         del qreg, dmodel, X_check
         provenance[genotyping_regime] = dict(
-            training_provenance(args.data_dir, {s for s in subdirs_of(settings) if s}, sys.argv[1:]),
+            training_provenance(args.data_dir, {s for s in parquet_subdirs_of(settings) if s}, sys.argv[1:]),
             settings=settings, train_cap=args.train_cap,
             recipe=recipe if args.recipe else None)
 

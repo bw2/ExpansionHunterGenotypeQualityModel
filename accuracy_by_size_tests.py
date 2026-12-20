@@ -1,8 +1,8 @@
 """Tests for accuracy_by_size.py's prediction-sharing rule.
 
 ``categorize_parquet`` itself needs a real parquet plus a real exported model, so it is exercised
-end to end by the report pipeline, apart from its fallback for parquets without
-``has_own_quality_metrics`` (with the model's predictions mocked). What IS unit-tested is the rule that decides
+end to end by the report pipeline, apart from one tiny parquet scored with the model's predictions
+mocked. What IS unit-tested is the rule that decides
 which alleles get a model prediction: ExpansionHunter makes one prediction per allele it scores
 (one for a whole homozygous call), while this report keeps both genotype copies for its truth join,
 so a copy without its own quality metrics must inherit its twin's prediction rather than getting an
@@ -114,16 +114,13 @@ class LociCohortTest(unittest.TestCase):
         self.assertTrue(A._loci_cohort(locus, np.array([True, True]), 5).all())
 
 
-def _frame(locus_ids, ehs, own_metrics=None):
-    data = {"locus_id": locus_ids, "eh": ehs}
-    if own_metrics is not None:
-        data["has_own_quality_metrics"] = own_metrics
-    return pd.DataFrame(data)
+def _frame(locus_ids, ehs):
+    return pd.DataFrame({"locus_id": locus_ids, "eh": ehs})
 
 
 class SharePredictionsWithinLocusTest(unittest.TestCase):
     def test_duplicate_copy_inherits_its_twins_prediction(self):
-        df = _frame(["L1", "L1", "L2"], [20.0, 20.0, 15.0], [True, False, True])
+        df = _frame(["L1", "L1", "L2"], [20.0, 20.0, 15.0])
         lcf, pok, ns = A._share_predictions_within_locus(
             df,
             scoreable=np.array([True, False, True]),
@@ -138,7 +135,7 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
     def test_a_different_call_at_the_same_locus_does_not_inherit(self):
         # Only genotype copies of the SAME call share a prediction; a het locus has two real alleles,
         # each of which ExpansionHunter scores on its own.
-        df = _frame(["L1", "L1"], [20.0, 97.0], [True, False])
+        df = _frame(["L1", "L1"], [20.0, 97.0])
         lcf, pok, _ = A._share_predictions_within_locus(
             df,
             scoreable=np.array([True, False]),
@@ -149,25 +146,27 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
         self.assertTrue(np.isnan(pok[1]))
         self.assertTrue(np.isnan(lcf[1]))
 
-    def test_parquet_without_the_column_scores_every_copy_on_its_own(self):
-        # Predating has_own_quality_metrics, categorize_parquet treats every row as scoreable, so both genotype
-        # copies of a homozygous call are scored and neither inherits the other's prediction.
+    def test_parquet_scores_only_the_copy_with_its_own_metrics_and_shares_its_prediction(self):
+        # categorize_parquet scores only the copy of a homozygous call that carries its own quality metrics, and
+        # its twin inherits that one prediction.
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "S.parquet")
             pd.DataFrame({"locus_id": ["L1", "L1"], "eh": [20.0, 20.0], "true": [20.0, 21.0],
                           "num_repeats_in_reference": [10.0, 10.0], "motif_size": [3.0, 3.0], "purity": [1.0, 1.0],
-                          "genotyping_branch": ["quick", "quick"], "spanning_at_called": [1.0, 1.0]}).to_parquet(path)
+                          "genotyping_branch": ["quick", "quick"], "spanning_at_called": [1.0, 1.0],
+                          "has_own_quality_metrics": [True, False]}).to_parquet(path)
             compiled = {"declared": {"quick": []}, "regimes": {"quick": (None, "quick", [])}}
-            proba = np.array([[0.3, 0.4, 0.3], [0.6, 0.2, 0.2]])
             with mock.patch("features.build_matrix",
                             side_effect=lambda df, branch, names: (np.zeros((len(df), 0)), None)), \
-                    mock.patch("model.predict_lcf_and_proba_json", return_value=(np.array([1.25, 0.8]), proba)):
+                    mock.patch("model.predict_lcf_and_proba_json",
+                               return_value=(np.array([1.25]), np.array([[0.3, 0.4, 0.3]]))) as predict:
                 out = A.categorize_parquet(path, None, compiled_model=compiled)
-        np.testing.assert_allclose(out["pok"], [0.3, 0.6])
+        self.assertEqual(len(predict.call_args[0][1]), 1)
+        np.testing.assert_allclose(out["pok"], [0.3, 0.3])
 
     def test_uncalled_row_never_inherits(self):
         # A no-call allele has no eh to correct; it must stay out of the corrected panels.
-        df = _frame(["L1", "L1"], [20.0, np.nan], [True, False])
+        df = _frame(["L1", "L1"], [20.0, np.nan])
         _, pok, _ = A._share_predictions_within_locus(
             df,
             scoreable=np.array([True, False]),
@@ -180,7 +179,7 @@ class SharePredictionsWithinLocusTest(unittest.TestCase):
     def test_scoreable_row_without_a_prediction_is_not_filled_in(self):
         # A scoreable row without a prediction must stay NaN (left uncorrected in the corrected panels and
         # dropped only from their pOk-filtered subsets) rather than borrowing a neighbour's prediction.
-        df = _frame(["L1", "L1"], [20.0, 20.0], [True, True])
+        df = _frame(["L1", "L1"], [20.0, 20.0])
         _, pok, _ = A._share_predictions_within_locus(
             df,
             scoreable=np.array([True, True]),
@@ -243,11 +242,12 @@ class AccumulateAllBinCountsTest(unittest.TestCase):
 
 class PlotAccuracyBySizeTest(unittest.TestCase):
     def test_the_title_counts_one_repeat_misses_as_same_not_as_exactly_right(self):
-        # Truth 7/10 called 6/10: the 6 misses by one repeat, yet classify calls both alleles "Same".
+        # Reference 10, truth 7/10 called 6/10: the 6 misses by one repeat and the 10 is a reference call at the
+        # reference-sized truth allele, yet classify calls both alleles "Same".
         true, calls = np.array([7.0, 10.0]), np.array([6.0, 10.0])
-        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 8),
+        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 10),
                             "locus": ["L", "L"], "pok": [np.nan, np.nan],
-                            "category": A.classify(calls - true, calls, true - 8, calls - 8, calls == 8,
+                            "category": A.classify(calls - true, calls, true - 10, calls - 10, calls == 10,
                                                    np.array([False, False]))})
         data = dict(_accumulate(cat)[(False, "raw", "off", "all")], total_loci=1)
         self.assertEqual(data["same"], 2)
@@ -257,6 +257,7 @@ class PlotAccuracyBySizeTest(unittest.TestCase):
         title = suptitle.call_args[0][1]
         self.assertNotIn("exactly right", title)
         self.assertIn("got 2 out of 2 alleles (100.0%) \"Same\": within 1 repeat", title)
+        self.assertIn("neither a reference call at a non-reference truth nor in the wrong direction", title)
 
     def test_the_title_says_a_reference_call_one_repeat_off_is_not_same(self):
         # Reference 9, truth 10/10, called 9/10: the reference call one repeat off is Called Het Ref, not Same.
@@ -272,7 +273,7 @@ class PlotAccuracyBySizeTest(unittest.TestCase):
             A.plot_accuracy_by_size(data, os.path.join(d, "p.png"), "EH", "HG002", "non-homopolymer")
         title = suptitle.call_args[0][1]
         self.assertIn("got 1 out of 2 alleles (50.0%) \"Same\"", title)
-        self.assertIn("neither a reference call nor in the wrong direction", title)
+        self.assertIn("neither a reference call at a non-reference truth nor in the wrong direction", title)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,45 @@ class DifferencesTest(unittest.TestCase):
         self.assertEqual(spike.differences(rows, {("L1", 0): {"eh": 5.0, "flanking_total": None}}), [])
 
 
+class CheckParityTest(unittest.TestCase):
+    @staticmethod
+    def check_parity(build_of_person):
+        """``(check_parity's result or the RuntimeError it raised, the training JSONs downloaded, whether any
+        minicram was genotyped)`` for people whose training JSONs record ``build_of_person``."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(spike, "run") as run, \
+                mock.patch.object(spike.dataset, "_list_json_inputs",
+                                  side_effect=lambda person: ["gs://x/%s" % person]), \
+                mock.patch.object(spike.dataset, "_json_eh_version",
+                                  side_effect=lambda path: build_of_person[os.path.basename(path).split(".")[0]]), \
+                mock.patch.object(spike, "sex_of", return_value="female"), \
+                mock.patch.object(spike, "rows_at_loci", return_value={}), \
+                mock.patch.object(spike, "genotype_on_hail_batch") as genotype:
+            catalog = os.path.join(d, "catalog.json")
+            with open(catalog, "w") as f:
+                json.dump([{"LocusId": "L1"}], f)
+            # Where genotype_on_hail_batch downloads the minicrams' JSONs.
+            os.makedirs(os.path.join(d, "parity"))
+            try:
+                result = spike.check_parity(list(build_of_person), d, catalog, "project", "gs://y", "tables")
+            except RuntimeError as error:
+                result = error
+        return result, [command[3] for (command,), _ in run.call_args_list], genotype.called
+
+    def test_the_minicrams_are_genotyped_where_the_training_runs_jsons_are_of_the_images_build(self):
+        self.assertEqual(self.check_parity({"A": spike.TRAINING_IMAGE_EH_BUILD, "B": spike.TRAINING_IMAGE_EH_BUILD}),
+                         ([], ["gs://x/A", "gs://x/B"], True))
+
+    def test_a_training_run_of_another_build_stops_it_before_any_genotyping(self):
+        error, downloaded, genotyped = self.check_parity(
+            {"A": spike.TRAINING_IMAGE_EH_BUILD, "B": "e90307c", "C": "e90307c"})
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("build e90307c (B, C), not %s" % spike.TRAINING_IMAGE_EH_BUILD, str(error))
+        self.assertIn("point dataset.EH_RESULTS_ROOT at one", str(error))
+        self.assertEqual(downloaded, ["gs://x/A", "gs://x/B", "gs://x/C"])
+        self.assertFalse(genotyped)
+
+
 class GenotypeOnHailBatchTest(unittest.TestCase):
     """The parts of the step that run locally: which samples it genotypes and what it downloads."""
 
@@ -875,6 +914,23 @@ class SpikeManifestTest(unittest.TestCase):
             spike.spike(["B"], d, None, "bwa", None, None, None)
             manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
         self.assertEqual(sorted(manifest["label"]), ["A_spiked_0", "B_spiked_0"])
+
+    def test_a_person_without_spikeable_loci_is_not_simulated(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(spike, "sex_of", return_value="female"), \
+                mock.patch.object(spike, "person_truth_at_loci"), \
+                mock.patch.object(spike, "loci_with_truth_contradicted_by_short_reads", return_value=set()), \
+                mock.patch.object(spike, "spikeable_loci",
+                                  side_effect=[pd.DataFrame([]), spikeable(LOCI.iloc[:1], 12)]), \
+                mock.patch.object(spike, "simulate_person", return_value=(
+                    [{"label": "B_spiked_0", "person": "B", "simulated_fragments_before_loss": 1}],
+                    {"B_spiked_0": set()})) as simulate_person, \
+                mock.patch.object(spike, "write_samples_with_simulated_reads"), \
+                mock.patch.object(spike, "write_truth"), mock.patch.object(spike.sim, "load_repeat_read_errors"):
+            spike.spike(["A", "B"], d, None, "bwa", None, None, None)
+            manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
+        self.assertEqual([call.args[0] for call in simulate_person.call_args_list], ["B"])
+        self.assertEqual(manifest["label"].tolist(), ["B_spiked_0"])
 
     def test_failed_alignment_leaves_manifest_unwritten(self):
         with tempfile.TemporaryDirectory() as d, \

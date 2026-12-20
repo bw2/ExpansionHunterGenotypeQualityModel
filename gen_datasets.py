@@ -27,7 +27,7 @@ import model as M
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = "EHv5-bw2-optimized"
 # Per-parquet allele caps (shared by this CLI and report.py's default held-out regeneration).
-EVAL_CAP_DEFAULT = 30_000        # apply-based eval (violins / MAE)
+EVAL_CAP_DEFAULT = 30_000        # apply-based eval (violins / MAE); applies to each genotyping regime separately
 CORRECTED_CAP_DEFAULT = 400_000  # stacked accuracy-by-size: whole-locus cohort for raw AND corrected panels
 DEFAULT_DATA_DIR = os.path.join(HERE, "data")  # training data dir (dataset.py / report.py --data-dir)
 # Held-out evaluation dir holding real_43/ (heldout.py --data-dir). Several of these exist side by side,
@@ -172,7 +172,8 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--out-dir", default=os.path.join(HERE, "report"))
     parser.add_argument("--eval-cap", type=int, default=EVAL_CAP_DEFAULT,
-                        help="per-parquet allele cap for the apply-based eval (violins/MAE)")
+                        help="per-parquet, per-genotyping-regime allele cap for the apply-based eval "
+                             "(violins/MAE)")
     parser.add_argument("--corrected-cap", type=int, default=CORRECTED_CAP_DEFAULT,
                         help="per-parquet cap on the called alleles ExpansionHunter scores (one per "
                              "homozygous call) for the stacked accuracy-by-size plots; it selects a seeded "

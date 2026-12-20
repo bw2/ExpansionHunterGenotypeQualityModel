@@ -897,9 +897,13 @@ def _locus_hash_fraction(locus_id, individual):
 
     Salting with the individual makes each person contribute different hom-ref loci (with the LocusId alone,
     every source and held-out sample kept the same ~2% of the catalog), while one person's coverages
-    (HG002 at 10x, 20x and 31x) keep the same loci and every run is reproducible.
+    (HG002 at 10x, 20x and 31x) keep the same loci and every run is reproducible. The number is 48 bits of a BLAKE2b
+    digest of the whole key (exact in a float, so below 1), which makes different people's samples independent. A CRC
+    would not: it is linear in the key's bits, so for names and LocusIds of equal lengths two people's values at a
+    locus differ by the same XOR at every locus, and their samples overlap far more (or less) than by chance.
     """
-    return zlib.crc32(("all-loci|%s|%s" % (individual, locus_id)).encode()) / 2.0 ** 32
+    return int.from_bytes(hashlib.blake2b(("all-loci|%s|%s" % (individual, locus_id)).encode(),
+                                          digest_size=6).digest(), "big") / 2.0 ** 48
 
 
 def _hom_ref_keep_rate(branch, eh, motif_size):
@@ -1178,7 +1182,8 @@ def build_combo(subdir, sample, cov_label, sample_label, data_dir, force, keep_h
                                       os.path.join(data_dir, subdir, "_downloads", sample), force, keep_hom_ref_loci)
     if merged is None:
         n = len(pd.read_parquet(out_path, columns=["eh"]))
-        print("    parquet up-to-date; skipping (use --force to rebuild)  [%d rows]" % n)
+        print("    parquet up-to-date; skipping (to rebuild: --build-only --force, then "
+              "check_truth_genotypes_against_short_reads.py --mark, then assemble)  [%d rows]" % n)
         return n
     matched = int(merged["true"].notna().sum())
     print("    %d rows, %d matched truth (%.4f), %d quick / %d full"
@@ -1467,10 +1472,9 @@ def quota_sample(motif_size, eh, idx, cap, seed, by_motif_size_category=False):
     the unused share going to the other cells. Without this, a uniform subsample is ~60% homopolymers and
     leaves few large non-homopolymer alleles. With only two motif groups, a growth of large homopolymer
     calls takes quota from every non-homopolymer size bin; with the nine categories, each motif size gets
-    its own quota. A category can still fall short of it: the assembled branch tables were capped per source
-    with a top-up chosen by the two default groups (``_cap_rows_per_genotyping_regime``), so a rare category
-    inside a common default cell (e.g. motifs of 16 bp or more) has only the rows the uniform sample kept.
-    The cells are built from features (motif size and the CALLED size),
+    its own quota. The assembled branch tables were capped per source with a top-up by these same
+    nine-category cells (``_cap_rows_per_genotyping_regime``), so a rare category keeps its rows up to each
+    source's per-regime quota. The cells are built from features (motif size and the CALLED size),
     never from the truth, so the conditional distribution of the targets given the features is
     unchanged; only how many examples each region of feature space gets moves. That makes a quota
     sample fine for TRAINING rows but not for rows that estimate frequencies (early stopping,
@@ -1878,9 +1882,10 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
 
     What it does NOT catch is a changed FORMULA for a column that already exists: editing
     ``eh_json.py``'s ``flanking_frac`` expression touches no upstream file's mtime and no column name,
-    so a parquet built by the old code still passes. Re-run ``dataset.py --force`` yourself after
-    changing how an existing feature is computed (with ``--keep-hom-ref-loci`` if the per-source parquets
-    keep the hom-ref loci, or the rebuild drops them).
+    so a parquet built by the old code still passes. After changing how an existing feature is computed,
+    rebuild the per-source parquets yourself with ``dataset.py --build-only --force`` (with
+    ``--keep-hom-ref-loci`` if they keep the hom-ref loci, or the rebuild drops them), then mark and
+    assemble them with the later commands of ``_build_mark_and_assemble_commands``.
 
     Raises ``SystemExit`` with an actionable message rather than silently training on stale data.
     """

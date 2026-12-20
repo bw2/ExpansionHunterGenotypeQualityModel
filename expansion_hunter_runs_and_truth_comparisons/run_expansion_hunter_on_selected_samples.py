@@ -7,8 +7,7 @@ folder the current ones are in). --output-dir has no default; see eh_run.json be
 
 It was first used on the TRExplorer-v2 catalog with the gap-purity rule's extended locus definitions added alongside
 the original ones (5,657,854 locus definitions: all 5,599,658 v2 loci plus the 58,196 extended definitions that
-survived deduplication, built by archive/run_extend_v2_catalog_boundaries.sh and then
-archive/run_convert_extended_catalog_to_eh_catalog.sh), on the samples in
+survived deduplication, built by the catalog-extension and EH-catalog conversion scripts), on the samples in
 tandem-repeat-explorer's selected_1kGP_samples.tsv. Both definitions of an extended locus were genotyped in the same
 run, against the same reads, so comparing them measured the boundary and nothing else. Each LocusId is the
 definition's own "{chrom}-{start_0based}-{end_1based}-{motif}", so an extended definition and the locus it grew from
@@ -30,9 +29,9 @@ create_expansion_hunter_steps). A preemption then costs the CRAM copy, the decom
 one checkpoint interval of genotyping.
 
 short_read_samples_with_truth_data.tsv is the table of the 135 short-read samples for the genotype-quality model
-(keyed by sample_label, so HG002 at 10x/20x/31x are separate samples), copied from
-archive/eh_on_modal/genotype_quality_model_runs.tsv on 2026-10-01 and given a truth VCF column. A run with a different
-ExpansionHunter image or catalog needs its own --output-dir (the eh_run.json check below refuses to mix them), e.g.:
+(keyed by sample_label, so HG002 at 10x/20x/31x are separate samples), copied on 2026-10-01 from the table the earlier
+runs were launched from and given a truth VCF column. A run with a different ExpansionHunter image or catalog needs its
+own --output-dir (the eh_run.json check below refuses to mix them), e.g.:
 
     python3 run_expansion_hunter_on_selected_samples.py --no-wait \\
         --output-dir gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1_eh_<commit>
@@ -63,8 +62,10 @@ nothing here: step 1 writes the per-sample JSON to GCS on its own, and the analy
 reads that JSON directly. Delete the .skip() call if the TSV/BED conversion is wanted, but raise that
 step's memory first.
 
-Run from anywhere: the hail_batch_pipelines directory is added to sys.path so expansion_hunter_pipeline
-can be imported, and every other path this script uses is absolute or resolved against SCRIPT_DIR.
+Run from anywhere, with the EXPANSION_HUNTER_PIPELINE_DIR environment variable set to the
+tool_comparison/hail_batch_pipelines directory of a checkout of https://github.com/broadinstitute/str-truth-set: that
+directory is added to sys.path so expansion_hunter_pipeline can be imported, and every other path this script uses is
+absolute or resolved against SCRIPT_DIR.
 """
 import json
 import os
@@ -75,8 +76,11 @@ import hailtop.fs as hfs
 import pandas as pd
 from step_pipeline import pipeline, Backend
 
-HAIL_BATCH_PIPELINES_DIR = os.path.expanduser(
-    "~/code/str-truth-set-v2/str-truth-set/tool_comparison/hail_batch_pipelines")
+HAIL_BATCH_PIPELINES_DIR = os.environ.get("EXPANSION_HUNTER_PIPELINE_DIR", "")
+if not os.path.isfile(os.path.join(HAIL_BATCH_PIPELINES_DIR, "expansion_hunter_pipeline.py")):
+    sys.exit(f"EXPANSION_HUNTER_PIPELINE_DIR ({HAIL_BATCH_PIPELINES_DIR!r}) holds no expansion_hunter_pipeline.py. Set "
+             "it to the tool_comparison/hail_batch_pipelines directory of a checkout of "
+             "https://github.com/broadinstitute/str-truth-set.")
 sys.path.append(HAIL_BATCH_PIPELINES_DIR)
 import expansion_hunter_pipeline
 from expansion_hunter_pipeline import create_expansion_hunter_steps, DOCKER_IMAGE, REFERENCE_FASTA_PATH, \
@@ -98,9 +102,10 @@ CHECKPOINT_INTERVAL_SECONDS = 600
 # About 3x CHM1_CHM13's 3.26 hours with ExpansionHunter-bw2 b44b23a at cpu=2/threads=4 on the whole catalog (peak RSS
 # 5.8 GB), measured on 2026-12-18; the 2026-08-01 cost benchmark's builds took up to 5.87 hours.
 GENOTYPING_TIMEOUT_HOURS = 10
-# Motif composition counts are written for every locus that has a record. Turning them on raises EH's default
-# --max-depth from 150 to 500, which changes the calls at high-coverage loci; MAX_DEPTH keeps it at 150 so the calls
-# match a run without motif composition, which is what the genotype quality model scores in normal use.
+# "all-loci" adds a MotifComposition record to every single-repeat locus whose motif is 2 bp or longer and at most a
+# third of the read length. MAX_DEPTH is EH's default --max-depth in the pinned build; it is passed explicitly, and
+# recorded in eh_run.json, so the depth cap, which changes the calls at high-coverage loci, stays the one the genotype
+# quality model scores in normal use whichever --docker-image is run.
 OUTPUT_MOTIF_COMPOSITION = "all-loci"
 MAX_DEPTH = 150
 
@@ -163,11 +168,10 @@ assert set(df["Gender"].unique()) <= {"male", "female"}, f"unexpected Gender val
 # reference produced a file. Recording that once per output directory turns "re-ran after the image
 # changed" from a silent mix of old and new genotypes into an error.
 #
-# The catalog is recorded by content, not just by path: archive/run_convert_extended_catalog_to_eh_catalog.sh
-# overwrote one fixed object name whose only varying part is the locus count, so a re-converted
-# catalog with the same count would otherwise pass this check and reuse the earlier results. crc32c
-# rather than md5, because gsutil uploads a catalog this size as a composite object, and GCS reports
-# no md5 for those.
+# The catalog is recorded by content, not just by path: the EH-catalog conversion script overwrote one fixed
+# object name whose only varying part is the locus count, so a re-converted catalog with the same count would
+# otherwise pass this check and reuse the earlier results. crc32c rather than md5, because gsutil uploads a
+# catalog this size as a composite object, and GCS reports no md5 for those.
 catalog_stat = subprocess.run(["gsutil", "stat", args.catalog_path], capture_output=True, text=True, check=True).stdout
 catalog_crc32c = re.search(r"Hash \(crc32c\):\s*(\S+)", catalog_stat)
 assert catalog_crc32c, f"gsutil stat {args.catalog_path} reported no crc32c:\n{catalog_stat}"

@@ -7,7 +7,8 @@ untouched spiked test people in `simulated_expansions/untouched_test_people.txt`
 
 Metrics, pooled over the five folds' test chromosomes:
 
-- **E** (primary; large and pathogenic expansions first): of the spiked samples' expanded alleles that ExpansionHunter
+- **E** (primary; large and pathogenic expansions first): of the spiked samples' simulated expanded alleles (those
+  of the simulation manifests; not a carrier's own allele, nor a matched control's alleles) that ExpansionHunter
   called correctly, the share doubted (pTooLong ≥ 0.5).
 - **M_nh**, **M_h**: gated MAE (|truth − call|, the call corrected by the LCF where pOk < 0.5) of the real people's
   variant-locus alleles, non-homopolymer and homopolymer motifs.

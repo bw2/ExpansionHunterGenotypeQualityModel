@@ -21,8 +21,9 @@ Subcommands, run in this order:
                      (``plan_spiked_samples``). Each of the locus's ``simulated_sizes_bp`` (those of
                      ``SIZES_BP`` no longer than the largest pathogenic allele reported there, plus the smallest and
                      largest pathogenic sizes reported there and, where the smallest is under ``SIZES_BP[0]``, one
-                     between (``reported_pathogenic_sizes_bp``); all longer than the person's allele) goes once to a
-                     carrier, one
+                     between (``reported_pathogenic_sizes_bp``), plus, where the expanded motif is the reference one,
+                     ``pathogenic_min`` to ``NEAR_THRESHOLD_EXTRA_COPIES`` copies more (``near_threshold_sizes_bp``);
+                     all longer than the person's allele) goes once to a carrier, one
                      simulated allele with the person's own, where both truth alleles are equal and the person's
                      short reads don't contradict them, and at autosomal recessive diseases' loci where both of the
                      person's alleles are shorter than ``SIZES_BP[0]`` (and the reads don't contradict them either),
@@ -108,8 +109,10 @@ SPIKED_PEOPLE = ("HG00408", "HG00658", "HG00706", "HG01074", "HG01081", "HG01106
                  "HG02129", "HG02135", "HG02258", "HG02273", "HG02451", "HG02615", "HG02622", "HG02647", "HG02841",
                  "HG02965", "HG03041", "HG03125", "HG03239", "HG03453", "HG03492", "HG03710", "HG03816", "HG03831",
                  "HG03927", "HG04115", "HG04204", "HG04228", "NA12329", "NA12878", "NA18906", "NA19983", "NA20129")
-# ExpansionHunter-bw2 b44b23a (verified from the image's binary; recorded in str-analysis 61381aa), the build the
-# rebuilt training tables come from
+# The ExpansionHunter-bw2 build the rebuilt training tables come from, as its JSONs record it
+# (dataset._json_eh_version)
+TRAINING_IMAGE_EH_BUILD = "b44b23a"
+# The image of TRAINING_IMAGE_EH_BUILD (verified from the image's binary; recorded in str-analysis 61381aa)
 TRAINING_IMAGE = ("weisburd/str-analysis-with-expansion-hunter@sha256:"
                   "0cdc4d636046b949fb3b983022eac84a1880549431f0ca37a9a340af8bdf00ee")
 TRAINING_REFERENCE_FASTA = "gs://str-truth-set/hg38/ref/hg38.fa"
@@ -134,9 +137,10 @@ OUTPUT_OF_AN_EARLIER_RUN_SUFFIX = ".of_an_earlier_run"
 # 44 kb), as the patients of loci such as RFC1, C9orf72, CNBP, DMPK, NOP56 and ATXN10 mostly carry alleles of several
 # kb. A locus's sizes are these, except those not longer than the person's allele or longer than the largest
 # pathogenic allele reported there, plus the smallest and largest pathogenic sizes reported there and, where the
-# smallest is shorter than the first one, one between (reported_pathogenic_sizes_bp, simulated_sizes_bp). Each
-# goes into one spiked sample per genotype (simulated_genotypes): once as a carrier's simulated allele, and at
-# autosomal recessive diseases' loci once more as the longer of a patient's two.
+# smallest is shorter than the first one, one between (reported_pathogenic_sizes_bp), plus, at loci whose expanded
+# motif is the reference one, pathogenic_min to NEAR_THRESHOLD_EXTRA_COPIES copies more (near_threshold_sizes_bp;
+# simulated_sizes_bp). Each goes into one spiked sample per genotype (simulated_genotypes): once as a carrier's
+# simulated allele, and at autosomal recessive diseases' loci once more as the longer of a patient's two.
 SIZES_BP = (150, 225, 300, 450, 600, 900, 1500, 3000, 4500, 6000, 9000, 12000, 18000, 24000)
 # Copies above the locus's pathogenic_min also simulated, with pathogenic_min itself, at loci whose expanded motif is
 # the reference one (near_threshold_sizes_bp): most patients of loci such as PABPN1 and the polyalanine loci carry
@@ -376,9 +380,36 @@ def check_parity(people, work_dir, catalog, billing_project, gcs_dir, training_t
     """Genotypes each person's un-spiked minicram (``genotype_on_hail_batch``) and compares its rows with the training
     run's at the catalog's loci, writing each person's differences to ``parity/<person>.differences.tsv``.
 
+    The training runs' JSONs are downloaded first, and must record ``TRAINING_IMAGE_EH_BUILD``, the build the
+    minicrams are genotyped with, as another build's rows can differ on the same reads.
+
     Returns:
         The people whose rows differ.
+
+    Raises:
+        RuntimeError: A training run's JSON records another ExpansionHunter build (no minicram is genotyped then).
     """
+    training_jsons, people_by_other_build = {}, {}
+    for person in people:
+        # The training run's JSON, from the run the training tables are built from (dataset.EH_RESULTS_ROOT), kept in a
+        # folder per run so a new run is downloaded rather than an older one reused.
+        training_jsons[person] = os.path.join(work_dir, "training_eh_json",
+                                              os.path.basename(dataset.EH_RESULTS_ROOT.rstrip("/")),
+                                              "%s.json.gz" % person)
+        if not os.path.exists(training_jsons[person]):
+            os.makedirs(os.path.dirname(training_jsons[person]), exist_ok=True)
+            run(["gcloud", "storage", "cp", dataset._list_json_inputs(person)[0], training_jsons[person]])
+        build = dataset._json_eh_version(training_jsons[person])
+        if build != TRAINING_IMAGE_EH_BUILD:
+            people_by_other_build.setdefault(build, []).append(person)
+    if people_by_other_build:
+        raise RuntimeError(
+            "the training runs' JSONs (dataset.EH_RESULTS_ROOT, %s) record ExpansionHunter build %s, not %s, the build "
+            "of TRAINING_IMAGE the minicrams are genotyped with, so their rows would differ for that reason alone. The "
+            "baseline must be a run of the same build: point dataset.EH_RESULTS_ROOT at one."
+            % (dataset.EH_RESULTS_ROOT, "; ".join("%s (%s)" % (build, ", ".join(build_people))
+                                                  for build, build_people in people_by_other_build.items()),
+               TRAINING_IMAGE_EH_BUILD))
     parity_dir = os.path.join(work_dir, "parity")
     genotype_on_hail_batch(
         [{"name": "parity_%s" % person, "reads": minicram_path(work_dir, person),
@@ -389,14 +420,7 @@ def check_parity(people, work_dir, catalog, billing_project, gcs_dir, training_t
         locus_ids = {entry["LocusId"] for entry in json.load(f)}
     failed = []
     for person in people:
-        # The training run's JSON, from the run the training tables are built from (dataset.EH_RESULTS_ROOT), kept in a
-        # folder per run so a new run is downloaded rather than an older one reused.
-        training_json = os.path.join(work_dir, "training_eh_json",
-                                     os.path.basename(dataset.EH_RESULTS_ROOT.rstrip("/")), "%s.json.gz" % person)
-        if not os.path.exists(training_json):
-            os.makedirs(os.path.dirname(training_json), exist_ok=True)
-            run(["gcloud", "storage", "cp", dataset._list_json_inputs(person)[0], training_json])
-        found = differences(rows_at_loci(training_json, locus_ids),
+        found = differences(rows_at_loci(training_jsons[person], locus_ids),
                             rows_at_loci(os.path.join(parity_dir, "%s.json.gz" % person), locus_ids))
         out = os.path.join(parity_dir, "%s.differences.tsv" % person)
         pd.DataFrame(found, columns=["locus_id", "allele_rank", "field", "training_run", "minicram_run"]).to_csv(
@@ -645,10 +669,10 @@ def simulated_sizes_bp(locus):
     """The sizes the locus's simulated alleles take, in whole copies of its expanded motif (rounded down) longer than
     the person's allele, each once: those of ``SIZES_BP`` no longer than the largest pathogenic allele reported at the
     locus (``largest_reported_pathogenic_bp``; none where none is reported), as an expansion that long is never seen
-    there, and the ``reported_pathogenic_sizes_bp``. Two sizes of the same whole copies are one size (PRNP's 24 bp
-    motif makes both 144 and 150 bp six copies). At a locus whose patients carry an inserted motif between blocks of
-    the reference one, the size is of the insertion alone, as the reported sizes are, and its blocks are added to it
-    (``structure_blocks``)."""
+    there, the ``reported_pathogenic_sizes_bp`` and the ``near_threshold_sizes_bp``. Two sizes of the same whole copies
+    are one size (PRNP's 24 bp motif makes both 144 and 150 bp six copies). At a locus whose patients carry an inserted
+    motif between blocks of the reference one, the size is of the insertion alone, as the reported sizes are, and its
+    blocks are added to it (``structure_blocks``)."""
     motif_bp = len(locus["expanded_motif"])
     candidates = [size_bp for size_bp in SIZES_BP if size_bp <= locus["largest_reported_pathogenic_bp"]]
     copies = {size_bp // motif_bp
@@ -952,6 +976,8 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
                   "get simulated alleles, in %d carrier genotypes and %d patient genotypes"
                   % (person, sex, len(loci), len(loci_table), len({locus["locus_id"] for _, locus, _ in plan}),
                      sum(len(sizes) == 1 for _, _, sizes in plan), sum(len(sizes) == 2 for _, _, sizes in plan)))
+            if not plan:
+                continue
             rows, person_dropped = simulate_person(person, sex, loci, plan, work_dir, reference_fasta, repeat_errors,
                                                    allele_structures, fastq1, fastq2)
             manifest += rows

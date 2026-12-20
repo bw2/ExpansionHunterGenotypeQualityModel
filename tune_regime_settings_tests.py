@@ -1,5 +1,9 @@
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+import numpy as np
 import pandas as pd
 
 import features
@@ -8,8 +12,8 @@ import tune_regime_settings as tune
 
 def _rows(**columns):
     n = len(next(iter(columns.values())))
-    base = {"is_spiked": [False] * n, "representative": [True] * n, "variant_locus": [True] * n,
-            "motif_size": [3] * n, "dir_code": [features.OK] * n, "true": [10.0] * n,
+    base = {"is_spiked": [False] * n, "is_simulated_allele": [False] * n, "representative": [True] * n,
+            "variant_locus": [True] * n, "motif_size": [3] * n, "dir_code": [features.OK] * n, "true": [10.0] * n,
             "truth_reference_repeats": [10.0] * n, "p_ok": [0.9] * n, "p_too_long": [0.05] * n, "gated": [10.0] * n}
     base.update(columns)
     return pd.DataFrame(base)
@@ -17,19 +21,66 @@ def _rows(**columns):
 
 class PooledMetricsTest(unittest.TestCase):
     def test_each_metric_counts_its_own_rows(self):
-        rows = _rows(
-            is_spiked=[True, True, False, False, False],
-            variant_locus=[True, True, True, True, False],
-            motif_size=[3, 3, 3, 1, 3],
-            true=[20.0, 20.0, 12.0, 12.0, 10.0],
-            truth_reference_repeats=[10.0, 10.0, 10.0, 10.0, 10.0],
-            p_too_long=[0.7, 0.1, 0.0, 0.0, 0.0],
-            p_ok=[0.2, 0.9, 0.9, 0.9, 0.3],
-            gated=[20.0, 20.0, 11.0, 15.0, 10.0])
+        rows = _rows(  # the last row: a matched control's (or a carrier's own) allele above the reference
+            is_spiked=[True, True, False, False, False, True],
+            is_simulated_allele=[True, True, False, False, False, False],
+            variant_locus=[True, True, True, True, False, True],
+            motif_size=[3, 3, 3, 1, 3, 3],
+            true=[20.0, 20.0, 12.0, 12.0, 10.0, 20.0],
+            truth_reference_repeats=[10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+            p_too_long=[0.7, 0.1, 0.0, 0.0, 0.0, 0.9],
+            p_ok=[0.2, 0.9, 0.9, 0.9, 0.3, 0.05],
+            gated=[20.0, 20.0, 11.0, 15.0, 10.0, 20.0])
         m = tune.pooled_metrics(rows)
-        self.assertEqual((m["E"], m["n_E"]), (0.5, 2))       # one of the two correct expanded spiked calls doubted
+        self.assertEqual((m["E"], m["n_E"]), (0.5, 2))       # one of the two correct simulated expanded calls doubted
         self.assertEqual((m["M_nh"], m["M_h"]), (1.0, 3.0))  # real variant rows only
         self.assertEqual(m["F"], 1.0)                        # the real hom-ref correct call is flagged
+
+
+class IsSimulatedAlleleTest(unittest.TestCase):
+    MANIFEST_COLUMNS = ["label", "person", "locus_id", "simulated_alleles", "copies", "shorter_simulated_allele_copies",
+                        "person_allele_repeats"]
+
+    def _is_simulated_allele(self, rows):
+        with tempfile.TemporaryDirectory() as d:
+            spiked = os.path.join(d, "spiked_manifest.tsv")
+            pd.DataFrame([["P_spiked_1", "P", "FMR1", 1, 50, None, 29],      # a carrier: simulated 50, own 29
+                          ["P_spiked_2", "P", "FMR1", 2, 60, 40, 29]],     # a patient: simulated 60 and 40
+                         columns=self.MANIFEST_COLUMNS).to_csv(spiked, sep="\t", index=False)
+            # The lower-coverage manifest: a copy of the carrier and its matched control, which has no simulated allele
+            lower_coverage = os.path.join(d, "lower_coverage_manifest.tsv")
+            pd.DataFrame([["P_spiked_100001", "P", "FMR1", 1, 50, None, 29],
+                          ["P_spiked_200001", "P", "FMR1", 0, None, None, 29]],
+                         columns=self.MANIFEST_COLUMNS).drop(columns="shorter_simulated_allele_copies").to_csv(
+                lower_coverage, sep="\t", index=False)
+            return tune.is_simulated_allele(rows.assign(is_spiked=rows["individual"].str.contains("_spiked_")),
+                                            [spiked, lower_coverage])
+
+    def test_only_the_alleles_the_manifests_simulated_count(self):
+        rows = pd.DataFrame([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
+                             ("P_spiked_2", "FMR1", 60.0), ("P_spiked_2", "FMR1", 40.0),
+                             ("P_spiked_100001", "FMR1", 50.0), ("P_spiked_100001", "FMR1", 29.0),
+                             ("P_spiked_200001", "FMR1", 29.0), ("P_spiked_200001", "FMR1", 50.0),
+                             ("P_spiked_1", "HTT", 50.0), ("P", "FMR1", 50.0)],
+                            columns=["individual", "locus_id", "true"])
+        np.testing.assert_array_equal(self._is_simulated_allele(rows),
+                                      [True, False, True, True, True, False, False, False, False, False])
+
+    def test_refuses_a_spiked_sample_that_no_manifest_lists(self):
+        rows = pd.DataFrame([("Q_spiked_1", "FMR1", 50.0)], columns=["individual", "locus_id", "true"])
+        with self.assertRaisesRegex(ValueError, "1 spiked samples are in no --manifest-tsv, such as Q_spiked_1"):
+            self._is_simulated_allele(rows)
+
+
+class ScoreFoldTest(unittest.TestCase):
+    def test_the_gated_call_divides_by_the_lcf_as_expansion_hunter_writes_it(self):
+        with mock.patch.object(tune.features, "build_matrix", return_value=(None, None)), \
+             mock.patch.object(tune.M, "predict_proba_and_raw_proba",
+                               return_value=(np.array([[0.2, 0.7, 0.1], [0.9, 0.05, 0.05]]), None)), \
+             mock.patch.object(tune.M, "predict_lcf", return_value=np.array([0.8004, 0.8004])):
+            _, _, gated = tune.score_fold(pd.DataFrame({"eh": [1000.0, 1000.0]}), None, None, "full", None)
+        # 1000 / 0.800 (1250), not 1000 / 0.8004 (1249); the call with pOk >= 0.5 stays
+        np.testing.assert_array_equal(gated, [1250.0, 1000.0])
 
 
 class ChooseTest(unittest.TestCase):
@@ -48,6 +99,12 @@ class ChooseTest(unittest.TestCase):
         self.assertEqual(tune.choose(metrics, self.CANDIDATES), "plain")
         metrics["weighted"]["F"] = 0.01
         self.assertEqual(tune.choose(metrics, self.CANDIDATES), "weighted")
+
+    def test_refuses_to_choose_when_no_candidate_is_within_one_percent_of_both_best_maes(self):
+        metrics = {"plain": {"M_nh": 1.00, "M_h": 1.02, "E": 0.1, "F": 0.02},
+                   "weighted": {"M_nh": 1.02, "M_h": 1.00, "E": 0.1, "F": 0.02}}
+        with self.assertRaisesRegex(ValueError, "no candidate is within 1% of both the best M_nh"):
+            tune.choose(metrics, self.CANDIDATES)
 
 
 if __name__ == "__main__":

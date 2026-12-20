@@ -170,6 +170,18 @@ def _is_hom_ref_by_codes(is_ref, codes):
     return np.bincount(codes, weights=~is_ref)[codes] == 0
 
 
+def _categorize_paired_calls(calls, true, ref, drr_truth, locus_codes):
+    """Returns ``classify``'s category for each call, already paired with its truth allele ``true``.
+
+    A call is a reference call when it rounds to the reference size ``ref``, and a homozygous-reference
+    one when every call of its locus (``locus_codes``) is a reference call.
+    """
+    drr_tool = np.round(calls - ref)
+    is_ref = drr_tool == 0
+    return classify(np.round(calls - true), np.round(calls), drr_truth, drr_tool, is_ref,
+                    _is_hom_ref_by_codes(is_ref, locus_codes))
+
+
 def _corrected_category(raw_call, corrected_call, gated, ref, true_round, drr_truth, locus, locus_codes=None):
     """Recomputes the category for the LCF-corrected scenario of one gate.
 
@@ -187,10 +199,7 @@ def _corrected_category(raw_call, corrected_call, gated, ref, true_round, drr_tr
         locus_codes = pd.factorize(locus)[0]
     eff = np.where(gated, corrected_call, raw_call)
     src = _truth_order_source(eff, true_round, locus, codes=locus_codes)
-    eff = eff[src]
-    is_ref = np.round(eff - ref) == 0
-    is_hom_ref = _is_hom_ref_by_codes(is_ref, locus_codes)
-    return classify(np.round(eff - true_round), eff, drr_truth, np.round(eff - ref), is_ref, is_hom_ref), src
+    return _categorize_paired_calls(eff[src], true_round, ref, drr_truth, locus_codes), src
 
 
 def _share_predictions_within_locus(df, scoreable, called, lcf, pok, non_spanning):
@@ -202,15 +211,16 @@ def _share_predictions_within_locus(df, scoreable, called, lcf, pok, non_spannin
     are categorized under the one correction the deployed binary would actually apply.
 
     Rows are matched within a ``(locus_id, eh)`` group, which is exactly the set of genotype copies of
-    one homozygous call. A parquet predating ``has_own_quality_metrics`` has every row marked
-    scoreable, so nothing is shared and the behaviour is unchanged.
+    one homozygous call.
 
     Returns:
         The updated ``(lcf, pok, non_spanning)`` arrays.
     """
     unscored = called & ~scoreable & np.isnan(pok)
-    if not unscored.any() or "locus_id" not in df.columns:
+    if not unscored.any():
         return lcf, pok, non_spanning
+    # ANALYSIS_OK[imputation]: a no-call's NaN eh is in the key only of rows that are never a source (no pok)
+    # nor a target (``unscored`` requires ``called``).
     key = pd.MultiIndex.from_arrays([df["locus_id"].to_numpy(),
                                      pd.to_numeric(df["eh"], errors="coerce").to_numpy()])
     scored = ~np.isnan(pok)
@@ -233,8 +243,11 @@ def _reference_repeats(df):
     where present and finite, falling back to ``floor(num_repeats_in_reference)`` so half-integer
     catalog lengths do not trigger round-to-even drift in ``true - nref`` / ``eh - nref``.
     """
+    # ANALYSIS_OK[imputation]: num_repeats_in_reference is null only where EH reported no reference region or
+    # motif (eh_json); it stays NaN, which classify()/xbin() handle, and is used only without truth_reference_repeats.
     fallback = np.floor(pd.to_numeric(df["num_repeats_in_reference"], errors="coerce").to_numpy(dtype=float))
     if "truth_reference_repeats" in df.columns:
+        # ANALYSIS_OK[imputation]: a missing truth reference count becomes NaN and so takes the fallback below.
         tref = pd.to_numeric(df["truth_reference_repeats"], errors="coerce").to_numpy(dtype=float)
         return np.where(np.isfinite(tref), tref, fallback)
     return fallback
@@ -285,9 +298,9 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
 
     eh = pd.to_numeric(df["eh"], errors="coerce").to_numpy(dtype=float)
     locus = df["locus_id"].astype(str).str.replace(r"^chr", "", regex=True).to_numpy()
-    scoreable = (df["has_own_quality_metrics"].fillna(True).astype(bool).to_numpy()
-                 if "has_own_quality_metrics" in df.columns
-                 else np.ones(len(df), dtype=bool))
+    # ANALYSIS_OK[imputation]: eh_json always writes a bool here, so a null can only come from a concatenated part
+    # lacking the column; such rows are scored on their own rather than dropped.
+    scoreable = df["has_own_quality_metrics"].fillna(True).astype(bool).to_numpy()
     # Select whole-locus cohort BEFORE categorization and scoring so discarded loci do no work.
     in_cohort = _loci_cohort(locus, np.isfinite(eh) & scoreable, corrected_cap)
     if not in_cohort.all():
@@ -296,6 +309,7 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
         locus = locus[in_cohort]
         scoreable = scoreable[in_cohort]
 
+    # ANALYSIS_OK[imputation]: rows with non-numeric truth were dropped above, so this coercion yields no NaN.
     true = pd.to_numeric(df["true"], errors="coerce").to_numpy(dtype=float)
     nref = _reference_repeats(df)
     # ANALYSIS_OK[imputation]: remaining eh/nref/motif/purity NaNs propagate into classify()/xbin(),
@@ -305,10 +319,7 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
     locus_codes = pd.factorize(locus)[0]
 
     drr_truth = np.round(true - nref)
-    drr_tool = np.round(eh - nref)
-    is_ref = drr_tool == 0
-    is_hom_ref = is_ref & _is_hom_ref_by_codes(is_ref, locus_codes)
-    cat = classify(np.round(eh - true), np.round(eh), drr_truth, drr_tool, is_ref, is_hom_ref)
+    cat = _categorize_paired_calls(eh, true, nref, drr_truth, locus_codes)
 
     lcf = np.full(len(df), np.nan)
     pok = np.full(len(df), np.nan)
@@ -323,9 +334,9 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
     # feature. Score only the rows EH scores, then give each duplicate its twin's prediction, so the
     # corrected panels describe one correction per scored allele exactly as deployment would.
     sel = np.where(np.isfinite(eh) & scoreable)[0]
+    sub_df = df.iloc[sel]
     # ANALYSIS_OK[imputation]: NaN spanning_at_called -> 0 is genotyping_regime_of's documented
     # default (features.py), routing such alleles to full_nonspanning.
-    sub_df = df.iloc[sel]
     sub_regime = features.genotyping_regime_of(
         sub_df["genotyping_branch"].to_numpy(),
         pd.to_numeric(sub_df["spanning_at_called"], errors="coerce").to_numpy())
@@ -420,6 +431,8 @@ def accumulate_all_bin_counts(cat, acc):
     for vk, col, pok_col in variants:
         cat_codes = pd.Categorical(cat[col], categories=CATEGORIES).codes
         valid = cat_codes >= 0
+        # ANALYSIS_OK[imputation]: NaN pok (a no-call or unscored allele) fails both threshold comparisons below,
+        # so only the pOk-filtering slices drop it.
         pok_arr = pd.to_numeric(cat[pok_col], errors="coerce").to_numpy(dtype=float)
         pok_masks = {}
         for kk, _, mode in POK_VARIANTS:
@@ -508,7 +521,7 @@ def plot_accuracy_by_size(data, out_png, tool_label, coverage_label, motif_desc,
     # fits without widening the figure further.
     fig.subplots_adjust(top=0.72)
     fig.suptitle("%s got %s out of %s alleles (%.1f%%) \"Same\": within 1 repeat of truth (wider for long alleles)\n"
-                 "and neither a reference call nor in the wrong direction, in %s%s\n"
+                 "and neither a reference call at a non-reference truth nor in the wrong direction, in %s%s\n"
                  "Showing results for %s loci (%s)"
                  % (tool_label, "{:,}".format(data["same"]), "{:,}".format(data["total"]), pct,
                     coverage_label, lcf_note, "{:,}".format(data["total_loci"]), motif_desc),

@@ -223,71 +223,47 @@ def raw_proba(dmodel, X):
     return _proba_in_class_order(dmodel["clf"], X)
 
 
-def _fit_logit_calibrator(logits, y, l2=1e-4):
-    """Fits positive-diagonal multinomial vector scaling ``z'_c = w_c * z_c + b_c`` minimizing NLL.
+def _fit_logit_calibrator(logits, y, diagonal, l2=1e-4):
+    """Fits multinomial logit calibration ``z' = logits @ W + b`` minimizing NLL, with an L2 penalty pulling ``W``
+    toward the identity.
 
-    Using a positive diagonal ``W`` (6 params) instead of an unconstrained 3x3 matrix keeps each
-    class's own logit coefficient positive (no collinear sign-flips under strong train->calib prior
-    shifts, such as ``quick``'s variant_loci+500k -> all_loci shift) while keeping the exact same
-    ``{"W": 3x3, "b": 3}`` JSON/C++ schema. Because the softmax renormalizes across classes, it does
-    NOT preserve the ranking of a class's probability across rows.
+    With ``diagonal``, ``W`` is a positive diagonal (6 params: vector scaling ``z'_c = w_c * z_c + b_c``,
+    ``w_c >= 0.05``) instead of an unconstrained 3x3 matrix, which keeps each class's own logit coefficient positive
+    (no collinear sign-flips under strong train->calib prior shifts, such as ``quick``'s variant_loci+500k -> all_loci
+    shift) while keeping the exact same ``{"W": 3x3, "b": 3}`` JSON/C++ schema. Because the softmax renormalizes
+    across classes, it does NOT preserve the ranking of a class's probability across rows.
+
+    Without ``diagonal``, ``W`` is an unconstrained 3x3 matrix (12 params), the way the full_genotyper regimes of
+    ExpansionHunter's 20261216 model were calibrated (``calibration="full_logit"``).
     """
     y = np.asarray(y, dtype=int)
     n = y.size
-    if n == 0 or len(set(y.tolist())) < N_CLASSES:
-        return {"W": np.eye(N_CLASSES, dtype=np.float64).tolist(), "b": [0.0] * N_CLASSES}
-    idx = np.arange(n)
-    x0 = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    bounds = [(0.05, None)] * N_CLASSES + [(None, None)] * N_CLASSES
-
-    def obj_and_grad(params):
-        w = params[:N_CLASSES]
-        b = params[N_CLASSES:]
-        p = _softmax_rows(logits * w + b)
-        nll = -float(np.mean(np.log(np.clip(p[idx, y], 1e-15, 1.0)))) + 0.5 * l2 * float(np.sum((w - 1.0) ** 2))
-        dp = p.copy()
-        dp[idx, y] -= 1.0
-        dp /= n
-        gw = np.sum(logits * dp, axis=0) + l2 * (w - 1.0)
-        gb = dp.sum(axis=0)
-        return nll, np.concatenate([gw, gb])
-
-    res = minimize(obj_and_grad, x0, jac=True, method="L-BFGS-B", bounds=bounds)
-    W = np.diag(res.x[:N_CLASSES])
-    b = res.x[N_CLASSES:]
-    return {"W": [[float(v) for v in row] for row in W], "b": [float(v) for v in b]}
-
-
-def _fit_full_logit_calibrator(logits, y, l2=1e-4):
-    """Fits unconstrained multinomial matrix scaling ``z' = logits @ W + b`` (12 params) minimizing NLL.
-
-    The full_genotyper regimes of ExpansionHunter's 20261216 model were calibrated this way (an L2 penalty pulls ``W``
-    toward the identity). Selected with ``calibration="full_logit"``.
-    """
-    y = np.asarray(y, dtype=int)
-    n = y.size
-    if n == 0 or len(set(y.tolist())) < N_CLASSES:
-        return {"W": np.eye(N_CLASSES, dtype=np.float64).tolist(), "b": [0.0] * N_CLASSES}
-    idx = np.arange(n)
     identity = np.eye(N_CLASSES, dtype=np.float64)
-    x0 = np.concatenate([identity.ravel(), np.zeros(N_CLASSES, dtype=np.float64)])
+    if n == 0 or len(set(y.tolist())) < N_CLASSES:
+        return {"W": identity.tolist(), "b": [0.0] * N_CLASSES}
+    idx = np.arange(n)
+    n_w = N_CLASSES if diagonal else N_CLASSES * N_CLASSES
+    x0 = np.concatenate([np.ones(N_CLASSES) if diagonal else identity.ravel(), np.zeros(N_CLASSES)])
+
+    def matrix(w):
+        return np.diag(w) if diagonal else w.reshape(N_CLASSES, N_CLASSES)
 
     def obj_and_grad(params):
-        W = params[:N_CLASSES * N_CLASSES].reshape(N_CLASSES, N_CLASSES)
-        b = params[N_CLASSES * N_CLASSES:]
+        w = params[:n_w]
+        b = params[n_w:]
+        W = matrix(w)
         p = _softmax_rows(logits @ W + b)
         nll = -float(np.mean(np.log(np.clip(p[idx, y], 1e-15, 1.0)))) + 0.5 * l2 * float(np.sum((W - identity) ** 2))
         dp = p.copy()
         dp[idx, y] -= 1.0
         dp /= n
-        gW = logits.T @ dp + l2 * (W - identity)
+        gw = (np.sum(logits * dp, axis=0) if diagonal else (logits.T @ dp).ravel()) + l2 * (w - x0[:n_w])
         gb = dp.sum(axis=0)
-        return nll, np.concatenate([gW.ravel(), gb])
+        return nll, np.concatenate([gw, gb])
 
-    res = minimize(obj_and_grad, x0, jac=True, method="L-BFGS-B")
-    W = res.x[:N_CLASSES * N_CLASSES].reshape(N_CLASSES, N_CLASSES)
-    b = res.x[N_CLASSES * N_CLASSES:]
-    return {"W": [[float(v) for v in row] for row in W], "b": [float(v) for v in b]}
+    res = minimize(obj_and_grad, x0, jac=True, method="L-BFGS-B",
+                   bounds=[(0.05, None)] * N_CLASSES + [(None, None)] * N_CLASSES if diagonal else None)
+    return {"W": matrix(res.x[:n_w]).tolist(), "b": res.x[n_w:].tolist()}
 
 
 def _apply_logit_calibrator(logit_cal, logits):
@@ -337,8 +313,8 @@ def fit_direction_calibration(clf, X_calib, y_calib, calibration=None, too_long_
     y_calib = np.asarray(y_calib, dtype=int)
     trained_classes = {int(c) for c in clf.classes_}
     if calibration in ("logit", "full_logit") and trained_classes == {0, 1, 2}:
-        fit = _fit_full_logit_calibrator if calibration == "full_logit" else _fit_logit_calibrator
-        logit_cal = fit(_raw_logits_in_class_order(clf, X_cal_arr), y_calib)
+        logit_cal = _fit_logit_calibrator(_raw_logits_in_class_order(clf, X_cal_arr), y_calib,
+                                          diagonal=calibration == "logit")
         return {"clf": clf, "calibrators": {i: None for i in range(N_CLASSES)}, "logit_calibration": logit_cal}
 
     raw_calib = _proba_in_class_order(clf, X_cal_arr)
@@ -925,21 +901,27 @@ def predict_lcf_and_proba_json(comp, X):
     return predict_lcf_json(comp, X, dir_raw_proba=_softmax_rows(raw)), _calibrated_proba_json(comp, raw)
 
 
-def predict_proba_by_genotyping_regime(df, model, model_path):
-    """Returns the ``(n, 3)`` probabilities a serialized model gives the rows of ``df``, each row scored by the heads
-    of its genotyping regime (``features.genotyping_regime_of``) and rounded the way ExpansionHunter writes them.
+def predict_proba_of_compiled(df, compiled):
+    """Returns the ``(n, 3)`` probabilities a compiled model gives the rows of ``df``, each row scored by the heads
+    of its genotyping regime (``features.genotyping_regime_of``) and rounded the way ExpansionHunter writes them; NaN
+    for the rows of a regime the model has no heads for.
 
     Args:
         df: Rows with the model's inputs, ``genotyping_branch`` and ``spanning_at_called``.
-        model: The serialized model (``load``).
-        model_path: Its path, for ``feature_names_of``'s messages.
+        compiled: The compiled model (``compile_model`` or ``load_compiled``).
     """
     regime = features.genotyping_regime_of(df["genotyping_branch"].to_numpy(object),
                                            df["spanning_at_called"].to_numpy(float))
     proba = np.full((len(df), N_CLASSES), np.nan)
-    for name, (comp, branch, names) in compile_model(model, model_path)["regimes"].items():
+    for name, (comp, branch, names) in compiled["regimes"].items():
         mask = regime == name
         if mask.any():
             X, _ = features.build_matrix(df[mask], branch, names)
             proba[mask] = round_like_emitted(predict_proba_json(comp, X))
     return proba
+
+
+def predict_proba_by_genotyping_regime(df, model, model_path):
+    """``predict_proba_of_compiled`` of a serialized model (``load``), ``model_path`` being its path, for
+    ``feature_names_of``'s messages."""
+    return predict_proba_of_compiled(df, compile_model(model, model_path))

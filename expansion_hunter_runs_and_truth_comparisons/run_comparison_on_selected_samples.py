@@ -21,9 +21,7 @@ Inputs per sample, all produced by earlier steps:
     {TRUTH_DIR}/{sample_id}/{sample_id}.tandem_repeat_genotypes.tsv.gz
                                                              str-truth-set-v2's truth pipeline
                                                              (filter_vcfs_v2/run_filter_vcf_to_tandem_repeats.py
-                                                             on this catalog), copied there; earlier truth
-                                                             folders came from
-                                                             archive/run_truth_genotyping_on_selected_samples.py
+                                                             on this catalog), copied there
     the sample's high_confidence_bed_path                     DipCall, run previously; must come from the
                                                              same DipCall run as the truth VCF
 
@@ -69,6 +67,9 @@ OUTPUT_DIR = ("gs://tandem-repeat-explorer/tool_genotype_quality/"
 CPU = 2
 MEMORY = "highmem"
 STORAGE = "20Gi"
+# About 3x the slowest of the 270 jobs in two 135-sample runs on the whole TRExplorer v2.1 catalog: 46.5 minutes for
+# NA12878 (44 of them in compare_eh_to_truth.py, peak RSS 2.5 GB), median 31-33 minutes, measured on 2026-11-01.
+TIMEOUT_HOURS = 2.5
 
 
 def upload_comparison_script(dry_run):
@@ -148,6 +149,7 @@ for _, row in df.iterrows():
         cpu=CPU,
         memory=MEMORY,
         storage=STORAGE,
+        timeout=TIMEOUT_HOURS * 3600,
         localize_by=Localize.GSUTIL_COPY,
         output_dir=os.path.join(args.output_dir, row.sample_label),
     )

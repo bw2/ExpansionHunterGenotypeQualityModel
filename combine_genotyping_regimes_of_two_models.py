@@ -1,12 +1,11 @@
 """Builds a genotype quality model from some genotyping regimes of one model and the remaining regimes of another.
 
 ``train.py`` fits each genotyping regime's heads independently of the other regimes', so a model whose regimes come from
-two training runs is as valid as one from a single run. ``train_model.sh`` uses this to give each regime its own
-training recipe: quick and full_spanning train with direction heads on the all-loci tables (variant-locus rows plus
-500,000 hom-ref-locus rows) and length heads on the variant-locus rows, full_nonspanning on the variant-locus tables
-(``--regimes-from-first-model quick full_spanning``). The two models must declare the same feature names and format
-version. The output is written the way ``train.py`` writes models (``model.gzipped_json``: gzip with mtime 0 and no
-file name), so the same inputs give the same bytes.
+two training runs is as valid as one from a single run. Use this to build a model whose regimes come from two
+separate training runs (``train.py --regimes``); ``train.py --recipe`` gives each regime its own settings in one run
+instead. The two models must declare the same feature names and format version. The output is written the way
+``train.py`` writes models (``model.gzipped_json``: gzip with mtime 0 and no file name), so the same inputs give the
+same bytes.
 
 Usage:
     python3 combine_genotyping_regimes_of_two_models.py \\

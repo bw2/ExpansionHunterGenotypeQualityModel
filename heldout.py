@@ -11,8 +11,8 @@ TRExplorer v2.1 catalog, ``dataset.EH_RESULTS_ROOT``) supplies all three genotyp
 
 corrected call = ``round(eh / LCF)`` (q-median head); the gate applies it only where ``pOk < 0.5``
 (direction head), else keeps raw EH. The MAE is a running sum, but the exact pooled median retains
-every kept allele's ``|error|`` in RAM (bounded by ``--max-alleles-per-sample``), so peak memory grows
-with the total kept alleles. ``main()`` writes a standalone ``report/heldout.json`` benchmark dump.
+every kept allele's ``|error|`` in RAM (bounded by ``--max-alleles-per-sample`` per sample and genotyping
+regime), so peak memory grows with the total kept alleles. ``main()`` writes a standalone ``report/heldout.json`` benchmark dump.
 The report's held-out HPRC section is NOT fed from that file -- it is produced by
 ``gen_datasets.py --dataset heldout_hprc``, which reuses ``run_eval`` here to emit the
 ``report/eval_heldout_hprc.json`` / ``report/stacked_heldout_hprc.json`` artifacts ``report.py`` consumes.
@@ -350,7 +350,8 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
     independently at ``cap`` eligible rows (so ``quick`` does not starve ``full_nonspanning``). Reads only the
     narrow eligibility + regime columns first to select the exact seeded per-regime rows, gathers any
     homozygous rank-1 twins so ``dataset.label_and_filter`` folds their truth and records ``hom_twin_true``,
-    then materializes only those rows from the feature batches.
+    then materializes only those rows from the feature batches. When no regime has more than ``cap`` eligible
+    rows, the whole parquet is read.
     """
     pf = pq.ParquetFile(parquet_path)
     schema_cols = pf.schema_arrow.names
@@ -456,19 +457,9 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
                 columns=["_sample_slot"]).reset_index(drop=True)
             return df_labeled
 
-    df, _ = dataset.label_and_filter(
+    return dataset.label_and_filter(
         dataset.variant_locus_rows(pd.read_parquet(parquet_path, columns=read_cols)),
-        keep_hom_twin_true=True)
-    if cap:
-        parts = []
-        for regime in features.GENOTYPING_REGIMES:
-            sub = df[df["genotyping_regime"] == regime]
-            if len(sub) > cap:
-                sub = sub.sample(cap, random_state=20260616)
-            if len(sub):
-                parts.append(sub)
-        df = pd.concat(parts, ignore_index=True) if parts else df.iloc[:0].reset_index(drop=True)
-    return df
+        keep_hom_twin_true=True)[0]
 
 
 def _loci_from_fast_path_df(df, pok):
@@ -477,6 +468,8 @@ def _loci_from_fast_path_df(df, pok):
     per_row = pd.DataFrame({
         "locus_id": df["locus_id"], "pok": pok,
         "eh_distance": np.abs(df["eh"].to_numpy(float) - reference),
+        # ANALYSIS_OK[imputation]: nothing is imputed. The per-locus max below skips a NaN truth allele, and a
+        # locus with no truth allele gets a NaN distance, which is never a miss.
         "truth_distance": np.abs(pd.to_numeric(df["true"], errors="coerce").to_numpy(float) - reference),
         "one_allele": df["n_alleles"].to_numpy(float) == 1})
     loci = per_row.groupby("locus_id", sort=False).agg(pok=("pok", "mean"), eh_distance=("eh_distance", "max"),
@@ -712,7 +705,7 @@ def eval_models_single_pass(paths, model_specs, max_alleles, drop_modes=(False,)
     Args:
         paths: Held-out per-allele parquet paths.
         model_specs: List of ``(key, model_path, compiled_model)`` tuples.
-        max_alleles: Per-sample allele cap (0 or None = all).
+        max_alleles: Per-sample, per-genotyping-regime allele cap (0 or None = all).
         drop_modes: Tuple of bools (e.g. ``(False,)`` or ``(False, True)``).
 
     Returns:
@@ -733,7 +726,7 @@ def eval_models_single_pass(paths, model_specs, max_alleles, drop_modes=(False,)
     accs = {(key, d): {r: _new_acc() for r in features.GENOTYPING_REGIMES}
             for key, _, _ in model_specs for d in drop_modes}
     cap = max_alleles or None
-    print("\n==== predict + gate on %d parquet(s) (no fitting, cap %s alleles/sample) ===="
+    print("\n==== predict + gate on %d parquet(s) (no fitting, cap %s alleles/regime/sample) ===="
           % (len(paths), cap or "none"), flush=True)
     for p in paths:
         df = _load_sampled_for_eval(p, needed, cap)
@@ -778,10 +771,10 @@ def run_eval(paths, model_path, out_json, max_alleles, drop_truth_contradicted_b
     """Applies the exported model to ``paths`` (per-allele parquets) and writes ``out_json`` + its
     ``*_violin.npz``; returns the metrics dict.
 
-    Shared by the held-out benchmark (``SAMPLES``) and the per-dataset (HG002 genome / HG002 exome) evaluations so
-    every dataset produces identical artifacts (scalar metrics JSON + the violin/pdiff/lcf npz). No
-    fitting -- the deployed model is loaded from its ``.json[.gz]`` and applied with the ``pOk<0.5``
-    gate.
+    Shared by the held-out benchmark (``SAMPLES``) and the per-dataset (HG002 genome / held-out HPRC,
+    ``gen_datasets.datasets``) evaluations so every dataset produces identical artifacts (scalar metrics JSON + the
+    violin/pdiff/lcf npz). No fitting -- the deployed model is loaded from its ``.json[.gz]`` and applied with the
+    ``pOk<0.5`` gate.
 
     With ``drop_truth_contradicted_by_short_reads``, the rows whose truth genotype the person's own short reads
     contradict are left out of the capped per-sample rows, and every parquet must have been marked by
@@ -845,7 +838,8 @@ def main():
     parser.add_argument("--samples", nargs="+", default=None,
                         help="subset (default: all %d)" % len(SAMPLES))
     parser.add_argument("--max-alleles-per-sample", type=int, default=2_000_000,
-                        help="seeded per-sample allele cap for the JSON-model apply (0 = all alleles)")
+                        help="seeded per-sample, per-genotyping-regime allele cap for the JSON-model apply "
+                             "(0 = all alleles)")
     parser.add_argument("--drop-truth-labels-contradicted-by-short-reads", action="store_true",
                         help="leave out the rows whose truth the person's own short reads contradict (needs parquets "
                              "marked by check_truth_genotypes_against_short_reads.py --mark); default: score every row")

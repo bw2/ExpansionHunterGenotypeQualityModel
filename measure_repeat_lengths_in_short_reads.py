@@ -77,15 +77,7 @@ def write_regions_bed(loci, out_bed, fasta_path=None):
     padding = FLANK_BP + REGION_PADDING_BP
     keep = None
     if fasta_path is not None:
-        index = read_fasta_index(fasta_path + ".fai")
-        margin = FLANK_BP + FLANK_UNIQUENESS_WINDOW_BP
-        keep = []
-        with open(fasta_path, "rb") as fasta:
-            for locus in loci:
-                window_start = max(0, locus["start_0based"] - margin)
-                window = fetch_reference_sequence(fasta, index, locus["chrom"], window_start, locus["end"] + margin)
-                lf, rf = flanks_next_to_locus(window, window_start, locus["start_0based"], locus["end"])
-                keep.append(lf is not None and rf is not None)
+        keep = [lf is not None and rf is not None for (lf, rf), _ in reference_flanks_and_repeats(loci, fasta_path)]
     with open(out_bed, "w") as f:
         for i, locus in enumerate(loci):
             if keep is not None and not keep[i]:
@@ -170,6 +162,20 @@ def flanks_next_to_locus(reference_window, window_start, start_0based, end):
                   and len(approximate_match_positions(reference_window, flank)) == 1)
         flanks.append(flank if unique else None)
     return tuple(flanks)
+
+
+def reference_flanks_and_repeats(loci, fasta_path):
+    """Yields ((left flank, right flank), reference repeat) for each locus: its ``flanks_next_to_locus`` in the reference
+    window reaching ``FLANK_UNIQUENESS_WINDOW_BP`` beyond each flank, and its own reference bases. Reads ``fasta_path``
+    and its ``.fai`` index."""
+    index = read_fasta_index(fasta_path + ".fai")
+    margin = FLANK_BP + FLANK_UNIQUENESS_WINDOW_BP
+    with open(fasta_path, "rb") as fasta:
+        for locus in loci:
+            window_start = max(0, locus["start_0based"] - margin)
+            window = fetch_reference_sequence(fasta, index, locus["chrom"], window_start, locus["end"] + margin)
+            yield (flanks_next_to_locus(window, window_start, locus["start_0based"], locus["end"]),
+                   window[locus["start_0based"] - window_start:locus["end"] - window_start])
 
 
 def motif_rotations(motif):
@@ -330,17 +336,11 @@ def measure_loci(loci, sam_lines, fasta_path):
     Returns:
         One output row (a dict with ``OUTPUT_COLUMNS``) per locus, in the order of ``loci``.
     """
-    index = read_fasta_index(fasta_path + ".fai")
-    margin = FLANK_BP + FLANK_UNIQUENESS_WINDOW_BP
     flanks = []
     reference_mismatch_rates = []
-    with open(fasta_path, "rb") as fasta:
-        for locus in loci:
-            window_start = max(0, locus["start_0based"] - margin)
-            window = fetch_reference_sequence(fasta, index, locus["chrom"], window_start, locus["end"] + margin)
-            flanks.append(flanks_next_to_locus(window, window_start, locus["start_0based"], locus["end"]))
-            reference = window[locus["start_0based"] - window_start:locus["end"] - window_start]
-            reference_mismatch_rates.append(motif_mismatches(reference, locus["motif"]) / max(1, len(reference)))
+    for locus, (locus_flanks, reference) in zip(loci, reference_flanks_and_repeats(loci, fasta_path)):
+        flanks.append(locus_flanks)
+        reference_mismatch_rates.append(motif_mismatches(reference, locus["motif"]) / max(1, len(reference)))
     finder = LociByChromosome(loci)
     reads = [[] for _ in loci]
     n_overlapping = [0] * len(loci)

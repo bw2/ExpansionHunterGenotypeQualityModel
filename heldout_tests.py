@@ -586,6 +586,21 @@ class LoadSampledForEvalTest(unittest.TestCase):
         self.assertEqual(counts["quick"], 10)
         self.assertEqual(counts["full_nonspanning"], 6)
 
+    def test_a_parquet_whose_regimes_all_fit_under_the_cap_is_read_whole(self):
+        rows = ([_raw_feature_row(locus_id="1-%d-%d-AAA" % (100 + 10 * i, 105 + 10 * i), eh=10.0, true=12.0,
+                                  motif_size=3, genotyping_branch="quick", spanning_at_called=10.0)
+                 for i in range(30)]
+                + [_raw_feature_row(locus_id="2-%d-%d-CAG" % (100 + 10 * i, 105 + 10 * i), eh=60.0, true=80.0,
+                                    motif_size=3, genotyping_branch="full", spanning_at_called=0.0)
+                   for i in range(6)])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "S.parquet")
+            pd.DataFrame(rows).to_parquet(path)
+            # 36 rows, more than the cap, but no regime has more than 30.
+            capped = heldout._load_sampled_for_eval(path, set(rows[0].keys()), 30)
+            whole, _ = dataset.label_and_filter(pd.read_parquet(path), keep_hom_twin_true=True)
+        pd.testing.assert_frame_equal(capped, whole[capped.columns])
+
     def test_diploid_companion_mae_accounts_for_both_alleles_of_hom_call(self):
         # Hom 10/10 call on het 10/50 truth: relabeled row has true=50, hom_twin_true=10.
         # Applying LCF=0.2 (pOk=0.1) shifts both copies to 50/50 -> 1-row gated error is 0,

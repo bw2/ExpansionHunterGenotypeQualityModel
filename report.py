@@ -546,10 +546,13 @@ def _pool_fingerprint(data_dir):
     return fingerprint
 
 
-def _trained_on_spiked_samples(results, data_dir):
+def _trained_on_spiked_samples(results):
     """True when the CV of the cached ``results`` read a training folder holding spiked samples (recorded per regime,
-    ``dataset.holds_spiked_samples``); a cache from before that record falls back to ``data_dir``."""
-    return any(r.get("spiked_training_samples", dataset.holds_spiked_samples(data_dir)) for r in results)
+    ``dataset.holds_spiked_samples``). None when a regime lacks that record, which only the CV that keeps spiked
+    rows out of calibration and testing (``_real_sample_mask``) writes, so the cached metrics may include them."""
+    if any("spiked_training_samples" not in r for r in results):
+        return None
+    return any(r["spiked_training_samples"] for r in results)
 
 
 def _stale_homopolymer_regimes(results, homo_results, data_dir):
@@ -1400,10 +1403,8 @@ def _img_toggle(excluded_png, homopolymer_png, gid):
 def _feature_glossary(results):
     """Feature definition table: EVERY current feature, ordered by full_nonspanning importance rank.
 
-    Driven by ``features.feature_names`` rather than by the cached ranking. Enumerating the ranking
-    instead silently dropped any feature added after ``results.json`` was written -- the published
-    report shipped a 24-row table while the contract already had 29 features, with no warning.
-    Features the cached ranking does not cover sort last and show ``#-`` instead of a rank.
+    Driven by ``features.feature_names`` rather than by the cached ranking, so a feature added after
+    ``results.json`` was written still gets a row. Features the cached ranking does not cover sort last and show ``#-`` instead of a rank.
     """
     ranked = {r["genotyping_regime"]: r for r in
               results}[features.GENOTYPING_REGIME_FULL_NONSPANNING]["importance"]
@@ -1601,8 +1602,9 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
     ``heldout_eval_data_dir`` is only compared against it.
 
     Every plot carries a <b>Dataset</b> pill (the held-out HPRC samples, counted from the loaded
-    artifact, / HG002 genome 31x) and the <b>Homopolymers</b> pill; the accuracy-by-size stacked-bar additionally gets an
-    <b>LCF correction</b> on/off pill. Reads ``eval_<key>.json`` + ``eval_<key>_violin.npz`` (the
+    artifact, / HG002 genome 31x) and the <b>Homopolymers</b> pill; the accuracy-by-size stacked-bar additionally gets
+    <b>LCF correction</b> (raw and three pOk-gated variants), <b>Repeat Purity Filter</b> and <b>pOk Filter</b> pills.
+    Reads ``eval_<key>.json`` + ``eval_<key>_violin.npz`` (the
     apply-based eval) and ``stacked_<key>.json`` (the accuracy-by-size counts) for each dataset.
     """
     evals, violins, stacked = {}, {}, {}
@@ -1650,7 +1652,8 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
         return os.path.join(out_dir, name)
 
     import gen_datasets  # imported here, like _maybe_regenerate_dataset_artifacts does
-    # The apply-based eval scores a seeded sample of at most this many alleles per sample (heldout.run_eval).
+    # The apply-based eval scores a seeded sample of at most this many alleles per sample and genotyping regime
+    # (heldout.run_eval).
     eval_caps = sorted({e.get("max_alleles_per_sample") for e in evals.values()} - {None})
     parts = ["<h2>Accuracy by dataset</h2>",
              "<p class='note'>The exported model is applied unchanged (no fitting) to each dataset, "
@@ -1666,8 +1669,8 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                 len(heldout.FASTPATH_DIAGNOSIS_SAMPLES), ", ".join(heldout.FASTPATH_DIAGNOSIS_SAMPLES),
                 "" if not eval_caps else
                 " The accuracy table and the MAE, help-vs-hurt and error-reduction charts score a seeded "
-                "random sample of at most %s alleles per sample (homopolymers included, split out "
-                "afterwards), and the error-reduction violins keep a seeded uniform random subset (without "
+                "random sample of at most %s alleles per sample and genotyping regime (homopolymers included, "
+                "split out afterwards), and the error-reduction violins keep a seeded uniform random subset (without "
                 "replacement) of at most %s of those per sample, genotyping regime and motif stratum "
                 "(homopolymer or not), so their counts can be smaller than the "
                 "table's; the accuracy-by-size charts use a separate, larger seeded sample of whole loci "
@@ -1882,7 +1885,8 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
     """Writes the standalone HTML report embedding every plot + metric table.
 
     ``spiked_training_samples`` says whether the training folder holds spiked samples
-    (``dataset.holds_spiked_samples``), which the training-data description then covers.
+    (``dataset.holds_spiked_samples``), which the training-data description then covers; None
+    (``_trained_on_spiked_samples``) warns instead that the cross-validation metrics may include spiked rows.
     """
     css = ("body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:40px;"
            "color:#222;max-width:1180px}h1{font-size:22px}h2{font-size:17px;margin-top:34px;"
@@ -1952,7 +1956,13 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "copies of them), because healthy genomes have almost no alleles in the pathogenic range. Their truth is "
         "the constructed genotype, not an assembly. Spiked rows are used only to train: cross-validation "
         "calibration and test rows, and the held-out evaluations below, come from real samples only.</p>"
-        if spiked_training_samples else "",
+        if spiked_training_samples else
+        "<p class='note' style='color:#a33'><b>Simulated expansions:</b> this report reuses cached "
+        "cross-validation results that do not record whether their training folder held spiked samples "
+        "(simulated expanded alleles added to training people's reads), and that predate keeping spiked rows out "
+        "of cross-validation calibration and testing, so the cross-validation metrics below may include spiked "
+        "rows. Re-run <code>python3 report.py</code> to recompute them.</p>"
+        if spiked_training_samples is None else "",
         "<p class='note'><b>Truth set:</b> <code>%s</code> (TRExplorer v2.1 catalog). Per-allele true "
         "repeat counts (and repeat purity) are derived from haplotype-resolved long-read genome "
         "assemblies of the same samples (HG002, CHM1&ndash;CHM13 and the HPRC samples) aligned with "
@@ -2200,7 +2210,10 @@ def main():
                              "extraction and truth version as --model, since several of these exist "
                              "side by side")
     parser.add_argument("--out-dir", default=os.path.join(HERE, "report"))
-    parser.add_argument("--model", default="", help="model .json.gz path (for the report header)")
+    parser.add_argument("--model", default="",
+                        help="exported model .json.gz: names the report, regenerates the per-dataset artifacts with "
+                             "it, and drops artifacts made by any other model (without it, cached dataset artifacts "
+                             "are shown unchecked)")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--cv-train-cap", type=int, default=400_000,
                         help="max train rows per fold fit (test sets never capped)")
@@ -2363,7 +2376,7 @@ def main():
                 stale_contract_html=_stale_contract_warning(results, homo_results),
                 ablation_axis=ablation_axis,
                 dataset_sections_html=dataset_sections_html,
-                spiked_training_samples=_trained_on_spiked_samples(results, args.data_dir))
+                spiked_training_samples=_trained_on_spiked_samples(results))
 
 
 if __name__ == "__main__":

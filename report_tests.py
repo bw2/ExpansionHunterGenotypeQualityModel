@@ -24,7 +24,7 @@ import report as R
 
 
 def _write_png(path):
-    """Writes a tiny real PNG; ``_img`` decodes + re-encodes it, so a fake-bytes file no longer works."""
+    """Writes a tiny real PNG; ``_img`` decodes and re-encodes it, so it must be a valid image."""
     from PIL import Image
     Image.new("RGB", (4, 3), (10, 20, 30)).save(path, format="PNG")
 
@@ -108,8 +108,7 @@ class TableBuildersTest(unittest.TestCase):
         self.assertLess(html.index(">eh<"), html.index(">depth<"))  # #1 (eh) listed before #2 (depth)
 
     def test_feature_glossary_lists_every_current_feature_even_if_the_cache_is_short(self):
-        # A ranking cached before a feature was added used to silently omit that feature's row --
-        # the published report shipped 24 rows while the contract already had 29.
+        # Every current feature gets a row even when the cached ranking predates it.
         html = R._feature_glossary(_fake_results())   # its ranking covers only eh + depth
         for feat in features.FULL_FEATURES:
             self.assertIn(">%s<" % feat, html, feat)
@@ -401,13 +400,10 @@ class RenderFromCacheTest(unittest.TestCase):
     """Re-rendering describes the pool the cached CV came from, not the --data-dir it is given."""
 
     def test_spiked_training_samples_come_from_the_cache(self):
-        with tempfile.TemporaryDirectory() as data_dir:  # holds no spiked samples
-            self.assertTrue(R._trained_on_spiked_samples([{"spiked_training_samples": True}], data_dir))
-            os.makedirs(os.path.join(data_dir, "real_quick"))
-            open(os.path.join(data_dir, "real_quick", "HG002_spiked_1.parquet"), "w").close()
-            self.assertFalse(R._trained_on_spiked_samples([{"spiked_training_samples": False}], data_dir))
-            # A cache from before the record falls back to the data folder.
-            self.assertTrue(R._trained_on_spiked_samples([{}], data_dir))
+        self.assertTrue(R._trained_on_spiked_samples([{"spiked_training_samples": True}]))
+        self.assertFalse(R._trained_on_spiked_samples([{"spiked_training_samples": False}]))
+        # A cache without the record cannot say whether its CV scored spiked rows.
+        self.assertIsNone(R._trained_on_spiked_samples([{"spiked_training_samples": True}, {}]))
 
     def test_homopolymer_cache_is_compared_with_the_main_cache_s_pool(self):
         pool, other_pool = {"data_dir": "/a", "quick": [5, 1, 1]}, {"data_dir": "/a", "quick": [6, 1, 1]}
@@ -628,10 +624,13 @@ class RenderHtmlTest(unittest.TestCase):
             png = os.path.join(d, "p.png")
             _write_png(png)
             out_html = os.path.join(d, "report.html")
-            for spiked in (False, True):
+            for spiked in (False, True, None):
                 R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html, spiked_training_samples=spiked)
                 with open(out_html) as f:
-                    self.assertEqual("Simulated expansions:" in f.read(), spiked)
+                    html = f.read()
+                self.assertEqual("Simulated expansions:" in html, spiked is not False)
+                self.assertEqual("come from real samples only" in html, spiked is True)
+                self.assertEqual("may include spiked rows" in html, spiked is None)
 
 
 class SpikedSampleExclusionAndAblationCapTest(unittest.TestCase):

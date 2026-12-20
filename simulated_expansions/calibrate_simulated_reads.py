@@ -38,6 +38,9 @@ Usage:
         --billing-project PROJECT
     python3 simulated_expansions/calibrate_simulated_reads.py measure-read-errors --reference-fasta HG38_FA --bwa BWA
     python3 simulated_expansions/calibrate_simulated_reads.py simulate --reference-fasta HG38_FA --bwa BWA
+    python3 simulated_expansions/calibrate_simulated_reads.py measure-read-errors --reference-fasta HG38_FA --bwa BWA
+    # ... simulate and measure-read-errors again until the simulated reads' errors and coverage match the real ones
+    python3 simulated_expansions/calibrate_simulated_reads.py simulate --reference-fasta HG38_FA --bwa BWA
     python3 simulated_expansions/calibrate_simulated_reads.py genotype --billing-project PROJECT --gcs-dir gs://...
     python3 simulated_expansions/calibrate_simulated_reads.py compare
 """
