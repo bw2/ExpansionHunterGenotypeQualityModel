@@ -108,10 +108,10 @@ SPIKED_PEOPLE = ("HG00408", "HG00658", "HG00706", "HG01074", "HG01081", "HG01106
                  "HG02129", "HG02135", "HG02258", "HG02273", "HG02451", "HG02615", "HG02622", "HG02647", "HG02841",
                  "HG02965", "HG03041", "HG03125", "HG03239", "HG03453", "HG03492", "HG03710", "HG03816", "HG03831",
                  "HG03927", "HG04115", "HG04204", "HG04228", "NA12329", "NA12878", "NA18906", "NA19983", "NA20129")
-# ExpansionHunter-bw2 9c9e2bf (verified from the image's binary; recorded in str-analysis af13be3), the build the
+# ExpansionHunter-bw2 b44b23a (verified from the image's binary; recorded in str-analysis 61381aa), the build the
 # rebuilt training tables come from
 TRAINING_IMAGE = ("weisburd/str-analysis-with-expansion-hunter@sha256:"
-                  "6a21581760b9192f0651bc7a6d93ce275453ac62f85b2a226e5f297ed14b083b")
+                  "0cdc4d636046b949fb3b983022eac84a1880549431f0ca37a9a340af8bdf00ee")
 TRAINING_REFERENCE_FASTA = "gs://str-truth-set/hg38/ref/hg38.fa"
 # The training runs' analysis mode; --analysis-mode seeking genotypes the spiked samples with the full genotyper at
 # every locus, as seeking-mode runs do, giving full_genotyper rows at the short expansions the fast path calls.
