@@ -294,8 +294,9 @@ def extract_variant_rows(variant, locus_result, sample_id):
             # It emits one AlleleQualityMetrics entry per allele for a het call, but only ONE for a
             # homozygous or hemizygous call -- and it scores the model once per entry. So the rank-1
             # row of a hom call is a row inference can never produce: _aqm_for_allele falls back to
-            # the size match and hands it the rank-0 allele's read metrics, giving two rows with
-            # identical features (bar allele_rank) joined to two DIFFERENT truth alleles.
+            # the size match and hands it the rank-0 allele's read metrics, giving two rows that share
+            # those metrics, each with its own allele_rank and confidence interval (ci_start, ci_end,
+            # ci_width and the features derived from them), joined to two DIFFERENT truth alleles.
             # dataset.label_and_filter drops these before training; the accuracy-by-size report reads
             # the parquet directly and still sees both rows, which is what its truth join needs.
             "has_own_quality_metrics": aqm_by_number.get(rank + 1) is not None,

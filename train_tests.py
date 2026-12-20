@@ -527,23 +527,24 @@ class TrainingProvenanceTest(unittest.TestCase):
 
     def test_records_the_command_each_regimes_tables_and_the_code_version(self):
         import hashlib
-        subdirs = ("parquet", "parquet_all_loci")
+        # Each regime reads only its own branch's tables; parquet_all_loci/full.parquet is read by neither regime, so
+        # it is not written and would fail the hashing if it were read.
+        tables = ("parquet/quick.parquet", "parquet/full.parquet", "parquet_all_loci/quick.parquet")
         with tempfile.TemporaryDirectory() as data_dir:
-            for subdir in subdirs:
-                os.makedirs(os.path.join(data_dir, subdir))
-                for branch in ("quick", "full"):
-                    with open(os.path.join(data_dir, subdir, "%s.parquet" % branch), "w") as f:
-                        f.write(os.path.join(subdir, branch))
+            for table in tables:
+                os.makedirs(os.path.join(data_dir, os.path.dirname(table)), exist_ok=True)
+                with open(os.path.join(data_dir, table), "w") as f:
+                    f.write(table)
             provenance = train.training_provenance(
                 data_dir, {"quick": dict(train.RECIPE_DEFAULTS, training_population="all_loci",
                                          length_head_training_population="variant_loci"),
                            "full_nonspanning": train.RECIPE_DEFAULTS}, ["--recipe", "recipe.json"])
-        sha256 = {os.path.join(subdir, "%s.parquet" % branch):
-                  hashlib.sha256(os.path.join(subdir, branch).encode()).hexdigest()
-                  for subdir in subdirs for branch in ("quick", "full")}
-        self.assertEqual(provenance["quick"]["training_table_sha256"], sha256)
+        sha256 = {table: hashlib.sha256(table.encode()).hexdigest() for table in tables}
+        self.assertEqual(provenance["quick"]["training_table_sha256"],
+                         {table: sha256[table]
+                          for table in ("parquet/quick.parquet", "parquet_all_loci/quick.parquet")})
         self.assertEqual(provenance["full_nonspanning"]["training_table_sha256"],
-                         {table: h for table, h in sha256.items() if os.path.dirname(table) == "parquet"})
+                         {"parquet/full.parquet": sha256["parquet/full.parquet"]})
         for record in provenance.values():
             self.assertEqual(record["command"], "train.py --recipe recipe.json")
             self.assertEqual(record["data_dir"], os.path.abspath(data_dir))

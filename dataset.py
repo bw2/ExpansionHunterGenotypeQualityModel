@@ -536,8 +536,10 @@ def rebuild_command_for(path, keep_hom_ref_loci=False):
     (``_build_mark_and_assemble_commands``), assembling the training populations the folder already has; no
     ``--force``, since a plain run already rebuilds an off-contract per-source parquet (``_parquet_reusable``). A
     spiked sample's parquet (``is_spiked_sample``) comes from
-    ``simulated_expansions/spike_in_expansions.py tables`` in its work folder, with ``--analysis-mode seeking`` for one
-    in a ``tables_seeking/`` folder (where that mode's tables, named for it, are written), and one built with the
+    ``simulated_expansions/spike_in_expansions.py tables`` in its work folder (the one holding its ``tables/`` or
+    ``tables_seeking/`` folder, named in the command, so each work folder gets a command of its own), with
+    ``--analysis-mode seeking`` for one in a ``tables_seeking/`` folder (where that mode's tables, named for it, are
+    written), and one built with the
     homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) from
     ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (the plain builders would replace it
     with a plain e90307c table).
@@ -549,9 +551,11 @@ def rebuild_command_for(path, keep_hom_ref_loci=False):
     heldout_tree = os.path.basename(subdir) == "real_43"
     keep_hom_ref_loci = keep_hom_ref_loci or parquet_keeps_hom_ref_loci(path)
     if is_spiked_sample(sample):
-        return ("python3 simulated_expansions/spike_in_expansions.py tables --work-dir <the work folder of its spiked "
-                "samples>%s, then train_model.sh (or simulated_expansions/add_to_training_tables.py)"
-                % (" --analysis-mode seeking" if os.path.basename(subdir) == "tables_seeking" else ""))
+        return ("python3 simulated_expansions/spike_in_expansions.py tables --work-dir %s%s, then train_model.sh (or "
+                "simulated_expansions/add_to_training_tables.py)"
+                % (data_dir if os.path.basename(subdir) in ("tables", "tables_seeking")
+                   else "<the work folder of its spiked samples>",
+                   " --analysis-mode seeking" if os.path.basename(subdir) == "tables_seeking" else ""))
     if built_with_homopolymer_handoff_fix(path):
         return ("python3 build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly %s %s <the other "
                 "output folder and the --current-*/--old-* folders it was built from> (after rebuilding the per-source "
@@ -1696,6 +1700,22 @@ def individual_of_part(path):
 # "variant_loci" is today's recipe; "all_loci" needs per-source parquets built with --keep-hom-ref-loci.
 BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION = {"variant_loci": "parquet", "all_loci": "parquet_all_loci"}
 
+# The attrs key under which assemble_branch records the fingerprint of the per-source parquets a branch parquet is
+# assembled from (``_source_parquets_fingerprint``), which assert_parquets_up_to_date compares with theirs now.
+SOURCE_PARQUETS_ATTR = "source_parquets_fingerprint"
+
+
+def _source_parquets_fingerprint(paths):
+    """Returns the sha256 of the names of the per-source parquets ``paths`` and of the files the links among them
+    resolve to.
+
+    Removing a per-source parquet, or linking one to another file, changes it, though neither leaves a remaining file
+    newer than the branch parquet. A file that is not a link counts by its name only, so moving the data folder keeps
+    the fingerprint.
+    """
+    return hashlib.sha256(json.dumps(sorted(
+        [os.path.basename(p), os.path.realpath(p) if os.path.islink(p) else ""] for p in paths)).encode()).hexdigest()
+
 
 def assemble_branch(data_dir, branch, subdir, training_population="variant_loci",
                     drop_truth_contradicted_by_short_reads=True, accepted_judging_rules=()):
@@ -1758,6 +1778,7 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
         del part_df
     df = pd.concat(kept_parts, ignore_index=True)
     del kept_parts
+    df.attrs[SOURCE_PARQUETS_ATTR] = _source_parquets_fingerprint(parts)  # read by assert_parquets_up_to_date
     if training_population == "all_loci":
         # Every part holds the current hash's sample (checked above); assert_parquets_up_to_date reads this record.
         df.attrs[HOM_REF_LOCI_SAMPLING_ATTR] = HOM_REF_LOCI_SAMPLING
@@ -1924,13 +1945,18 @@ def check_truth_genotypes_against_short_reads_command(data_dir, heldout_data_dir
 
 def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_subdir="parquet"):
     """Exits nonzero if a branch parquet (``data_dir/<parquet_subdir>/<branch>.parquet``) is missing, older than an
-    upstream JSON/TSV, off-contract, or (for the all-loci population) holds hom-ref loci sampled by another hash.
+    upstream JSON/TSV, assembled from other per-source parquets than there now, off-contract, or (for the all-loci
+    population) holds hom-ref loci sampled by another hash.
 
-    A guard for the downstream train/report steps, covering three kinds of staleness:
+    A guard for the downstream train/report steps, covering four kinds of staleness:
 
     - **Refreshed inputs**: an upstream file whose mtime is newer than the branch parquet -- an EH
       JSON or truth-genotypes TSV that was re-downloaded, or a per-combo parquet that was rebuilt
       (see ``_upstream_source_files``) -- after the branch parquet was assembled.
+    - **Other per-source parquets**: a branch parquet whose metadata does not record the fingerprint of the per-source
+      parquets there now (``SOURCE_PARQUETS_ATTR``, recorded by ``assemble_branch``): one was removed or added, or a
+      link was pointed at another file, since it was assembled, which leaves no file newer than it when the new
+      target is older.
     - **Contract drift**: a parquet missing a feature column the contract has since gained, or holding
       float32 feature columns from the old downcasting pipeline (``parquet_contract_complaint``).
     - **Another hom-ref sample**: an all-loci branch parquet whose metadata does not record the current hom-ref
@@ -1947,6 +1973,7 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
     Raises ``SystemExit`` with an actionable message rather than silently training on stale data.
     """
     upstream = _upstream_source_files(data_dir)
+    source_parquets = _source_parquets_fingerprint(glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet")))
     for branch in branches:
         parquet = os.path.join(data_dir, parquet_subdir, "%s.parquet" % branch)
         if not os.path.exists(parquet):
@@ -1959,6 +1986,12 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
             sys.exit("ERROR: %s is STALE -- %d upstream file(s) are newer than it (e.g. %s). "
                      "Re-run %s to rebuild it."
                      % (parquet, len(newer), newer[0], command_that_builds_branch_parquets(data_dir, parquet_subdir)))
+        if pd.read_parquet(parquet, columns=[]).attrs.get(SOURCE_PARQUETS_ATTR) != source_parquets:
+            sys.exit("ERROR: %s does not record being assembled from the per-source parquets in %s now: one was "
+                     "removed, added or linked to another file since, or it was assembled before this was recorded. "
+                     "Re-run %s to rebuild it."
+                     % (parquet, os.path.join(data_dir, SOURCE_SUBDIR),
+                        command_that_builds_branch_parquets(data_dir, parquet_subdir)))
         complaint = parquet_contract_complaint(parquet)
         if complaint:
             sys.exit("ERROR: %s does not match the current feature contract -- %s. Re-run %s to rebuild it."

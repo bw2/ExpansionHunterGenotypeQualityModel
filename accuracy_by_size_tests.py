@@ -1,12 +1,14 @@
-"""Tests for accuracy_by_size.py's prediction-sharing rule.
+"""Tests for accuracy_by_size.py: allele categorization (including the corrected categories and the re-pairing of
+corrected calls with the truth), the pOk strata, the locus cohort, reference repeat counts, the size bins, the bin
+counts every plotted slice is drawn from (against a row-by-row tally) and the plot title.
 
-``categorize_parquet`` itself needs a real parquet plus a real exported model, so it is exercised
-end to end by the report pipeline, apart from one tiny parquet scored with the model's predictions
-mocked. What IS unit-tested is the rule that decides
-which alleles get a model prediction: ExpansionHunter makes one prediction per allele it scores
-(one for a whole homozygous call), while this report keeps both genotype copies for its truth join,
+They also test the rule that decides which alleles get a model prediction: ExpansionHunter makes one prediction per
+allele it scores (one for a whole homozygous call), while this report keeps both genotype copies for its truth join,
 so a copy without its own quality metrics must inherit its twin's prediction rather than getting an
 independently-scored one the deployed binary would never emit.
+
+``categorize_parquet`` itself needs a real parquet plus a real exported model, so it is exercised end to end by the
+report pipeline, apart from one tiny parquet scored with the model's predictions mocked.
 """
 
 import os

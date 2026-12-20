@@ -619,7 +619,7 @@ def _sha256_of_file(path):
 
 def training_provenance(data_dir, settings_by_regime, training_args):
     """Returns ``{regime: what it is trained from}`` for the regimes of ``settings_by_regime``: the command, the
-    regime's training tables (``training_parquet_subdirs``) and the code version.
+    regime's training tables (its branch's table in each of its ``training_parquet_subdirs``) and the code version.
 
     Stored per regime under the model's ``training_provenance`` key (ExpansionHunter skips unknown top-level
     objects), so a shipped model can be traced back to, and retrained from, its exact inputs. Each table is hashed
@@ -630,16 +630,15 @@ def training_provenance(data_dir, settings_by_regime, training_args):
         return subprocess.run(["git", "-C", HERE] + list(cmd), capture_output=True, text=True, check=True).stdout
     diff = git("diff", "HEAD")
     commit = git("rev-parse", "HEAD").strip()
-    tables = {}
-    for subdir in sorted(training_parquet_subdirs(settings_by_regime.values())):
-        for branch in ("quick", "full"):
-            path = os.path.join(data_dir, subdir, "%s.parquet" % branch)
-            tables[os.path.join(subdir, "%s.parquet" % branch)] = _sha256_of_file(path)
+    tables_by_regime = {regime: [os.path.join(subdir, "%s.parquet" % features.GENOTYPING_REGIME_BRANCH[regime])
+                                 for subdir in sorted(training_parquet_subdirs([settings]))]
+                        for regime, settings in settings_by_regime.items()}
+    sha256_by_table = {table: _sha256_of_file(os.path.join(data_dir, table))
+                       for table in sorted({t for tables in tables_by_regime.values() for t in tables})}
     return {regime: {
         "command": " ".join(["train.py"] + training_args),
         "data_dir": os.path.abspath(data_dir),
-        "training_table_sha256": {table: sha256 for table, sha256 in tables.items()
-                                  if os.path.dirname(table) in training_parquet_subdirs([settings])},
+        "training_table_sha256": {table: sha256_by_table[table] for table in tables_by_regime[regime]},
         "model_repo_commit": commit,
         "model_repo_uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
         "trained_on": datetime.date.today().isoformat(),

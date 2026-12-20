@@ -137,6 +137,19 @@ def _sampled(a, idx):
     return a[idx].astype(np.float64)
 
 
+def _truth_paired_by_size(calls, true, locus_ids):
+    """Returns the truth allele (of ``true``) that each of ``calls`` pairs with by size among the rows of its locus
+    (``locus_ids``).
+
+    Each locus's truth alleles pair with its raw calls in row order, but a correction can reverse its two calls, so
+    the unphased genotype the gate emits is paired with the truth by size, as accuracy_by_size pairs it.
+    """
+    import accuracy_by_size  # here, not at the top, since it imports matplotlib
+    paired = np.empty_like(true)
+    paired[accuracy_by_size._truth_order_source(calls, true, pd.factorize(locus_ids)[0])] = true
+    return paired
+
+
 def _accumulate_predictions(acc, sub, lcf, proba, sample_name):
     """Folds precomputed rounded ``(lcf, proba)`` predictions for ``sub`` into ``acc``."""
     eh = sub["eh"].to_numpy(float)
@@ -152,14 +165,18 @@ def _accumulate_predictions(acc, sub, lcf, proba, sample_name):
     d_gated = np.abs(true - corrected)
     d_corr = np.abs(true - true_pred)                      # ungated correction (helped/hurt + reduction)
     red = d_raw - d_corr                                   # signed error reduction (>0 = corrected closer)
-    # Companion 2-allele diploid error: for a diploid homozygous call, the single emitted (pOk, LCF) applies to
-    # both copies, so add the non-selected truth allele's error (hom_twin_true) when present.
+    # Companion 2-allele diploid error: each gated call against the truth allele it pairs with by size among its
+    # locus's calls in ``sub`` (``_truth_paired_by_size``; a locus whose two alleles fall in different genotyping
+    # regimes keeps its row order, so no regime is scored on another regime's correction). For a diploid homozygous
+    # call, the single emitted (pOk, LCF) applies to both copies, so add the non-selected truth allele's error
+    # (hom_twin_true) when present.
     twin_true = (sub["hom_twin_true"].to_numpy(float) if "hom_twin_true" in sub.columns
                  else np.full(len(sub), np.nan))
     has_twin = np.isfinite(twin_true)
     n_dip_row = 1 + has_twin.astype(int)
     d_raw_dip_row = d_raw + np.where(has_twin, np.abs(twin_true - eh), 0.0)
-    d_gated_dip_row = d_gated + np.where(has_twin, np.abs(twin_true - corrected), 0.0)
+    d_gated_dip_row = (np.abs(_truth_paired_by_size(corrected, true, sub["locus_id"].to_numpy()) - corrected)
+                       + np.where(has_twin, np.abs(twin_true - corrected), 0.0))
     dir_code_all = sub["dir_code"].to_numpy(int)
     homo = motif == 1
     totals = acc["per_sample"].setdefault(sample_name, [0, 0.0, 0, 0.0])

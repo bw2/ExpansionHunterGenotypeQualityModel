@@ -103,6 +103,19 @@ def _real_sample_mask(df):
     return ~df["individual"].isin([i for i in df["individual"].unique() if dataset.is_spiked_sample(i)]).to_numpy()
 
 
+def _fold_masks(df, fold):
+    """Returns ``fold``'s ``(train, calib, test)`` boolean row masks over ``df``, each selecting rows by chromosome.
+
+    Test and calibration rows estimate real-genome frequencies, so only representative rows from real (non-spiked)
+    samples qualify; quota top-up and spiked rows only join training.
+    """
+    chrom = df["chrom"].astype(str)
+    rep_real = df["representative"].to_numpy(bool) & _real_sample_mask(df)
+    return (chrom.isin(set(fold["train"])).to_numpy(),
+            chrom.isin(set(fold["calib"])).to_numpy() & rep_real,
+            chrom.isin(set(fold["test"])).to_numpy() & rep_real)
+
+
 def collect_oof(df, genotyping_regime, branch, folds, train_cap):
     """Runs 5-fold OOF training for one genotyping_regime; returns pooled per-row arrays + importance.
 
@@ -123,13 +136,8 @@ def collect_oof(df, genotyping_regime, branch, folds, train_cap):
                            "dir_code", "tol_repeats")}
     ranked = ranked_dir = None
     held_cap = max(1, train_cap // 5) if train_cap else None
-    # Test and calibration rows estimate real-genome frequencies, so only representative rows from
-    # real (non-spiked) samples qualify; quota top-up and spiked rows only join training.
-    rep_real = df["representative"].to_numpy(bool) & _real_sample_mask(df)
     for i, f in enumerate(folds):
-        m_tr = chrom.isin(set(f["train"])).to_numpy()
-        m_ca = chrom.isin(set(f["calib"])).to_numpy() & rep_real
-        m_te = chrom.isin(set(f["test"])).to_numpy() & rep_real
+        m_tr, m_ca, m_te = _fold_masks(df, f)
         if not m_te.any() or not m_tr.any() or not m_ca.any():
             continue
         # train.py's default recipe (train.fit_heads with its defaults), so these metrics describe a model trained
@@ -235,14 +243,10 @@ def _ablation_split(df, branch, fold):
         ``(Xtr, Xca, Xte, tr_idx, ca_idx, te_idx)`` -- three feature matrices carrying every
         feature column, plus the integer row index arrays the caller uses to slice its own labels.
     """
-    chrom = df["chrom"].astype(str)
-    # Test and calibration rows must be representative real-sample rows (see collect_oof); training
-    # may use every row.
-    rep_real = df["representative"].to_numpy(bool) & _real_sample_mask(df)
-    tr_idx = train._cap(np.where(chrom.isin(set(fold["train"])).to_numpy())[0], ABLATION_TRAIN_CAP, SEED)
-    ca_idx = train._cap(np.where(chrom.isin(set(fold["calib"])).to_numpy() & rep_real)[0],
-                       ABLATION_CALIB_CAP, SEED + 1)
-    te_idx = train._cap(np.where(chrom.isin(set(fold["test"])).to_numpy() & rep_real)[0], ABLATION_TEST_CAP, SEED)
+    m_tr, m_ca, m_te = _fold_masks(df, fold)
+    tr_idx = train._cap(np.where(m_tr)[0], ABLATION_TRAIN_CAP, SEED)
+    ca_idx = train._cap(np.where(m_ca)[0], ABLATION_CALIB_CAP, SEED + 1)
+    te_idx = train._cap(np.where(m_te)[0], ABLATION_TEST_CAP, SEED)
     Xtr, _ = features.build_matrix(df.iloc[tr_idx], branch)
     Xca, _ = features.build_matrix(df.iloc[ca_idx], branch)
     Xte, _ = features.build_matrix(df.iloc[te_idx], branch)
@@ -955,11 +959,12 @@ def plot_roc(oof, out_png, title_tag="non-homopolymer"):
                       chance_diagonal=True)
 
 
-# Short x-axis labels for the 27 signed call-error bins of accuracy_by_size.xbin (bin 13 = the no-change "0" bin).
-_DELTA_BIN_LABELS = ("≤-31", "-30:-26", "-25:-21", "-20:-19", "-18:-17", "-16:-15", "-14:-13",
-                     "-12:-11", "-10:-9", "-8:-7", "-6:-5", "-4:-3", "-2:-1", "0", "1:2", "3:4",
-                     "5:6", "7:8", "9:10", "11:12", "13:14", "15:16", "17:18", "19:20", "21:25",
-                     "26:30", "≥31")
+# Short x-axis labels for the signed call-error bins of accuracy_by_size.xbin, built from its upper-inclusive bin
+# edges: "≤-31", "-30:-26", ..., "0", "1:2", ..., "≥31".
+_DELTA_BIN_LABELS = (("≤%d" % ABS._X_UPPER[0],)
+                     + tuple("%d" % hi if lo == hi else "%d:%d" % (lo, hi)
+                             for lo, hi in zip(ABS._X_UPPER[:-1] + 1, ABS._X_UPPER[1:]))
+                     + ("≥%d" % (ABS._X_UPPER[-1] + 1),))
 _PROB_ROWS = (("pOk", "p_ok"), ("pTooLong", "p_long"), ("pTooShort", "p_short"))
 _DELTA_VIOLIN_CAP = 20_000  # per-bin alleles sampled for the KDE only (determinism via SEED)
 
@@ -971,7 +976,8 @@ def plot_prob_violins(oof, out_png, title_tag="non-homopolymer"):
     Each cell holds one violin per delta bin (``delta = round(eh) - round(true)``, the per-allele EH
     call error in repeat units), so a column reads left (EH undercalls, call too short) to right (EH
     overcalls, call too long), with the dashed line at the no-error ``0`` bin. Violins are colored by
-    delta (undercall -> overcall); per-bin allele counts are capped for the KDE only.
+    delta (undercall -> overcall); per-bin allele counts are capped for the KDE only, and each median is over all of
+    its bin's alleles.
 
     Args:
         oof: Dict of ``<genotyping_regime>__{p_ok,p_long,p_short,delta}`` arrays (the dir_oof npz).
@@ -991,16 +997,21 @@ def plot_prob_violins(oof, out_png, title_tag="non-homopolymer"):
         for ri, (pname, pkey) in enumerate(_PROB_ROWS):
             ax = axes[ri][ci]
             p = np.asarray(oof["%s__%s" % (r, pkey)], dtype=float)
-            data = []
+            data, medians = [], []
             for b in range(nb):
                 vals = p[bin_idx == b]
+                if vals.size:
+                    medians.append(np.median(vals))
                 if vals.size > _DELTA_VIOLIN_CAP:
                     vals = vals[rng.choice(vals.size, _DELTA_VIOLIN_CAP, replace=False)]
                 data.append(vals)
             vp = _violins_skipping_empty_bins(ax, data, colors, 0.75, widths=0.9, showextrema=False)
             if vp and "cmedians" in vp:
+                # Each non-empty bin's median line moves to the median of all its alleles, not of the KDE sample.
+                vp["cmedians"].set_segments([[(seg[0][0], m), (seg[1][0], m)]
+                                             for seg, m in zip(vp["cmedians"].get_segments(), medians)])
                 vp["cmedians"].set_color("k"); vp["cmedians"].set_linewidth(0.8)
-            ax.axvline(14, color="k", lw=0.8, ls="--", alpha=0.5)  # the "0" (no-change) bin
+            ax.axvline(ABS.X_LABELS.index("0") + 1, color="k", lw=0.8, ls="--", alpha=0.5)  # the no-change bin
             ax.set_ylim(-0.02, 1.02); ax.grid(axis="y", alpha=0.3)
             if ri == 0:
                 _violin_counts(ax, counts, header=(ci == 0))
@@ -1175,6 +1186,21 @@ def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fonts
     ax.grid(axis="y", alpha=0.3)
 
 
+def _reduction_violins_figure(violin, out_png, key, data_of, colors, alpha, labels, label_fontsize, label_rotation,
+                              panel_width, title):
+    """Saves a row of ``_reduction_violin_panel`` panels titled ``title``: one ``panel_width``-inch-wide panel per
+    genotyping regime ``r`` whose ``{r}__{key}`` array is in ``violin``, holding the violins of ``data_of(r)``'s
+    list of arrays."""
+    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%s" % (r, key)) in violin]
+    fig, axes = plt.subplots(1, len(regs), figsize=(panel_width * len(regs), 5.8), squeeze=False)
+    for ax, r in zip(axes[0], regs):
+        _reduction_violin_panel(ax, r, data_of(r), colors, alpha, labels, label_fontsize, label_rotation,
+                                header=(ax is axes[0][0]))
+    fig.suptitle(title, fontsize=13, weight="bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
+
+
 def plot_violins(violin, out_png, thresholds=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1),
                  pfx="", title_tag="non-homopolymer", dataset_label="held-out HPRC"):
     """Violins of the per-allele signed error reduction, one panel per genotyping regime.
@@ -1188,19 +1214,14 @@ def plot_violins(violin, out_png, thresholds=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3,
     homopolymer-only ``{r}__hred/hpok``. ``title_tag`` labels the suptitle; ``dataset_label`` names
     the dataset.
     """
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%sred" % (r, pfx)) in violin]
-    fig, axes = plt.subplots(1, len(regs), figsize=(5.0 * len(regs), 5.8))
-    axes = np.atleast_1d(axes)
-    for ax, r in zip(axes, regs):
+    def by_threshold(r):
         red = np.asarray(violin["%s__%sred" % (r, pfx)], dtype=float)
         pok = np.asarray(violin["%s__%spok" % (r, pfx)], dtype=float)
-        _reduction_violin_panel(ax, r, [red[pok < t] for t in thresholds] + [red[pok >= 0.5]],
-                                ["#4c72b0"] * len(thresholds) + ["#dd8452"], 0.65,
-                                ["pOk<%g" % t for t in thresholds] + ["pOk≥0.5"], 8, 45, header=(ax is axes[0]))
-    fig.suptitle("Per-allele error reduction from LCF correction (%s), by pOk stratum — %s"
-                 % (dataset_label, title_tag), fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
+        return [red[pok < t] for t in thresholds] + [red[pok >= 0.5]]
+    _reduction_violins_figure(
+        violin, out_png, pfx + "red", by_threshold, ["#4c72b0"] * len(thresholds) + ["#dd8452"], 0.65,
+        ["pOk<%g" % t for t in thresholds] + ["pOk≥0.5"], 8, 45, 5.0,
+        "Per-allele error reduction from LCF correction (%s), by pOk stratum — %s" % (dataset_label, title_tag))
 
 
 # Raw predicted-LCF bins (correction factor; corrected = eh/LCF, so LCF=1 = no correction).
@@ -1286,19 +1307,15 @@ def plot_violins_motif(violin, out_png, dataset_label="held-out HPRC"):
     violin's median.
     ``dataset_label`` names the dataset.
     """
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__motif" % r) in violin]
-    fig, axes = plt.subplots(1, len(regs), figsize=(5.0 * len(regs), 5.8), squeeze=False)
-    for ax, r in zip(axes[0], regs):
+    def gated_by_motif(r):
         red = np.asarray(violin["%s__mred" % r], dtype=float)
         pok = np.asarray(violin["%s__mpok" % r], dtype=float)
         mbin = _motif_bin(violin["%s__motif" % r])
         gate = pok < 0.5
-        _reduction_violin_panel(ax, r, [red[gate & (mbin == b)] for b in range(len(_MOTIF_BIN_LABELS))],
-                                _MOTIF_BIN_COLORS, 0.65, _MOTIF_BIN_LABELS, 7, 0, header=(ax is axes[0][0]))
-    fig.suptitle("Per-allele error reduction at the pOk < 0.5 threshold, by motif size (%s)" % dataset_label,
-                 fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
+        return [red[gate & (mbin == b)] for b in range(len(_MOTIF_BIN_LABELS))]
+    _reduction_violins_figure(
+        violin, out_png, "motif", gated_by_motif, _MOTIF_BIN_COLORS, 0.65, _MOTIF_BIN_LABELS, 7, 0, 5.0,
+        "Per-allele error reduction at the pOk < 0.5 threshold, by motif size (%s)" % dataset_label)
 
 
 # Direction-head lean bins for the by-lean violins: pTooLong - pTooShort, from -1 (certain TOO_SHORT)
@@ -1335,19 +1352,14 @@ def plot_violins_pdiff(violin, out_png, pfx="", title_tag="non-homopolymer", dat
 def _plot_binned_reduction_violins(violin, out_png, key, interior_edges, labels, label_fontsize, title, pfx):
     """Draws ``plot_violins_pdiff`` / ``plot_violins_lcf_bins``: one panel per genotyping regime holding one
     violin of ``{r}__{pfx}red`` per bin of ``{r}__{pfx}{key}`` (``np.digitize`` on ``interior_edges``)."""
-    regs = [r for r in features.GENOTYPING_REGIMES if ("%s__%s%s" % (r, pfx, key)) in violin]
     nb = len(labels)
-    colors = plt.cm.coolwarm(np.linspace(0, 1, nb))
-    fig, axes = plt.subplots(1, len(regs), figsize=(6.0 * len(regs), 5.8), squeeze=False)
-    for ax, r in zip(axes[0], regs):
+    def binned(r):
         red = np.asarray(violin["%s__%sred" % (r, pfx)], dtype=float)
         bin_idx = np.clip(np.digitize(np.asarray(violin["%s__%s%s" % (r, pfx, key)], dtype=float), interior_edges),
                           0, nb - 1)
-        _reduction_violin_panel(ax, r, [red[bin_idx == b] for b in range(nb)], colors, 0.7, labels, label_fontsize,
-                                90, header=(ax is axes[0][0]))
-    fig.suptitle(title, fontsize=13, weight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(out_png, dpi=130, bbox_inches="tight"); plt.close(fig)
+        return [red[bin_idx == b] for b in range(nb)]
+    _reduction_violins_figure(violin, out_png, pfx + key, binned, plt.cm.coolwarm(np.linspace(0, 1, nb)), 0.7, labels,
+                              label_fontsize, 90, 6.0, title)
 
 
 # Predicted-LCF strata for the by-LCF-bin violins (corrected = eh/LCF): LCF<1 grows the call, LCF>1
@@ -2104,7 +2116,8 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
          "blue&rarr;red by delta). One violin per bin shows how the predictor's probability shifts with the "
          "call error; e.g. <code>pTooShort</code> should rise where EH undercalls and "
          "<code>pTooLong</code> where it overcalls, while <code>pOk</code> peaks near <code>0</code>. "
-         "Per-bin allele counts are capped at %s for the kernel-density estimate only.</p>"
+         "Per-bin allele counts are capped at %s for the kernel-density estimate only; each median is over "
+         "all of its bin's alleles.</p>"
          % format(_DELTA_VIOLIN_CAP, ",") if prob_violins_png else ""),
         "<h2>Relative feature importance (per allele size bucket, LCF prediction)</h2>",
         _img_toggle(importance_png, importance_homopolymer_png, "imp"),

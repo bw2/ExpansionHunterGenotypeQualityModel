@@ -60,6 +60,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 
 import numpy as np
 import pandas as pd
@@ -190,10 +191,12 @@ def _code_signature():
     return signature
 
 
-def build_one_source(current_path, old_path, out_path, individual, b1fbc23_table_path):
+def build_one_source(current_path, old_path, out_path, individual, b1fbc23_table_path, rebuild_options):
     """Writes ``out_path`` and its summary from one source's current and old per-source parquets, unless the summary
     already records the same inputs; ``b1fbc23_table_path`` is the source's old b1fbc23 table, which the replaced
-    variant loci are checked against. Returns the summary."""
+    variant loci are checked against, and ``rebuild_options`` are the build_per_source_parquets_on_hail_batch.py
+    options that rebuild the current and the old parquet, in that order, named in the error raised when either lacks
+    the current hom-ref sampling. Returns the summary."""
     inputs = {"current": _file_signature(current_path), "old (today's extraction of the b1fbc23 JSON)": _file_signature(old_path),
               "b1fbc23 table": _file_signature(b1fbc23_table_path), "code": _code_signature()}
     summary_path = out_path + SUMMARY_SUFFIX
@@ -202,12 +205,13 @@ def build_one_source(current_path, old_path, out_path, individual, b1fbc23_table
             summary = json.load(f)
         if summary["inputs"] == inputs:
             return summary
-    for path in (current_path, old_path):
+    for path, options in zip((current_path, old_path), rebuild_options):
         if dataset.lacks_current_all_loci_sample(path, keep_hom_ref_loci=True):
             raise ValueError("%s was built without hom-ref loci, or with them sampled by another hash than %s, which "
                              "homopolymer_loci_to_replace relies on; rebuild it with "
-                             "build_per_source_parquets_on_hail_batch.py --force-build-step, then --download"
-                             % (path, dataset.HOM_REF_LOCI_SAMPLING))
+                             "build_per_source_parquets_on_hail_batch.py %s --force-build-step, then "
+                             "build_per_source_parquets_on_hail_batch.py %s --download"
+                             % (path, dataset.HOM_REF_LOCI_SAMPLING, options, options))
     current_df, old_df = pd.read_parquet(current_path), pd.read_parquet(old_path)
     # The current parquets may carry the short-read truth check (check_truth_genotypes_against_short_reads.py --mark).
     # Its loci depend on the calls, which the substitution changes, so the parquets built here are marked on their own.
@@ -277,9 +281,15 @@ def main():
         b1fbc23_table_path = os.path.join(
             args.b1fbc23_training_combos_dir if current_source["name"] in training_combos else args.b1fbc23_samples_dir,
             current_source["name"] + ".parquet")
-        summary = build_one_source(current_source["local_parquet_path"], old_source["local_parquet_path"],
-                                   out_source["local_parquet_path"],
-                                   dataset.individual_of_part(current_source["local_parquet_path"]), b1fbc23_table_path)
+        summary = build_one_source(
+            current_source["local_parquet_path"], old_source["local_parquet_path"], out_source["local_parquet_path"],
+            dataset.individual_of_part(current_source["local_parquet_path"]), b1fbc23_table_path,
+            [shlex.join(["--eh-results-root", eh_results_root, "--data-dir", data_dir,
+                         "--heldout-data-dir", heldout_data_dir, "-s", current_source["name"]])
+             for eh_results_root, data_dir, heldout_data_dir in (
+                 (dataset.EH_RESULTS_ROOT, args.current_data_dir, args.current_heldout_data_dir),
+                 ("gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1", args.old_data_dir,
+                  args.old_heldout_data_dir))])
         for name, count in summary["loci"].items():
             totals[name] = totals.get(name, 0) + count
         # The loci counts in the order of the totals printed at the end.

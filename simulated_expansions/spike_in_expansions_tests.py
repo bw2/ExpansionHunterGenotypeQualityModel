@@ -891,57 +891,44 @@ class WriteSpikedReadsTest(unittest.TestCase):
 
 
 class SpikeManifestTest(unittest.TestCase):
-    def test_spiking_some_people_keeps_the_other_peoples_samples_listed(self):
-        def simulate_person(person, *_):
-            return ([{"label": "%s_spiked_0" % person, "person": person, "simulated_fragments_before_loss": 1}],
-                    {"%s_spiked_0" % person: set()})
-
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(spike, "sex_of", return_value="female"), \
+    @staticmethod
+    def spike_with_mocks(work_dir, people, loci_of_each_person, write_samples_error=None):
+        """Runs ``spike.spike`` on ``people`` with the reading of their data and the simulation mocked:
+        ``spikeable_loci`` returns ``loci_of_each_person`` in turn, ``simulate_person`` gives each person it is called
+        on one spiked sample, and ``write_samples_with_simulated_reads`` raises ``write_samples_error`` if given.
+        Returns the ``simulate_person`` mock."""
+        with mock.patch.object(spike, "sex_of", return_value="female"), \
                 mock.patch.object(spike, "person_truth_at_loci"), \
                 mock.patch.object(spike, "loci_with_truth_contradicted_by_short_reads", return_value=set()), \
-                mock.patch.object(spike, "spikeable_loci",
-                                  return_value=spikeable(LOCI.iloc[:1], 12)), \
-                mock.patch.object(spike, "simulate_person", side_effect=simulate_person), \
-                mock.patch.object(spike, "write_samples_with_simulated_reads"), \
+                mock.patch.object(spike, "spikeable_loci", side_effect=loci_of_each_person), \
+                mock.patch.object(spike, "simulate_person", side_effect=lambda person, *_: (
+                    [{"label": "%s_spiked_0" % person, "person": person, "simulated_fragments_before_loss": 1}],
+                    {"%s_spiked_0" % person: set()})) as simulate_person, \
+                mock.patch.object(spike, "write_samples_with_simulated_reads", side_effect=write_samples_error), \
                 mock.patch.object(spike, "write_truth"), mock.patch.object(spike.sim, "load_repeat_read_errors"):
+            spike.spike(people, work_dir, None, "bwa", None, None, None)
+        return simulate_person
+
+    def test_spiking_some_people_keeps_the_other_peoples_samples_listed(self):
+        with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "spiked"))
             pd.DataFrame([{"label": "A_spiked_0", "person": "A"}, {"label": "B_spiked_0", "person": "B"}]).to_csv(
                 os.path.join(d, "spiked", "manifest.tsv"), sep="\t", index=False)
-            spike.spike(["B"], d, None, "bwa", None, None, None)
+            self.spike_with_mocks(d, ["B"], [spikeable(LOCI.iloc[:1], 12)])
             manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
         self.assertEqual(sorted(manifest["label"]), ["A_spiked_0", "B_spiked_0"])
 
     def test_a_person_without_spikeable_loci_is_not_simulated(self):
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(spike, "sex_of", return_value="female"), \
-                mock.patch.object(spike, "person_truth_at_loci"), \
-                mock.patch.object(spike, "loci_with_truth_contradicted_by_short_reads", return_value=set()), \
-                mock.patch.object(spike, "spikeable_loci",
-                                  side_effect=[pd.DataFrame([]), spikeable(LOCI.iloc[:1], 12)]), \
-                mock.patch.object(spike, "simulate_person", return_value=(
-                    [{"label": "B_spiked_0", "person": "B", "simulated_fragments_before_loss": 1}],
-                    {"B_spiked_0": set()})) as simulate_person, \
-                mock.patch.object(spike, "write_samples_with_simulated_reads"), \
-                mock.patch.object(spike, "write_truth"), mock.patch.object(spike.sim, "load_repeat_read_errors"):
-            spike.spike(["A", "B"], d, None, "bwa", None, None, None)
+        with tempfile.TemporaryDirectory() as d:
+            simulate_person = self.spike_with_mocks(d, ["A", "B"], [pd.DataFrame([]), spikeable(LOCI.iloc[:1], 12)])
             manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
         self.assertEqual([call.args[0] for call in simulate_person.call_args_list], ["B"])
         self.assertEqual(manifest["label"].tolist(), ["B_spiked_0"])
 
     def test_failed_alignment_leaves_manifest_unwritten(self):
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(spike, "sex_of", return_value="female"), \
-                mock.patch.object(spike, "person_truth_at_loci"), \
-                mock.patch.object(spike, "loci_with_truth_contradicted_by_short_reads", return_value=set()), \
-                mock.patch.object(spike, "spikeable_loci", return_value=spikeable(LOCI.iloc[:1], 12)), \
-                mock.patch.object(spike, "simulate_person", return_value=(
-                    [{"label": "B_spiked_0", "person": "B", "simulated_fragments_before_loss": 1}],
-                    {"B_spiked_0": set()})), \
-                mock.patch.object(spike, "write_samples_with_simulated_reads", side_effect=RuntimeError), \
-                mock.patch.object(spike.sim, "load_repeat_read_errors"):
+        with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(RuntimeError):
-                spike.spike(["B"], d, None, "bwa", None, None, None)
+                self.spike_with_mocks(d, ["B"], [spikeable(LOCI.iloc[:1], 12)], RuntimeError)
             self.assertFalse(os.path.exists(os.path.join(d, "spiked", "manifest.tsv")))
 
 

@@ -361,6 +361,50 @@ class RunEvalTest(unittest.TestCase):
                              sorted([tuple(older["quick"]), tuple(older["full"]), tuple(older["full"])]))
 
 
+class DiploidPairingTest(unittest.TestCase):
+    def test_reversed_gated_calls_pair_with_the_truth_by_size(self):
+        # Raw 71/102 on truth 65/154, corrected to 130/86: by size, 86 pairs with 65 and 130 with 154, so the diploid
+        # gated error is (21 + 24) / 2 = 22.5, not (65 + 68) / 2 = 66.5 in row order. The emitted-entry gated MAE
+        # still scores each row against its own truth allele.
+        sub = pd.DataFrame([_raw_feature_row(eh=71.0, true=65.0, motif_size=2, dir_code=features.TOO_SHORT),
+                            _raw_feature_row(eh=102.0, true=154.0, motif_size=2, dir_code=features.TOO_SHORT,
+                                             allele_rank=1)])
+        acc = heldout._new_acc()
+        heldout._accumulate_predictions(acc, sub, np.array([71 / 130, 102 / 86]), np.tile([0.1, 0.45, 0.45], (2, 1)),
+                                        "S1")
+        fin = heldout._finalize(acc, 1)
+        self.assertAlmostEqual(fin["diploid_mae_gated"], 22.5)
+        self.assertAlmostEqual(fin["diploid_mae_raw"], 29.0)  # raw calls pair in row order: (6 + 52) / 2
+        self.assertAlmostEqual(fin["mae_gated"], 66.5)
+
+    def test_a_locus_whose_alleles_fall_in_two_regimes_keeps_its_row_order(self):
+        # Raw 10 (full_spanning, kept) / 18 (full_nonspanning, corrected to 6) on truth 7/10: each regime's call is
+        # scored against its own row's truth allele, so neither regime is scored on the other's correction.
+        rows = [_raw_feature_row(eh=10.0, true=7.0, motif_size=3, spanning_at_called=5),
+                _raw_feature_row(eh=18.0, true=10.0, motif_size=3, spanning_at_called=0, allele_rank=1)]
+        fake_model = {"feature_names": {b: features.feature_names(b)
+                                        for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
+                      "genotyping_regimes": {r: r for r in features.GENOTYPING_REGIMES}}
+
+        def predict(regime, X):
+            lcf, p_ok = (3.0, 0.1) if regime == features.GENOTYPING_REGIME_FULL_NONSPANNING else (1.0, 0.9)
+            return np.full(len(X), lcf), np.tile([p_ok, (1 - p_ok) / 2, (1 - p_ok) / 2], (len(X), 1))
+
+        with tempfile.TemporaryDirectory() as d:
+            parquet_path = os.path.join(d, "S.parquet")
+            pd.DataFrame(rows).to_parquet(parquet_path)
+            with mock.patch.object(M, "load", return_value=fake_model), \
+                 mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
+                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
+                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=predict):
+                regimes = heldout.run_eval([parquet_path], "fake_model.json.gz", os.path.join(d, "eval.json"),
+                                           max_alleles=0)["genotyping_regimes"]
+        spanning = regimes[features.GENOTYPING_REGIME_FULL_SPANNING]
+        nonspanning = regimes[features.GENOTYPING_REGIME_FULL_NONSPANNING]
+        self.assertEqual((spanning["mae_gated"], spanning["diploid_mae_gated"]), (3.0, 3.0))
+        self.assertEqual((nonspanning["mae_gated"], nonspanning["diploid_mae_gated"]), (4.0, 4.0))
+
+
 def _write_all_loci_parquet(path, rows, hom_ref_loci_sampling=dataset.HOM_REF_LOCI_SAMPLING):
     """Writes ``rows`` to ``path`` as a held-out parquet whose hom-ref loci the hash ``hom_ref_loci_sampling``
     sampled."""
@@ -636,7 +680,7 @@ class LoadSampledForEvalTest(unittest.TestCase):
         # Applying LCF=0.2 (pOk=0.1) shifts both copies to 50/50 -> 1-row gated error is 0,
         # but true 2-allele diploid error is (|50-50| + |10-50|)/2 = 20.0 (same as raw (40+0)/2 = 20.0).
         acc = heldout._new_acc()
-        sub = pd.DataFrame({"eh": [10.0], "true": [50.0], "hom_twin_true": [10.0],
+        sub = pd.DataFrame({"locus_id": ["1-1-2-AAA"], "eh": [10.0], "true": [50.0], "hom_twin_true": [10.0],
                             "motif_size": [3.0], "dir_code": [features.TOO_SHORT]})
         lcf = np.array([0.2])
         proba = np.array([[0.1, 0.0, 0.9]])

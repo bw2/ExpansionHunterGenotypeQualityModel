@@ -40,6 +40,15 @@ def write_contract_parquet(path, n_rows=1):
     return df
 
 
+def record_source_parquets(data_dir, df):
+    """Records in ``df`` the fingerprint of the per-source parquets ``data_dir`` holds now, as
+    ``dataset.assemble_branch`` does, so a branch parquet written from it passes that check of
+    ``dataset.assert_parquets_up_to_date``; returns ``df``."""
+    df.attrs[dataset.SOURCE_PARQUETS_ATTR] = dataset._source_parquets_fingerprint(
+        glob.glob(os.path.join(data_dir, dataset.SOURCE_SUBDIR, "*.parquet")))
+    return df
+
+
 def _gz_tsv(path, rows):
     """Writes ``rows`` (list of dicts) as a gzip tab-separated file with a header row."""
     df = pd.DataFrame(rows)
@@ -1227,7 +1236,9 @@ class AssembleBranchTest(unittest.TestCase):
             d = os.path.realpath(d)
             base_dir, spiked_dir = os.path.join(d, "base"), os.path.join(d, "spiked")
             base_part = os.path.join(base_dir, dataset.SOURCE_SUBDIR, "HG002_31x.parquet")
-            spiked_parts = [os.path.join(d, "work", "tables", "HG01106_spiked_%d.parquet" % i) for i in range(2)]
+            # Two parts from one spike work folder and one from a second, as train_model.sh's SPIKED_TABLES_DIRS.
+            spiked_parts = [os.path.join(d, work, "tables", "HG01106_spiked_%d.parquet" % i)
+                            for i, work in enumerate(("work", "work", "work_lower_coverage"))]
             for path in [base_part] + spiked_parts:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
             os.makedirs(os.path.join(spiked_dir, dataset.SOURCE_SUBDIR))
@@ -1245,10 +1256,14 @@ class AssembleBranchTest(unittest.TestCase):
             # The variant-only part is rebuilt in its own folder, with the hom-ref loci the all-loci population needs.
             self.assertIn("1 parquet(s) (e.g. %s) -- rebuild with: `python3 dataset.py --build-only --data-dir %s "
                           "--keep-hom-ref-loci`" % (links[0], base_dir), message)
-            # Both spiked parts are rebuilt by the spike step's tables command, named once.
+            # The spiked parts are rebuilt by the spike step's tables command, named once per work folder.
             self.assertIn("2 parquet(s) (e.g. %s, %s) -- rebuild with: python3 "
-                          "simulated_expansions/spike_in_expansions.py tables --work-dir" % (links[1], links[2]), message)
-            self.assertEqual(message.count("spike_in_expansions.py"), 1)
+                          "simulated_expansions/spike_in_expansions.py tables --work-dir %s,"
+                          % (links[1], links[2], os.path.join(d, "work")), message)
+            self.assertIn("1 parquet(s) (e.g. %s) -- rebuild with: python3 "
+                          "simulated_expansions/spike_in_expansions.py tables --work-dir %s,"
+                          % (links[3], os.path.join(d, "work_lower_coverage")), message)
+            self.assertEqual(message.count("spike_in_expansions.py"), 2)
 
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
@@ -1388,8 +1403,8 @@ class RebuildCommandForTest(unittest.TestCase):
                 os.makedirs(os.path.join(train_dir, dataset.SOURCE_SUBDIR), exist_ok=True)
                 os.symlink(path, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(path)))
             for path in (seeking, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(seeking))):
-                self.assertIn("spike_in_expansions.py tables --work-dir <the work folder of its spiked samples> "
-                              "--analysis-mode seeking,", dataset.rebuild_command_for(path))
+                self.assertIn("spike_in_expansions.py tables --work-dir %s --analysis-mode seeking,"
+                              % os.path.realpath(work), dataset.rebuild_command_for(path))
             for path in (training_mode, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(training_mode))):
                 self.assertNotIn("--analysis-mode", dataset.rebuild_command_for(path))
 
@@ -1517,7 +1532,8 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
 
     def _write_parquets(self, d):
         for b in ("quick", "full"):
-            write_contract_parquet(os.path.join(d, "parquet", "%s.parquet" % b))
+            path = os.path.join(d, "parquet", "%s.parquet" % b)
+            record_source_parquets(d, write_contract_parquet(path)).to_parquet(path, index=False)
 
     def test_missing_parquet_exits(self):
         with tempfile.TemporaryDirectory() as d, \
@@ -1610,6 +1626,36 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
                 os.utime(os.path.join(d, "parquet", "%s.parquet" % b), (newer, newer))
             dataset.assert_parquets_up_to_date(d)  # must not raise
 
+    def test_a_table_assembled_from_other_per_source_parquets_than_there_now_exits(self):
+        # add_to_training_tables.py relinks every per-source parquet but assembles only the populations asked for, so
+        # a removed part, or a link to an older file, leaves no file newer than the other population's tables.
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ()):
+            source_dir = os.path.join(d, dataset.SOURCE_SUBDIR)
+            older_b = os.path.join(d, "older", "b.parquet")
+            for path in [os.path.join(d, "parts", "%s.parquet" % name) for name in ("a", "b")] + [older_b]:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                AssembleBranchTest._all_loci_part(path)
+            os.utime(older_b, (0, 0))
+            os.makedirs(source_dir)
+            for name in ("a", "b"):
+                os.symlink(os.path.join(d, "parts", "%s.parquet" % name), os.path.join(source_dir, "%s.parquet" % name))
+
+            def check():
+                dataset.assert_parquets_up_to_date(d, branches=("quick",), parquet_subdir="parquet_all_loci")
+
+            dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR, training_population="all_loci")
+            check()  # must not raise
+            os.remove(os.path.join(source_dir, "b.parquet"))
+            os.symlink(older_b, os.path.join(source_dir, "b.parquet"))
+            with self.assertRaisesRegex(SystemExit, "does not record being assembled from the per-source parquets"):
+                check()
+            os.remove(os.path.join(source_dir, "b.parquet"))
+            with self.assertRaisesRegex(SystemExit, "does not record being assembled from the per-source parquets"):
+                check()
+            dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR, training_population="all_loci")
+            check()  # must not raise
+
     def test_an_all_loci_table_without_the_current_hom_ref_sample_exits_even_when_fresh_and_on_contract(self):
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ()):
@@ -1619,7 +1665,7 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
             for sampling in (None, "crc32", dataset.HOM_REF_LOCI_SAMPLING):
                 for b in ("quick", "full"):
                     path = os.path.join(d, "parquet_all_loci", "%s.parquet" % b)
-                    df = write_contract_parquet(path).assign(variant_locus=False)
+                    df = record_source_parquets(d, write_contract_parquet(path).assign(variant_locus=False))
                     if sampling:
                         df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = sampling
                     df.to_parquet(path, index=False)
@@ -1644,7 +1690,7 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
                         df["coverage"] = df["coverage"].astype(np.float32)
                     else:
                         df = df.drop(columns=["coverage"])
-                    df.to_parquet(path, index=False)
+                    record_source_parquets(d, df).to_parquet(path, index=False)
                 newer = max(os.path.getmtime(json_p), os.path.getmtime(tsv_p)) + 100
                 for b in ("quick", "full"):
                     os.utime(os.path.join(d, "parquet", "%s.parquet" % b), (newer, newer))

@@ -13,6 +13,7 @@ import build_per_source_parquets_with_homopolymer_handoff_fix as H
 import dataset
 
 INDIVIDUAL = "P"
+REBUILD_OPTIONS = ("--current-run-options", "--old-run-options")
 
 
 def locus_id_with_hash_fraction(below, prefix):
@@ -135,7 +136,7 @@ class BuildOneSourceTest(unittest.TestCase):
             write_with_record(CURRENT, current_path, "e90307c")
             write_with_record(OLD, old_path, "b1fbc23")
             OLD[OLD["variant_locus"]].to_parquet(table_path, index=False)
-            summary = H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+            summary = H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path, REBUILD_OPTIONS)
             self.assertEqual(summary["rows"], {"current": len(CURRENT), "out": len(CURRENT) - 2})
             self.assertEqual((summary["replaced variant-locus rows compared with the b1fbc23 table"],
                               summary["replaced variant-locus rows that differ from the b1fbc23 table"]), (2, 0))
@@ -149,27 +150,29 @@ class BuildOneSourceTest(unittest.TestCase):
             self.assertEqual(len(pd.read_parquet(out_path)), len(CURRENT) - 2)
             self.assertFalse(dataset.lacks_current_all_loci_sample(out_path, keep_hom_ref_loci=True))
             written = os.path.getmtime(out_path)
-            H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+            H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path, REBUILD_OPTIONS)
             self.assertEqual(os.path.getmtime(out_path), written)
             os.utime(old_path, (written + 10, written + 10))
-            H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+            H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path, REBUILD_OPTIONS)
             rewritten = os.path.getmtime(out_path)
             self.assertNotEqual(rewritten, written)
             with mock.patch.object(H, "_code_signature", return_value={"changed": "code"}):
-                H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+                H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path, REBUILD_OPTIONS)
             self.assertNotEqual(os.path.getmtime(out_path), rewritten)
 
-    def test_an_input_without_the_current_hom_ref_sampling_is_an_error(self):
-        for current_sampling, old_sampling in ((dataset.HOM_REF_LOCI_SAMPLING, None),
-                                               ("another hash", dataset.HOM_REF_LOCI_SAMPLING)):
+    def test_an_input_without_the_current_hom_ref_sampling_is_an_error_naming_its_rebuild_options(self):
+        for current_sampling, old_sampling, options in (
+                (dataset.HOM_REF_LOCI_SAMPLING, None, "--old-run-options"),
+                ("another hash", dataset.HOM_REF_LOCI_SAMPLING, "--current-run-options")):
             with tempfile.TemporaryDirectory() as d:
                 current_path, old_path = os.path.join(d, "current.parquet"), os.path.join(d, "old.parquet")
                 out_path, table_path = os.path.join(d, "out.parquet"), os.path.join(d, "b1fbc23.parquet")
                 write_with_record(CURRENT, current_path, "e90307c", current_sampling)
                 write_with_record(OLD, old_path, "b1fbc23", old_sampling)
                 OLD[OLD["variant_locus"]].to_parquet(table_path, index=False)
-                with self.assertRaisesRegex(ValueError, "--force-build-step"):
-                    H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+                with self.assertRaisesRegex(ValueError, "py %s --force-build-step, then .*py %s --download"
+                                            % (options, options)):
+                    H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path, REBUILD_OPTIONS)
                 self.assertFalse(os.path.exists(out_path))
 
     def test_different_column_types_are_an_error(self):
@@ -180,7 +183,7 @@ class BuildOneSourceTest(unittest.TestCase):
             OLD.to_parquet(os.path.join(d, "b1fbc23.parquet"), index=False)
             with self.assertRaises(ValueError):
                 H.build_one_source(current_path, old_path, os.path.join(d, "out.parquet"), INDIVIDUAL,
-                                   os.path.join(d, "b1fbc23.parquet"))
+                                   os.path.join(d, "b1fbc23.parquet"), REBUILD_OPTIONS)
 
 
 if __name__ == "__main__":

@@ -125,7 +125,8 @@ def judge_truth_genotype_against_reads(reads, truth_short, truth_long, motif_siz
     A locus is contradicted (``CONTRADICTING_JUDGMENTS``) only when, with >= 10 measured reads,
 
     - the reads show an allele the truth lacks, as either
-      (A) >= 4 spanning reads with base quality >= 20, >= 25% of the spanning reads, within 1 repeat of a common length
+      (A) >= 4 clean spanning reads (base quality >= 20, or none to score: -1, as for a read showing the repeat deleted,
+          whose flanks match next to each other), >= 25% of the spanning reads, within 1 repeat of a common length
           (so spread over at most 3 adjacent lengths) and >= 2 repeats and >= 3 bp from both truth alleles; or
       (B) >= 4 reads, >= 25% of the measured reads, >= 2 repeats and >= 3 bp longer than the truth's long allele, of
           which >= 3 are robust (base quality >= 20, and spanning or with the motif run at the read's sequencing 5'

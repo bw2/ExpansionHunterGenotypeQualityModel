@@ -102,10 +102,13 @@ def _fake_results():
 
 class TableBuildersTest(unittest.TestCase):
     def test_feature_glossary_ranked_by_full_nonspanning_importance(self):
-        html = R._feature_glossary(_fake_results())
-        self.assertIn("#1", html)
-        self.assertIn("eh", html)
-        self.assertLess(html.index(">eh<"), html.index(">depth<"))  # #1 (eh) listed before #2 (depth)
+        # Only full_nonspanning ranks depth above eh, so the order shows which regime's ranking was read.
+        results = [dict(r, importance=[("depth", 0.9, 0.01), ("eh", 0.5, 0.02)])
+                   if r["genotyping_regime"] == features.GENOTYPING_REGIME_FULL_NONSPANNING else r
+                   for r in _fake_results()]
+        html = R._feature_glossary(results)
+        self.assertIn("<td>#1</td><td><code>depth</code>", html)
+        self.assertLess(html.index(">depth<"), html.index(">eh<"))  # #1 (depth) listed before #2 (eh)
 
     def test_feature_glossary_lists_every_current_feature_even_if_the_cache_is_short(self):
         # Every current feature gets a row even when the cached ranking predates it.
@@ -351,6 +354,34 @@ class PlotViolinsTest(unittest.TestCase):
             R.plot_prob_violins(oof, out_png)
             self.assertTrue(os.path.exists(out_png))
 
+    def test_probability_violin_medians_use_every_allele_of_a_capped_bin(self):
+        from unittest import mock
+        # Five alleles in the "0" bin with the KDE sample capped at two: no two of them have 0.3 as their median.
+        p = np.array([0.1, 0.2, 0.3, 0.9, 1.0])
+        oof = {"quick__delta": np.zeros(5), "quick__p_ok": p, "quick__p_long": p, "quick__p_short": p}
+        drawn = []
+        draw = R._violins_skipping_empty_bins
+
+        def record(*args, **kwargs):
+            drawn.append(draw(*args, **kwargs))
+            return drawn[-1]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(R, "_DELTA_VIOLIN_CAP", 2), \
+                mock.patch.object(R, "_violins_skipping_empty_bins", side_effect=record):
+            R.plot_prob_violins(oof, os.path.join(d, "prob_violins.png"))
+        self.assertEqual(len(drawn), len(R._PROB_ROWS))
+        for vp in drawn:
+            np.testing.assert_allclose([seg[0][1] for seg in vp["cmedians"].get_segments()], [0.3])
+
+    def test_delta_bin_labels_name_the_xbin_bins(self):
+        labels = R._DELTA_BIN_LABELS
+        self.assertEqual(len(labels), len(ABS.X_LABELS))
+        self.assertEqual((labels[0], labels[ABS.X_LABELS.index("0")], labels[-1]), ("≤-31", "0", "≥31"))
+        for i, label in enumerate(labels):
+            # A label's endpoints are in its own bin, and one repeat past them is in the neighboring bins.
+            ends = [float(v) for v in label.lstrip("≤≥").split(":")]
+            self.assertEqual(ABS.xbin([ends[0] - 1, ends[0], ends[-1], ends[-1] + 1]).tolist(),
+                             [max(i - 1, 0), i, i, min(i + 1, len(labels) - 1)], label)
+
     def test_direction_leans_on_a_bin_edge_go_into_the_bin_above_it(self):
         from unittest import mock
         # 0.3 - 0.2 and 0.1 - 0.4 are 0.09999999999999998 and -0.30000000000000004 in floating point.
@@ -557,54 +588,43 @@ class DirAblationTest(unittest.TestCase):
 class DirImportanceTest(unittest.TestCase):
     """Direct coverage of the in-place column shuffle in ``_dir_importance``."""
 
-    def _fitted_two_signals(self):
-        """Fits a head where ``depth`` and ``coverage`` BOTH carry signal, ``noise`` none.
+    def _fitted(self, columns, signal_columns, threshold, seed):
+        """Fits a small direction head on standard-normal ``columns``, labeled TOO_LONG where the sum of
+        ``signal_columns`` is above ``threshold``, TOO_SHORT where it is below ``-threshold`` and OK in between.
 
-        A column that is shuffled and not restored would corrupt every feature measured after it, so
-        the later informative feature would score near zero. One informative feature cannot show
-        that; two, with the noise column last, can.
+        The fixture needs enough rows to learn a non-constant predictor with a clear signal: against
+        a constant predictor, permuting any feature is a genuine no-op and the test would assert
+        nothing.
+
+        Returns:
+            ``(dmodel, X, y)``: the head, fit on the first half of the rows and calibrated on the second,
+            and the second half's features and labels.
         """
         import pandas as pd
         import model as M
-        rng = np.random.default_rng(1)
+        rng = np.random.default_rng(seed)
         n = 4000
-        X = pd.DataFrame({"depth": rng.normal(size=n), "coverage": rng.normal(size=n),
-                          "noise": rng.normal(size=n)})
-        signal = X["depth"] + X["coverage"]
-        y = np.where(signal > 0.7, features.TOO_LONG,
-                     np.where(signal < -0.7, features.TOO_SHORT, features.OK)).astype(int)
+        X = pd.DataFrame({c: rng.normal(size=n) for c in columns})
+        signal = X[signal_columns].sum(axis=1)
+        y = np.where(signal > threshold, features.TOO_LONG,
+                     np.where(signal < -threshold, features.TOO_SHORT, features.OK)).astype(int)
         half = n // 2
         dmodel = M.train_direction(X.iloc[:half], y[:half], X.iloc[half:], y[half:])
         return dmodel, X.iloc[half:].reset_index(drop=True), y[half:]
 
     def test_a_shuffled_column_is_restored_before_the_next_feature_is_measured(self):
-        dmodel, X, y = self._fitted_two_signals()
+        # depth and coverage BOTH carry signal and noise none. A column that is shuffled and not restored
+        # would corrupt every feature measured after it, so the later informative feature would score near
+        # zero. One informative feature cannot show that; two, with the noise column last, can.
+        dmodel, X, y = self._fitted(["depth", "coverage", "noise"], ["depth", "coverage"], 0.7, 1)
         ranked = dict((f, m) for f, m, _ in R._dir_importance(dmodel, X, y, list(X.columns)))
         # Both informative features must score well above the noise one. If the shuffle of an
         # earlier column leaked, whichever informative column came after it would collapse.
         self.assertGreater(ranked["depth"], 10 * abs(ranked["noise"]) + 0.01)
         self.assertGreater(ranked["coverage"], 10 * abs(ranked["noise"]) + 0.01)
 
-    def _fitted(self):
-        """Fits a small direction head where only ``depth`` carries signal.
-
-        The fixture needs enough rows to learn a non-constant predictor with a clear signal: against
-        a constant predictor, permuting any feature is a genuine no-op and the test would assert
-        nothing.
-        """
-        import pandas as pd
-        import model as M
-        rng = np.random.default_rng(0)
-        n = 4000
-        X = pd.DataFrame({"depth": rng.normal(size=n), "noise": rng.normal(size=n)})
-        y = np.where(X["depth"] > 0.4, features.TOO_LONG,
-                     np.where(X["depth"] < -0.4, features.TOO_SHORT, features.OK)).astype(int)
-        half = n // 2
-        dmodel = M.train_direction(X.iloc[:half], y[:half], X.iloc[half:], y[half:])
-        return dmodel, X.iloc[half:].reset_index(drop=True), y[half:]
-
     def test_ranks_the_informative_feature_first_and_leaves_the_caller_frame_untouched(self):
-        dmodel, X, y = self._fitted()
+        dmodel, X, y = self._fitted(["depth", "noise"], ["depth"], 0.4, 0)
         before = X.copy()
         ranked = R._dir_importance(dmodel, X, y, list(X.columns))
         self.assertEqual([f for f, _, _ in ranked], ["depth", "noise"])
@@ -615,7 +635,7 @@ class DirImportanceTest(unittest.TestCase):
         self.assertEqual(list(before.dtypes), list(X.dtypes))
 
     def test_is_deterministic(self):
-        dmodel, X, y = self._fitted()
+        dmodel, X, y = self._fitted(["depth", "noise"], ["depth"], 0.4, 0)
         first = R._dir_importance(dmodel, X, y, list(X.columns))
         second = R._dir_importance(dmodel, X, y, list(X.columns))
         self.assertEqual(first, second)
@@ -664,7 +684,7 @@ class ImportancePanelTest(unittest.TestCase):
         del partial[1]["importance_direction"]
         self.assertEqual(R._panel_rows(partial, "importance_direction", top_n=5), ({}, {}))
 
-    def test_direction_ranking_orders_bars_by_its_own_key(self):
+    def test_direction_panel_is_drawn_when_every_regime_has_its_ranking(self):
         with tempfile.TemporaryDirectory() as d:
             out_png = os.path.join(d, "imp.png")
             self.assertTrue(R.plot_importance_panel(_fake_results(), out_png,
