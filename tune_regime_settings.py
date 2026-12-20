@@ -4,13 +4,14 @@ Each candidate (a ``train.py`` recipe entry: ``{setting: value}``) is trained on
 ``train.fit_genotyping_regime`` with the fold's test chromosomes left out (``report.make_folds``), at ``--train-cap``
 rows; ``hom_ref_locus_direction_training_rows`` is scaled by ``--train-cap / --full-train-cap`` so the hom-ref and
 variant rows keep the full-size recipe's proportions. The fold's model then scores the test chromosomes' rows of the
-regime's all-loci table:
+regime's tables (``test_rows``):
 
 - E: the spiked samples' simulated expanded alleles (``is_simulated_allele``) called correctly, share doubted
-  (pTooLong >= 0.5);
-- M_nh, M_h: the real people's representative variant-locus alleles, gated MAE (non-homopolymer, homopolymer);
-- F: the real people's representative correct calls at loci where the truth equals the reference, share flagged
-  (pOk < 0.5).
+  (pTooLong >= 0.5), of the variant-locus table, which keeps all of them (the all-loci table keeps a sample);
+- M_nh, M_h: the real people's representative variant-locus alleles of the all-loci table, gated MAE
+  (non-homopolymer, homopolymer);
+- F: the real people's representative correct calls at loci where the truth equals the reference (all-loci table),
+  share flagged (pOk < 0.5).
 
 The pooled metrics pick the regime's settings by the rule in tuning/selection_rule.md, written before any results.
 No held-out person is read: the training tables hold the training people only.
@@ -26,7 +27,6 @@ import argparse
 import json
 import os
 
-import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -35,7 +35,7 @@ import features
 import model as M
 import report
 import train
-from simulated_expansions import spike_in_expansions as spike
+from simulated_expansions import analysis_modes
 
 FULL_TRAIN_CAP = 3_000_000
 MAE_TOLERANCE = 0.01          # selection_rule.md step 1: within 1% of the best candidate
@@ -50,7 +50,7 @@ def is_simulated_allele(rows, manifest_tsvs):
     ``copies``, and a patient's ``shorter_simulated_allele_copies``, as
     ``simulated_expansions/compare_simulated_and_real_expansions.py`` finds them. A carrier's own allele and a matched
     control's alleles (no simulated allele) are not simulated alleles. A sample's table in either analysis mode (the
-    training runs' or seeking, named by ``spike_in_expansions.table_label``) takes its manifest row.
+    training runs' or seeking, named by ``analysis_modes.table_label``) takes its manifest row.
 
     Args:
         rows: Rows with ``individual``, ``locus_id``, ``true`` and ``is_spiked``.
@@ -63,9 +63,8 @@ def is_simulated_allele(rows, manifest_tsvs):
     manifest = pd.concat([pd.read_csv(path, sep="\t").reindex(
         columns=["label", "locus_id", "copies", "shorter_simulated_allele_copies"]) for path in manifest_tsvs],
         ignore_index=True)
-    manifest = pd.concat([manifest.assign(label=[spike.table_label(label, mode) for label in manifest["label"]])
-                          for mode in (spike.TRAINING_ANALYSIS_MODE, "seeking")],
-                         ignore_index=True).rename(columns={"label": "individual"})
+    manifest = manifest.assign(label=manifest["label"].map(analysis_modes.table_labels)).explode(
+        "label", ignore_index=True).rename(columns={"label": "individual"})
     unlisted = sorted(set(rows.loc[rows["is_spiked"], "individual"].astype(str)) - set(manifest["individual"]))
     if unlisted:
         raise ValueError("%d spiked samples are in no --manifest-tsv, such as %s"
@@ -77,30 +76,38 @@ def is_simulated_allele(rows, manifest_tsvs):
 
 
 def test_rows(data_dir, regime, manifest_tsvs):
-    """The regime's all-loci table rows with what scoring needs (all chromosomes; folds pick theirs), with
-    ``is_spiked`` and ``is_simulated_allele`` columns (``manifest_tsvs``: the spiked samples' simulation manifests)."""
-    branch = features.GENOTYPING_REGIME_BRANCH[regime]
-    parquet = os.path.join(data_dir, dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION["all_loci"],
-                           "%s.parquet" % branch)
+    """The regime's rows with what scoring needs (all chromosomes; folds pick theirs), with ``is_spiked`` and
+    ``is_simulated_allele`` columns (``manifest_tsvs``: the spiked samples' simulation manifests).
+
+    The real people's rows come from the regime's all-loci table, and the spiked samples' rows from its variant-locus
+    table, which keeps each spiked sample's variant loci whole (a sample has far fewer rows than the per-source cap).
+    The all-loci table keeps a spiked sample's variant locus only where its hash falls below a keep rate that depends
+    on the called size (unless the sample's table kept every hom-ref locus), so it can leave out most of the correctly
+    called simulated expansions E is measured on.
+    """
     need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
             | {"eh", "true", "dir_code", "chrom", "individual", "locus_id", "representative", "variant_locus",
                "truth_reference_repeats", "motif_size", "num_repeats_in_reference"})
-    cols = [c for c in pq.ParquetFile(parquet).schema.names if c in need]
-    df = pd.read_parquet(parquet, columns=cols, filters=[("genotyping_regime", "=", regime)])
-    spiked = np.fromiter((dataset.is_spiked_sample(i) for i in df["individual"].astype(str)), bool, len(df))
-    df["is_spiked"] = spiked
+    parts = []
+    for population, is_spiked in (("all_loci", False), ("variant_loci", True)):
+        parquet = os.path.join(data_dir, dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[population],
+                               "%s.parquet" % features.GENOTYPING_REGIME_BRANCH[regime])
+        spiked = sorted(i for i in pq.read_table(parquet, columns=["individual"])["individual"].unique().to_pylist()
+                        if dataset.is_spiked_sample(i))
+        parts.append(pd.read_parquet(
+            parquet, columns=[c for c in pq.ParquetFile(parquet).schema.names if c in need],
+            filters=[("genotyping_regime", "=", regime), ("individual", "in" if is_spiked else "not in", spiked)],
+        ).assign(is_spiked=is_spiked))
+    df = pd.concat(parts, ignore_index=True)
     df["is_simulated_allele"] = is_simulated_allele(df, manifest_tsvs)
-    return df.reset_index(drop=True)
+    return df
 
 
 def score_fold(df, qreg, dmodel, branch, names):
     """Per-row pOk, pTooLong and gated call of ``df`` under one fold's heads."""
     X, _ = features.build_matrix(df, branch, names)
-    proba, raw = M.predict_proba_and_raw_proba(dmodel, X)
+    proba, gated = M.predict_proba_and_gated_call(qreg, dmodel, X, df["eh"].to_numpy(float))
     proba = M.round_like_emitted(proba)
-    lcf = M.round_like_emitted(M.predict_lcf(qreg, X, dir_raw_proba=raw))
-    eh = df["eh"].to_numpy(float)
-    gated = np.where(proba[:, features.OK] < 0.5, np.round(eh / lcf), eh)
     return proba[:, features.OK], proba[:, features.TOO_LONG], gated
 
 
@@ -166,10 +173,9 @@ def main():
         candidates = json.load(f)[args.regime]
     settings = {name: train.regime_settings_from_recipe({args.regime: c})[args.regime]
                 for name, c in candidates.items()}
-    # Exits, as train.py does, if a table the candidates train on or the folds are scored on (all loci) is missing,
-    # stale or off-contract.
-    for subdir in sorted(train.training_parquet_subdirs(settings.values())
-                         | {dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION["all_loci"]}):
+    # Exits, as train.py does, if a table the candidates train on or the folds are scored on (the real people's rows of
+    # the all-loci table, the spiked samples' of the variant-locus table) is missing, stale or off-contract.
+    for subdir in sorted(dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.values()):
         dataset.assert_parquets_up_to_date(args.data_dir, branches=(features.GENOTYPING_REGIME_BRANCH[args.regime],),
                                            parquet_subdir=subdir)
     rows = test_rows(args.data_dir, args.regime, args.manifest_tsv)

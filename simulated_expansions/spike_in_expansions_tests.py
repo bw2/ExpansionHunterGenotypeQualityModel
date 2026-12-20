@@ -396,9 +396,6 @@ class AnalysisModeNamingTest(unittest.TestCase):
     def test_the_training_mode_keeps_the_original_names_and_other_modes_get_their_own(self):
         self.assertEqual(spike.output_json_name("optimized-streaming"), "expansion_hunter.json.gz")
         self.assertEqual(spike.output_json_name("seeking"), "expansion_hunter.seeking.json.gz")
-        self.assertEqual(spike.table_label("HG00408_spiked_7", "optimized-streaming"), "HG00408_spiked_7")
-        self.assertEqual(spike.table_label("HG00408_spiked_7", "seeking"), "HG00408_spiked_1000007")
-        self.assertTrue(dataset.is_spiked_sample(spike.table_label("HG00408_spiked_7", "seeking")))
 
     def test_spiked_sample_numbers_take_the_offset(self):
         locus = {"locus_id": "L1", "chrom": "chr1", "start_0based": 100, "end": 130, "expanded_motif": "CAG",

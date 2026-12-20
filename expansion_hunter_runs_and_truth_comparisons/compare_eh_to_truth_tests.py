@@ -325,6 +325,9 @@ class CompareEhToTruthTests(unittest.TestCase):
         arrays = self.compare({lid: (None, [])}, {lid: (10, 10)})
         self.assertEqual(arrays["has_call"][0], 0)
         self.assertEqual(arrays["has_truth"][0], 0)
+        # Coverage and read counts are kept only where has_call, though this locus reports both.
+        for name in ("coverage", "n_spanning_reads", "n_flanking_reads", "n_irr_reads"):
+            self.assertEqual(arrays[name][0], 0, name)
 
     def test_locus_id_absent_from_the_catalog_is_an_error(self):
         with self.assertRaises(ValueError):

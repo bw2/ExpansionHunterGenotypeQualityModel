@@ -30,8 +30,15 @@ one checkpoint interval of genotyping.
 
 short_read_samples_with_truth_data.tsv is the table of the 135 short-read samples for the genotype-quality model
 (keyed by sample_label, so HG002 at 10x/20x/31x are separate samples), copied on 2026-10-01 from the table the earlier
-runs were launched from and given a truth VCF column. A run with a different ExpansionHunter image or catalog needs its
-own --output-dir (the eh_run.json check below refuses to mix them), e.g.:
+runs were launched from and given a truth VCF column. It names reads in access-controlled buckets, so it is kept out of
+the repository (.gitignore; a copy is in gs://bw-proj/code/ExpansionHunterGenotypeQualityModel/). Its columns are
+sample_label, sample_id, sex ("male"/"female"), reads_path and reads_index_path (the CRAM and its index), and
+high_confidence_vcf_path and high_confidence_bed_path (the sample's DipCall output). This script reads sample_label,
+sex, reads_path and reads_index_path. A table without a sample_label column, such as tandem-repeat-explorer's
+selected_1kGP_samples.tsv, needs sample_id, Gender, cram_path and crai_path instead.
+
+A run with a different ExpansionHunter image or catalog needs its own --output-dir (the eh_run.json check below refuses
+to mix them), e.g.:
 
     python3 run_expansion_hunter_on_selected_samples.py --no-wait \\
         --output-dir gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1_eh_<commit>
@@ -39,8 +46,8 @@ own --output-dir (the eh_run.json check below refuses to mix them), e.g.:
 Memory is highmem (13GB at cpu=2) because peak RSS on the whole catalog was ~10.7GB in the
 2026-08-01 benchmark.
 
-Sample sex is read from the sample table's Gender column ("male"/"female") and passed through to
---sex, per-sample -- required for correct hemizygous calling on chrX/chrY loci. tandem-repeat-explorer's
+Sample sex is read from the sample table's sex column (Gender in a table without sample_label) and passed
+through to --sex, per-sample -- required for correct hemizygous calling on chrX/chrY loci. tandem-repeat-explorer's
 select_1kGP_samples.py takes it from the assembly rather than from the 1kGP metadata sheet, which has it wrong for
 HG02300.
 

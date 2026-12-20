@@ -54,9 +54,10 @@ X_LABELS = ("-31 or more", "-26 to -30", "-21 to -25", "-19 to -20", "-17 to -18
 
 
 def xbin(true_minus_ref):
-    """Maps each (true - ref) value to a size-bin index in ``[0, len(X_LABELS))`` (rounded to int)."""
-    return np.clip(np.searchsorted(_X_UPPER, np.round(np.asarray(true_minus_ref, dtype=float)),
-                                   side="left"), 0, len(X_LABELS) - 1)
+    """Maps each (true - ref) value to a size-bin index in ``[0, len(X_LABELS))`` (rounded to int); a NaN or
+    infinite value (e.g. from a missing reference size) maps to -1, which is in no bin."""
+    v = np.round(np.asarray(true_minus_ref, dtype=float))
+    return np.where(np.isfinite(v), np.clip(np.searchsorted(_X_UPPER, v, side="left"), 0, len(X_LABELS) - 1), -1)
 
 
 def classify(d, n, drr_truth, drr_tool, is_ref_allele, is_hom_ref):
@@ -147,18 +148,16 @@ def _gate_mask(lcf, pok, non_spanning, gate):
     return g
 
 
-def _truth_order_source(calls, true, locus, codes=None):
+def _truth_order_source(calls, true, codes):
     """Returns ``src`` such that ``calls[src]`` pairs each locus's calls with its truth alleles by size.
 
-    Raw calls and truth alleles are both size-sorted per locus, so they pair in row order. A
-    correction can reverse a locus's two calls (10/18 corrected to 10/6), and then row order would
-    compare the 6 with the larger truth allele and the 10 with the smaller one, counting two errors
-    where the corrected unphased genotype matches both truth alleles. ``calls[src]`` puts the smallest
-    call on the smallest truth allele's row, and so on; NaN calls (no-calls) sort last. Anything
-    attached to a call (its pOk) must be moved with ``src`` too.
+    Raw calls and truth alleles are both size-sorted per locus (``codes``, one integer per locus), so
+    they pair in row order. A correction can reverse a locus's two calls (10/18 corrected to 10/6), and
+    then row order would compare the 6 with the larger truth allele and the 10 with the smaller one,
+    counting two errors where the corrected unphased genotype matches both truth alleles.
+    ``calls[src]`` puts the smallest call on the smallest truth allele's row, and so on; NaN calls
+    (no-calls) sort last. Anything attached to a call (its pOk) must be moved with ``src`` too.
     """
-    if codes is None:
-        codes = pd.factorize(locus)[0]
     pos = np.arange(len(calls))
     src = np.empty(len(calls), dtype=np.intp)
     src[np.lexsort((pos, true, codes))] = np.lexsort((pos, calls, codes))
@@ -182,7 +181,7 @@ def _categorize_paired_calls(calls, true, ref, drr_truth, locus_codes):
                     _is_hom_ref_by_codes(is_ref, locus_codes))
 
 
-def _corrected_category(raw_call, corrected_call, gated, ref, true_round, drr_truth, locus, locus_codes=None):
+def _corrected_category(raw_call, corrected_call, gated, ref, true_round, drr_truth, locus_codes):
     """Recomputes the category for the LCF-corrected scenario of one gate.
 
     The effective call is the corrected call where the gate applies, else the raw call, re-paired with
@@ -195,10 +194,8 @@ def _corrected_category(raw_call, corrected_call, gated, ref, true_round, drr_tr
     homozygous-reference status) and the re-pairing source index, which callers apply to anything
     attached to the calls, such as pOk.
     """
-    if locus_codes is None:
-        locus_codes = pd.factorize(locus)[0]
     eff = np.where(gated, corrected_call, raw_call)
-    src = _truth_order_source(eff, true_round, locus, codes=locus_codes)
+    src = _truth_order_source(eff, true_round, locus_codes)
     return _categorize_paired_calls(eff[src], true_round, ref, drr_truth, locus_codes), src
 
 
@@ -244,7 +241,8 @@ def _reference_repeats(df):
     catalog lengths do not trigger round-to-even drift in ``true - nref`` / ``eh - nref``.
     """
     # ANALYSIS_OK[imputation]: num_repeats_in_reference is null only where EH reported no reference region or
-    # motif (eh_json); it stays NaN, which classify()/xbin() handle, and is used only without truth_reference_repeats.
+    # motif (eh_json); it stays NaN, so xbin() puts the row in no size bin, and is used only without
+    # truth_reference_repeats.
     fallback = np.floor(pd.to_numeric(df["num_repeats_in_reference"], errors="coerce").to_numpy(dtype=float))
     if "truth_reference_repeats" in df.columns:
         # ANALYSIS_OK[imputation]: a missing truth reference count becomes NaN and so takes the fallback below.
@@ -312,8 +310,9 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
     # ANALYSIS_OK[imputation]: rows with non-numeric truth were dropped above, so this coercion yields no NaN.
     true = pd.to_numeric(df["true"], errors="coerce").to_numpy(dtype=float)
     nref = _reference_repeats(df)
-    # ANALYSIS_OK[imputation]: remaining eh/nref/motif/purity NaNs propagate into classify()/xbin(),
-    # which are NaN-aware by design (see their docstrings). A null eh (no-call row) -> classify "No Call".
+    # ANALYSIS_OK[imputation]: remaining eh/nref/motif/purity NaNs are kept: a null eh (no-call row) -> classify
+    # "No Call", a NaN nref -> xbin -1 (no size bin), and accumulate_all_bin_counts leaves NaN-motif rows out of
+    # every slice and NaN-purity rows out of the purity-filtered ones (see their docstrings).
     motif = pd.to_numeric(df["motif_size"], errors="coerce").to_numpy(dtype=float)
     purity = pd.to_numeric(df["purity"], errors="coerce").to_numpy(dtype=float)
     locus_codes = pd.factorize(locus)[0]
@@ -365,7 +364,7 @@ def categorize_parquet(parquet_path, model_path, corrected_cap=None, compiled_mo
         # Every applied row takes the recomputed category, not just the gated ones: correcting one
         # allele can change whether its UNGATED partner's locus is homozygous-reference, so keeping the
         # partner's raw category would leave the two alleles of one locus in contradictory bands.
-        c, src = _corrected_category(eh, corrected, g, nref, true, drr_truth, locus, locus_codes=locus_codes)
+        c, src = _corrected_category(eh, corrected, g, nref, true, drr_truth, locus_codes)
         out["category__" + key] = c.astype(object)
         # The re-paired calls carry their own pOk, so the pOk strata of this variant follow the calls.
         out["pok__" + key] = pok[src]
@@ -408,9 +407,9 @@ def accumulate_all_bin_counts(cat, acc):
     homopolymer (motif 1) or non-homopolymer alleles, those whose truth purity strictly exceeds the purity
     variant's threshold, and those whose ``pok`` (a corrected variant's own ``pok__<key>`` column, since
     its calls may have been re-paired with the truth alleles) is ``< threshold`` (``"lt"``) or
-    ``>= threshold`` (``"ge"``). Rows whose category is None are dropped. A row with NaN purity or pok (e.g. a
-    no-call) is kept by the slices that do not filter on that value (purity "off", pOk "all") and dropped by the
-    ones that do, since it fails every threshold comparison.
+    ``>= threshold`` (``"ge"``). Rows whose category is None or whose ``xbin`` is -1 (no finite true - ref) are
+    dropped. A row with NaN purity or pok (e.g. a no-call) is kept by the slices that do not filter on that value
+    (purity "off", pOk "all") and dropped by the ones that do, since it fails every threshold comparison.
     Categories and loci are factorized once and each slice is tallied with a single 2D ``np.bincount``.
     """
     nb = len(X_LABELS)
@@ -430,7 +429,7 @@ def accumulate_all_bin_counts(cat, acc):
                 for key, _, _, gate in CORRECTION_VARIANTS]
     for vk, col, pok_col in variants:
         cat_codes = pd.Categorical(cat[col], categories=CATEGORIES).codes
-        valid = cat_codes >= 0
+        valid = (cat_codes >= 0) & (xb >= 0)
         # ANALYSIS_OK[imputation]: NaN pok (a no-call or unscored allele) fails both threshold comparisons below,
         # so only the pOk-filtering slices drop it.
         pok_arr = pd.to_numeric(cat[pok_col], errors="coerce").to_numpy(dtype=float)

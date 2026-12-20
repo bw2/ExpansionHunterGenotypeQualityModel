@@ -986,8 +986,7 @@ def plot_prob_violins(oof, out_png, title_tag="non-homopolymer"):
                              sharex="col", sharey=True, squeeze=False)
     for ci, r in enumerate(regs):
         delta = np.asarray(oof["%s__delta" % r], dtype=float)
-        bin_idx = ABS.xbin(delta)
-        bin_idx[~np.isfinite(delta)] = -1  # keep NaN deltas out of the extreme-expansion bin
+        bin_idx = ABS.xbin(delta)  # -1 (no bin) for a NaN delta
         counts = [int((bin_idx == b).sum()) for b in range(nb)]  # true (pre-cap) alleles per delta bin
         for ri, (pname, pkey) in enumerate(_PROB_ROWS):
             ax = axes[ri][ci]
@@ -1093,13 +1092,17 @@ _REDUCTION_LABEL = "error reduction (repeats)\n>0 = better, <0 = worse than EH o
 
 
 def _violin_ylim(ax, data):
-    """Sets a 1-99th-percentile y-limit (with padding) so a few extreme alleles don't flatten violins."""
+    """Sets a y-limit (with padding) spanning the 1st-99th percentile of all bins pooled, so a few extreme
+    alleles don't flatten violins, widened to every non-empty bin's median, so a small bin far from the
+    others still shows its median and at least half its violin under its allele count."""
     nonempty = [d for d in data if len(d)]
     if not nonempty:
         return
     allv = np.concatenate(nonempty)
     if allv.size > 1:
+        medians = [np.median(d) for d in nonempty]
         lo, hi = np.percentile(allv, [1, 99])
+        lo, hi = min(lo, *medians), max(hi, *medians)
         pad = max(0.5, 0.1 * (hi - lo))
         ax.set_ylim(lo - pad, hi + pad)
 
@@ -1157,8 +1160,9 @@ def _violins_skipping_empty_bins(ax, data, colors, alpha, widths=0.85, showextre
 def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fontsize, label_rotation, header):
     """Draws one genotyping regime's panel of error-reduction violins, one per array in ``data``.
 
-    Adds the zero line, a 1-99th-percentile y-limit (``_violin_ylim``), ``labels`` as the x ticks, the per-violin
-    allele counts (``_violin_counts``, with its caption when ``header``), the regime as title and the y-axis label.
+    Adds the zero line, a 1-99th-percentile y-limit widened to every bin's median (``_violin_ylim``), ``labels`` as
+    the x ticks, the per-violin allele counts (``_violin_counts``, with its caption when ``header``), the regime as
+    title and the y-axis label.
     """
     _violins_skipping_empty_bins(ax, data, colors, alpha)
     ax.axhline(0, color="k", lw=0.9, ls="--")
@@ -1177,7 +1181,8 @@ def plot_violins(violin, out_png, thresholds=(0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3,
 
     reduction = |true - eh| - |true - round(eh/LCF)| (>0 = correction moved the call closer to truth). Per
     panel: one violin for each tightening gate pOk < t (blue, nested subsets) plus pOk >= 0.5 (orange,
-    where the gate keeps raw EH). Per-regime y-scale; y clipped to the 1-99th percentile.
+    where the gate keeps raw EH). Per-regime y-scale; y clipped to the 1-99th percentile, widened to every
+    violin's median.
 
     ``pfx`` selects the per-allele arrays: ``""`` -> non-homopolymer ``{r}__red/pok``, ``"h"`` ->
     homopolymer-only ``{r}__hred/hpok``. ``title_tag`` labels the suptitle; ``dataset_label`` names
@@ -1206,13 +1211,6 @@ _LCF_BIN_LABELS = ("LCF<0.5\nbig grow", "0.5–0.8\ngrow", "0.8–1.25\n~none",
                    "LCF>5\nhuge shrink")
 _LCF_BIN_COLORS = ("#3b5b8c", "#6f9bd1", "#bbbbbb", "#f0a868", "#dd8452", "#c44e52",
                    "#9e3036", "#7a1f1f")
-
-# What the alleles in each genotyping regime are (for the violin panel titles).
-_REGIME_ALLELE_DESC = {
-    features.GENOTYPING_REGIME_QUICK: "Alleles: quick genotype",
-    features.GENOTYPING_REGIME_FULL_SPANNING: "Alleles: full_spanning genotype",
-    features.GENOTYPING_REGIME_FULL_NONSPANNING: "Alleles: full_nonspanning genotype",
-}
 
 
 def plot_violins_lcf(violin, out_png, pfx="", title_tag="non-homopolymer", dataset_label="held-out HPRC"):
@@ -1246,7 +1244,7 @@ def plot_violins_lcf(violin, out_png, pfx="", title_tag="non-homopolymer", datas
             ax.set_xticks(np.arange(1, len(_LCF_BIN_LABELS) + 1))
             ax.set_xticklabels(_LCF_BIN_LABELS, fontsize=7)
             _violin_counts(ax, counts, header=(i == 0 and j == 0))
-            ax.set_title("%s (%s)" % (_REGIME_ALLELE_DESC[r], ctitle), fontsize=10, pad=_VIOLIN_COUNT_PAD)
+            ax.set_title("Alleles: %s genotype (%s)" % (r, ctitle), fontsize=10, pad=_VIOLIN_COUNT_PAD)
             if j == 0:
                 ax.set_ylabel(_REDUCTION_LABEL)
             ax.grid(axis="y", alpha=0.3)
@@ -1284,7 +1282,8 @@ def plot_violins_motif(violin, out_png, dataset_label="held-out HPRC"):
 
     One panel per genotyping regime; within each, one violin per motif-size bin (1..6 bp, 7-24 bp,
     25+ bp). Only ``pOk < 0.5`` alleles -- the stratum where the gate actually applies the LCF. Allele
-    count angled above each violin; per-regime y-scale clipped to the 1-99th percentile.
+    count angled above each violin; per-regime y-scale clipped to the 1-99th percentile, widened to every
+    violin's median.
     ``dataset_label`` names the dataset.
     """
     regs = [r for r in features.GENOTYPING_REGIMES if ("%s__motif" % r) in violin]
@@ -1316,7 +1315,7 @@ def plot_violins_pdiff(violin, out_png, pfx="", title_tag="non-homopolymer", dat
     reduction = |true - eh| - |true - round(eh/LCF)| (>0 = correction moved the call closer to truth).
     Within each panel one violin per 0.1-wide ``pTooLong - pTooShort`` bin from -1.0 (certain TOO_SHORT)
     through 0 (balanced) to +1.0 (certain TOO_LONG); violins colored blue (short) -> red (long).
-    Per-regime y-scale; y clipped to the 1-99th percentile.
+    Per-regime y-scale; y clipped to the 1-99th percentile, widened to every violin's median.
 
     ``pfx`` selects the per-allele arrays: ``""`` -> non-homopolymer ``{r}__red`` + ``{r}__pdiff``,
     ``"h"`` -> homopolymer-only ``{r}__hred`` + ``{r}__hpdiff``. ``title_tag`` labels the suptitle;
@@ -1367,7 +1366,7 @@ def plot_violins_lcf_bins(violin, out_png, pfx="", title_tag="non-homopolymer",
     Within each panel one violin per predicted-LCF stratum (0-0.2, 0.2-0.25, 0.25-0.5, 0.5-1, 1-2, 2-4,
     4-5, >5); corrected = round(eh/LCF), so LCF<1 grows the call, LCF>1 shrinks it, LCF~1 (the 0.5-1 / 1-2 bins)
     leaves it ~unchanged. Violins colored blue (grow) -> red (shrink); per-regime y-scale, y clipped to
-    the 1-99th percentile.
+    the 1-99th percentile, widened to every violin's median.
 
     ``pfx`` selects the per-allele arrays: ``""`` -> non-homopolymer ``{r}__red`` + ``{r}__lcf``,
     ``"h"`` -> homopolymer-only ``{r}__hred`` + ``{r}__hlcf``. ``title_tag`` labels the suptitle;
@@ -1705,7 +1704,8 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                 "random sample of at most %s alleles per sample and genotyping regime (homopolymers included, "
                 "split out afterwards), and the error-reduction violins keep a seeded uniform random subset (without "
                 "replacement) of at most %s of those per sample, genotyping regime and motif stratum "
-                "(homopolymer or not), so their counts can be smaller than the "
+                "(homopolymer or not; the by-motif-size violins instead draw one such subset per sample and "
+                "genotyping regime from both strata together), so their counts can be smaller than the "
                 "table's; the accuracy-by-size charts use a separate, larger seeded sample of whole loci "
                 "holding at most %s alleles per sample that ExpansionHunter scores (one per homozygous "
                 "call; the cap report.py regenerates them with), and count both copies of each "

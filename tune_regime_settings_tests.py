@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -72,7 +74,7 @@ class IsSimulatedAlleleTest(unittest.TestCase):
             manifest = os.path.join(d, "manifest.tsv")
             pd.DataFrame([["P_spiked_1", "P", "FMR1", 1, 50, None, 29]], columns=self.MANIFEST_COLUMNS).to_csv(
                 manifest, sep="\t", index=False)
-            # P_spiked_1000001: the seeking-mode table of P_spiked_1 (spike_in_expansions.table_label)
+            # P_spiked_1000001: the seeking-mode table of P_spiked_1 (analysis_modes.table_label)
             rows = pd.DataFrame([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
                                  ("P_spiked_1000001", "FMR1", 50.0), ("P_spiked_1000001", "FMR1", 29.0)],
                                 columns=["individual", "locus_id", "true"]).assign(is_spiked=True)
@@ -82,6 +84,29 @@ class IsSimulatedAlleleTest(unittest.TestCase):
         rows = pd.DataFrame([("Q_spiked_1", "FMR1", 50.0)], columns=["individual", "locus_id", "true"])
         with self.assertRaisesRegex(ValueError, "1 spiked samples are in no --manifest-tsv, such as Q_spiked_1"):
             self._is_simulated_allele(rows)
+
+
+class TestRowsTest(unittest.TestCase):
+    def test_real_peoples_rows_come_from_the_all_loci_table_and_spiked_samples_from_the_variant_locus_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            manifest = os.path.join(d, "manifest.tsv")
+            pd.DataFrame([["P_spiked_1", "FMR1", 50, None]],
+                         columns=["label", "locus_id", "copies", "shorter_simulated_allele_copies"]).to_csv(
+                manifest, sep="\t", index=False)
+            # P_spiked_1's correctly called simulated expansion at FMR1 is in the variant-locus table only: the all-loci
+            # table's sample, which depends on the called size, left it out.
+            rows_by_subdir = {"parquet": [("P", "HTT", 20.0, "quick"), ("P_spiked_1", "FMR1", 50.0, "quick"),
+                                          ("P_spiked_1", "FMR1", 50.0, "full_spanning")],
+                              "parquet_all_loci": [("P", "HTT", 20.0, "quick"), ("P", "AR", 10.0, "quick"),
+                                                   ("P_spiked_1", "HTT", 20.0, "quick")]}
+            for subdir, rows in rows_by_subdir.items():
+                os.makedirs(os.path.join(d, subdir))
+                pd.DataFrame(rows, columns=["individual", "locus_id", "true", "genotyping_regime"]).to_parquet(
+                    os.path.join(d, subdir, "quick.parquet"))
+            rows = tune.test_rows(d, "quick", [manifest])
+        self.assertEqual(
+            list(zip(rows["individual"], rows["locus_id"], rows["is_spiked"], rows["is_simulated_allele"])),
+            [("P", "HTT", False, False), ("P", "AR", False, False), ("P_spiked_1", "FMR1", True, True)])
 
 
 class ScoreFoldTest(unittest.TestCase):
@@ -145,6 +170,15 @@ class MainTest(unittest.TestCase):
         # The candidates' variant-locus table, and the all-loci table the folds are scored on, of the regime's branch
         self.assertEqual(checked, [((d,), {"branches": ("full",), "parquet_subdir": subdir})
                                    for subdir in ("parquet", "parquet_all_loci")])
+
+
+class ImportTest(unittest.TestCase):
+    def test_imports_none_of_the_simulations_dependencies(self):
+        loaded = subprocess.run(
+            [sys.executable, "-c", "import sys, tune_regime_settings; "
+             "print(sorted({'google.auth', 'pyfaidx', 'pysam', 'str_analysis'} & set(sys.modules)))"],
+            cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True, check=True).stdout
+        self.assertEqual(loaded, "[]\n")
 
 
 if __name__ == "__main__":

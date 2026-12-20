@@ -115,7 +115,12 @@ class DifferencesAtHomopolymerLociOnTheFastPathInBothTest(unittest.TestCase):
                              (2, 2, {"eh": 2}))
 
 
-def write_with_record(df, path, eh_build):
+def write_with_record(df, path, eh_build, hom_ref_loci_sampling=dataset.HOM_REF_LOCI_SAMPLING):
+    """Writes ``df`` to ``path`` with its hom-ref sampling recorded (none when ``hom_ref_loci_sampling`` is None), and
+    a sources record naming ``eh_build``."""
+    df = df.copy()
+    if hom_ref_loci_sampling is not None:
+        df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = hom_ref_loci_sampling
     df.to_parquet(path, index=False)
     with open(dataset._sources_record_path(path), "w") as f:
         json.dump({"cloud_versions": {"gs://run/%s.json.gz" % eh_build: ["md5", 1.0]},
@@ -142,6 +147,7 @@ class BuildOneSourceTest(unittest.TestCase):
             self.assertEqual(record["homopolymer_handoff_fix"]["record of the b1fbc23 extraction"]["eh_build_by_json"],
                              {"gs://run/b1fbc23.json.gz": "b1fbc23"})
             self.assertEqual(len(pd.read_parquet(out_path)), len(CURRENT) - 2)
+            self.assertFalse(dataset.lacks_current_all_loci_sample(out_path, keep_hom_ref_loci=True))
             written = os.path.getmtime(out_path)
             H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
             self.assertEqual(os.path.getmtime(out_path), written)
@@ -152,6 +158,19 @@ class BuildOneSourceTest(unittest.TestCase):
             with mock.patch.object(H, "_code_signature", return_value={"changed": "code"}):
                 H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
             self.assertNotEqual(os.path.getmtime(out_path), rewritten)
+
+    def test_an_input_without_the_current_hom_ref_sampling_is_an_error(self):
+        for current_sampling, old_sampling in ((dataset.HOM_REF_LOCI_SAMPLING, None),
+                                               ("another hash", dataset.HOM_REF_LOCI_SAMPLING)):
+            with tempfile.TemporaryDirectory() as d:
+                current_path, old_path = os.path.join(d, "current.parquet"), os.path.join(d, "old.parquet")
+                out_path, table_path = os.path.join(d, "out.parquet"), os.path.join(d, "b1fbc23.parquet")
+                write_with_record(CURRENT, current_path, "e90307c", current_sampling)
+                write_with_record(OLD, old_path, "b1fbc23", old_sampling)
+                OLD[OLD["variant_locus"]].to_parquet(table_path, index=False)
+                with self.assertRaisesRegex(ValueError, "--force-build-step"):
+                    H.build_one_source(current_path, old_path, out_path, INDIVIDUAL, table_path)
+                self.assertFalse(os.path.exists(out_path))
 
     def test_different_column_types_are_an_error(self):
         with tempfile.TemporaryDirectory() as d:

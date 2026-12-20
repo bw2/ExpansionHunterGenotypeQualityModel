@@ -496,13 +496,34 @@ def _finalize_early_warning(per_sample, pooled):
             "share_below_half_mean": float(np.mean([s["share_below_half"] for s in per_sample.values()]))}
 
 
+def assert_all_loci_samples_are_current(paths):
+    """Raises if a parquet in ``paths`` holds hom-ref loci sampled by another hash than
+    ``dataset.HOM_REF_LOCI_SAMPLING`` (``dataset.lacks_current_all_loci_sample``).
+
+    Such a parquet holds other hom-ref loci than one built now, so the all-loci evaluations refuse it, as the
+    all-loci assembly does. Its variant-locus rows do not depend on the hash, so
+    ``eval_models_single_pass`` still scores it, and a parquet without hom-ref loci passes (the all-loci evaluations
+    skip it).
+    """
+    stale = [p for p in paths if dataset.parquet_keeps_hom_ref_loci(p)
+             and dataset.lacks_current_all_loci_sample(p, keep_hom_ref_loci=True)]
+    if stale:
+        raise RuntimeError("%d held-out parquet(s) hold hom-ref loci sampled by another hash than %s, which the "
+                           "all-loci evaluations do not score: %s"
+                           % (len(stale), dataset.HOM_REF_LOCI_SAMPLING, dataset.rebuild_commands_by_builder(stale)))
+
+
 def _all_loci_model_specs(paths, compiled_models, drop_modes, genotyping_regime):
     """Returns ``{key: (compiled regime, feature names)}`` of ``genotyping_regime`` for the all-loci evaluations,
-    after checking that every parquet was marked when a ``True`` drop mode needs the marks.
+    after checking that every parquet's hom-ref loci were sampled by the current hash
+    (``assert_all_loci_samples_are_current``) and that every parquet was marked when a ``True`` drop mode needs the
+    marks.
 
     Raises:
-        RuntimeError: if a ``True`` drop mode is requested and a parquet was never marked.
+        RuntimeError: if a parquet's hom-ref loci were sampled by another hash, or a ``True`` drop mode is requested
+            and a parquet was never marked.
     """
+    assert_all_loci_samples_are_current(paths)
     if any(drop_modes):
         dataset.assert_parquets_were_checked_against_short_reads(paths)
     return {key: (cm["regimes"][genotyping_regime][0], cm["regimes"][genotyping_regime][2])
@@ -550,7 +571,9 @@ def all_loci_early_warning_multi(paths, compiled_models, drop_modes=(False,)):
         ``{(key, drop): early_warning_dict_or_None}`` (None when no parquet has hom-ref loci).
 
     Raises:
-        RuntimeError: if a ``True`` drop mode is requested and a parquet was never marked.
+        RuntimeError: if a parquet's hom-ref loci were sampled by another hash
+            (``assert_all_loci_samples_are_current``), or a ``True`` drop mode is requested and a parquet was never
+            marked.
     """
     quick_specs = _all_loci_model_specs(paths, compiled_models, drop_modes, features.GENOTYPING_REGIME_QUICK)
     per_sample = {(key, d): {} for key in compiled_models for d in drop_modes}
@@ -653,6 +676,9 @@ def all_loci_full_spanning_multi(paths, compiled_models, drop_modes=(False,)):
 
     Returns:
         ``{(key, drop): full_spanning_all_loci_dict_or_None}``.
+
+    Raises:
+        RuntimeError: as ``all_loci_early_warning_multi``.
     """
     fs_specs = _all_loci_model_specs(paths, compiled_models, drop_modes, features.GENOTYPING_REGIME_FULL_SPANNING)
     per_sample = {(key, d): {} for key in compiled_models for d in drop_modes}

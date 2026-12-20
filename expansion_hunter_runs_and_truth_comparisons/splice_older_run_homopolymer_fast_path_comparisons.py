@@ -123,7 +123,10 @@ def main():
     parser.add_argument("--older-comparison-dir", required=True, help="comparisons of the run made before 85bd281")
     parser.add_argument("--newer-comparison-dir", required=True, help="comparisons of the run with the hand-off")
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--sample-table-path", default=SAMPLE_TABLE_PATH)
+    parser.add_argument("--sample-table-path", default=SAMPLE_TABLE_PATH,
+                        help="the table of the samples to splice, named by its sample_label column, or by sample_id in "
+                             "a table without one (default: short_read_samples_with_truth_data.tsv, which is kept out "
+                             "of the repository; see run_expansion_hunter_on_selected_samples.py for its columns)")
     parser.add_argument("-s", "--sample-label", action="append", help="splice only this sample (repeatable)")
     args = parser.parse_args()
 

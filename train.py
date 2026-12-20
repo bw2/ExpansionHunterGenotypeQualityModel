@@ -2,11 +2,11 @@
 
 Fits the three genotyping_regime experts (``quick`` / ``full_spanning`` / ``full_nonspanning``),
 each a q-median LCF head (stacked: it also reads the direction head's raw probabilities) + a 3-class
-direction head with multinomial logit calibration (per-class isotonic calibration only with
-``--full-nonspanning-balance-too-long-and-too-short-by-called-size``, whose calibration is weighted), on
-the full real-data pool, serializes them into the schema the EH C++ parses (``GenotypeQualityModel.cpp``,
-``format_version == 3``), round-trip-verifies that the serialized trees and calibration reproduce
-sklearn's predictions, and writes the gzipped JSON.
+direction head with multinomial logit calibration (per-class isotonic calibration with ``--direction-calibration
+isotonic``, or by default with ``--full-nonspanning-balance-too-long-and-too-short-by-called-size``, whose
+calibration is weighted), on the full real-data pool, serializes them into the schema the EH C++ parses
+(``GenotypeQualityModel.cpp``, ``format_version == 3``), round-trip-verifies that the serialized trees and
+calibration reproduce sklearn's predictions, and writes the gzipped JSON.
 
 Each genotyping_regime reads its branch parquet (``quick`` reads ``data/parquet/quick.parquet``;
 the two full genotyping_regimes read ``data/parquet/full.parquet``) and is restricted to its
@@ -385,9 +385,8 @@ def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterat
 
     The fitting machinery shared by ``fit_genotyping_regime`` (the exported model) and ``report.collect_oof`` (its
     cross-validation). ``report.collect_oof`` calls it with the default options, so the report's CV evaluates the
-    default training recipe, not the options ``train_model.sh`` ships with (motif-size-category quotas, and for quick
-    and full_spanning, an all-loci direction head with 500,000 hom-ref-locus rows and a variant-locus length head);
-    only evaluations that apply the serialized model describe the shipped
+    default training recipe, not the settings ``train_model.sh`` trains the shipped model with
+    (``genotype_quality_model_recipe.json``); only evaluations that apply the serialized model describe the shipped
     model. The direction head trains on
     a quota sample of ``train_pool`` (``dataset.quota_sample``) for a fixed number of iterations
     (``ITERATIONS_BY_REGIME``) and is calibrated on ``calib_rows``. The q-median head trains only on pool rows the gate fires on (judged out of
@@ -618,30 +617,33 @@ def _sha256_of_file(path):
     return digest.hexdigest()
 
 
-def training_provenance(data_dir, parquet_subdirs, training_args):
-    """Returns what a regime was trained from: the command, the training tables and the code version.
+def training_provenance(data_dir, settings_by_regime, training_args):
+    """Returns ``{regime: what it is trained from}`` for the regimes of ``settings_by_regime``: the command, the
+    regime's training tables (``training_parquet_subdirs``) and the code version.
 
     Stored per regime under the model's ``training_provenance`` key (ExpansionHunter skips unknown top-level
-    objects), so a shipped model can be traced back to, and retrained from, its exact inputs. The working tree's
-    uncommitted changes are identified by the sha256 of ``git diff HEAD``; commit them before training a model
-    that will ship so the code can be recovered.
+    objects), so a shipped model can be traced back to, and retrained from, its exact inputs. Each table is hashed
+    once, however many regimes train from it. The working tree's uncommitted changes are identified by the sha256 of
+    ``git diff HEAD``; commit them before training a model that will ship so the code can be recovered.
     """
     def git(*cmd):
         return subprocess.run(["git", "-C", HERE] + list(cmd), capture_output=True, text=True, check=True).stdout
     diff = git("diff", "HEAD")
+    commit = git("rev-parse", "HEAD").strip()
     tables = {}
-    for subdir in sorted(parquet_subdirs):
+    for subdir in sorted(training_parquet_subdirs(settings_by_regime.values())):
         for branch in ("quick", "full"):
             path = os.path.join(data_dir, subdir, "%s.parquet" % branch)
             tables[os.path.join(subdir, "%s.parquet" % branch)] = _sha256_of_file(path)
-    return {
+    return {regime: {
         "command": " ".join(["train.py"] + training_args),
         "data_dir": os.path.abspath(data_dir),
-        "training_table_sha256": tables,
-        "model_repo_commit": git("rev-parse", "HEAD").strip(),
+        "training_table_sha256": {table: sha256 for table, sha256 in tables.items()
+                                  if os.path.dirname(table) in training_parquet_subdirs([settings])},
+        "model_repo_commit": commit,
         "model_repo_uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
         "trained_on": datetime.date.today().isoformat(),
-    }
+    } for regime, settings in settings_by_regime.items()}
 
 
 # The settings a --recipe file can give each genotyping regime, with their defaults: train.py's options of the same
@@ -840,7 +842,9 @@ def main():
         dataset.assert_parquets_up_to_date(args.data_dir, parquet_subdir=subdir)
 
     genotyping_regimes_json = {}
-    provenance = {}
+    # Before fitting, so a commit, code edit or table rebuild made during the hours of fitting is not recorded as the
+    # code and tables the model was trained with.
+    provenance = training_provenance(args.data_dir, settings_by_regime, sys.argv[1:])
     feat_names = {features.BRANCH_QUICK: features.feature_names(features.BRANCH_QUICK),
                   features.BRANCH_FULL: features.feature_names(features.BRANCH_FULL)}
     for genotyping_regime, settings in settings_by_regime.items():
@@ -855,10 +859,8 @@ def main():
               % (genotyping_regime, len(genotyping_regimes_json[genotyping_regime]["q_median"]["trees"]),
                  len(genotyping_regimes_json[genotyping_regime]["direction"]["trees"])), flush=True)
         del qreg, dmodel, X_check
-        provenance[genotyping_regime] = dict(
-            training_provenance(args.data_dir, {s for s in parquet_subdirs_of(settings) if s}, sys.argv[1:]),
-            settings=settings, train_cap=args.train_cap,
-            recipe=recipe if args.recipe else None)
+        provenance[genotyping_regime].update(settings=settings, train_cap=args.train_cap,
+                                             recipe=recipe if args.recipe else None)
 
     model = {"format_version": FORMAT_VERSION,
              "feature_names": {"quick": feat_names["quick"], "full": feat_names["full"]},

@@ -10,7 +10,8 @@ today's extraction gives from the b1fbc23 JSON
 A locus's genotyping branch in a run is that of its rows in the run's per-source parquet. Every variant locus is in
 both parquets. A hom-ref locus is in a parquet only if it was called and its keep rate let it in
 (``dataset.HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN``: 1 on the full genotyper, from 0.02 up on the fast path, drawn
-with ``dataset._locus_hash_fraction``). So:
+with ``dataset._locus_hash_fraction``). Both parquets must record that hash (``dataset.HOM_REF_LOCI_SAMPLING``), or
+the source is an error. So:
 
 - a homopolymer locus on the fast path in b1fbc23 and on the full genotyper in e90307c gets its b1fbc23 rows in place
   of its e90307c rows;
@@ -198,6 +199,12 @@ def build_one_source(current_path, old_path, out_path, individual, b1fbc23_table
             summary = json.load(f)
         if summary["inputs"] == inputs:
             return summary
+    for path in (current_path, old_path):
+        if dataset.lacks_current_all_loci_sample(path, keep_hom_ref_loci=True):
+            raise ValueError("%s was built without hom-ref loci, or with them sampled by another hash than %s, which "
+                             "homopolymer_loci_to_replace relies on; rebuild it with "
+                             "build_per_source_parquets_on_hail_batch.py --force-build-step, then --download"
+                             % (path, dataset.HOM_REF_LOCI_SAMPLING))
     current_df, old_df = pd.read_parquet(current_path), pd.read_parquet(old_path)
     # The current parquets may carry the short-read truth check (check_truth_genotypes_against_short_reads.py --mark).
     # Its loci depend on the calls, which the substitution changes, so the parquets built here are marked on their own.
@@ -257,10 +264,6 @@ def main():
                              "output parquets must have been marked by check_truth_genotypes_against_short_reads.py "
                              "--mark")
     args = parser.parse_args()
-    # Absolute, so the promoted samples' symlinks below point at their parquets from any folder.
-    for name in ("current_data_dir", "current_heldout_data_dir", "old_data_dir", "old_heldout_data_dir",
-                 "out_data_dir", "out_heldout_data_dir"):
-        setattr(args, name, os.path.abspath(getattr(args, name)))
 
     current = per_source_builder.sources_to_build(args.current_data_dir, args.current_heldout_data_dir)
     old = per_source_builder.sources_to_build(args.old_data_dir, args.old_heldout_data_dir)

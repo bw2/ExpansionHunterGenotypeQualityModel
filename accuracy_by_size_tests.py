@@ -60,7 +60,7 @@ class CorrectedCategoryTest(unittest.TestCase):
         # categorize_parquet takes the recomputed category for every applied row, not just gated ones.
         raw, ref, true, drr_truth = np.array([5.0, 7.0]), np.full(2, 7.0), np.full(2, 9.0), np.full(2, 2.0)
         out, _ = A._corrected_category(raw, np.array([7.0, 7.0]), np.array([True, False]), ref, true,
-                                       drr_truth, np.array(["L", "L"]))
+                                       drr_truth, np.array([0, 0]))
         self.assertEqual(list(out), ["Called Hom Ref", "Called Hom Ref"])
         raw_cat = A.classify(raw - true, raw, drr_truth, raw - ref, raw == ref, np.array([False, False]))
         self.assertEqual(raw_cat[1], "Called Het Ref")
@@ -69,14 +69,14 @@ class CorrectedCategoryTest(unittest.TestCase):
 class TruthOrderSourceTest(unittest.TestCase):
     def test_reversed_corrected_calls_are_repaired_by_size(self):
         # Raw 10/18, truth 7/10; correcting the 18 to 6 gives 10/6, which matches the truth unphased.
-        locus = np.array(["L", "L", "M", "M"], dtype=object)
+        locus_codes = np.array([0, 0, 1, 1])
         calls = np.array([10.0, 6.0, 5.0, 9.0])
         true = np.array([7.0, 10.0, 5.0, 9.0])
-        src = A._truth_order_source(calls, true, locus)
+        src = A._truth_order_source(calls, true, locus_codes)
         np.testing.assert_array_equal(calls[src], [6.0, 10.0, 5.0, 9.0])
         out, src = A._corrected_category(np.array([10.0, 18.0]), np.array([10.0, 6.0]), np.array([False, True]),
                                          np.full(2, 10.0), np.array([7.0, 10.0]), np.array([-3.0, 0.0]),
-                                         np.array(["L", "L"], dtype=object))
+                                         np.array([0, 0]))
         self.assertEqual(list(out), ["Same", "Same"])
         pok = np.array([0.9, 0.1])  # each call's own pOk travels with it: the 6 (pOk 0.1) is now row 0
         np.testing.assert_array_equal(pok[src], [0.1, 0.9])
@@ -201,6 +201,20 @@ class ReferenceRepeatsTest(unittest.TestCase):
     def test_without_truth_reference_repeats_floors_fractional_values(self):
         df = pd.DataFrame({"num_repeats_in_reference": [16.25, 37.75, 8.5]})
         np.testing.assert_array_equal(A._reference_repeats(df), [16.0, 37.0, 8.0])
+
+
+class XbinTest(unittest.TestCase):
+    def test_a_missing_size_is_in_no_bin(self):
+        np.testing.assert_array_equal(A.xbin(np.array([np.nan, np.inf, 0.0, 40.0, -40.0])),
+                                      [-1, -1, A.X_LABELS.index("0"), len(A.X_LABELS) - 1, 0])
+
+    def test_rows_in_no_bin_are_left_out_of_every_slice(self):
+        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(np.array([np.nan, 0.0])),
+                            "locus": ["L", "M"], "category": ["Same", "Same"], "pok": [np.nan, np.nan]})
+        got = _accumulate(cat)[(False, "raw", "off", "all")]
+        self.assertEqual(got["total"], 1)
+        self.assertEqual(got["loci"], {"M"})
+        self.assertEqual(got["alleles_per_bin"][-1], 0)
 
 
 class AccumulateAllBinCountsTest(unittest.TestCase):

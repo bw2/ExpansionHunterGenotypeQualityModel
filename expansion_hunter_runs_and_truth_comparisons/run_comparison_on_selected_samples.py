@@ -25,9 +25,11 @@ Inputs per sample, all produced by earlier steps:
     the sample's high_confidence_bed_path                     DipCall, run previously; must come from the
                                                              same DipCall run as the truth VCF
 
-sample_label is the sample table's sample_label column when it has one (short_read_samples_with_truth_data.tsv,
-where HG002 at 10x/20x/31x are three samples sharing one truth genome), and the sample_id otherwise. Results land
-at {OUTPUT_DIR}/{sample_label}/.
+The sample table (--sample-table-path; by default short_read_samples_with_truth_data.tsv, which is kept out of the
+repository: see run_expansion_hunter_on_selected_samples.py for its columns) needs sample_id and
+high_confidence_bed_path. sample_label is the sample table's sample_label column when it has one
+(short_read_samples_with_truth_data.tsv, where HG002 at 10x/20x/31x are three samples sharing one truth genome), and
+the sample_id otherwise. Results land at {OUTPUT_DIR}/{sample_label}/.
 
 The defaults compare the genotype-quality model samples' current ExpansionHunter run (the folder ../dataset.py's
 EH_RESULTS_ROOT reads) against the current truth, on the TRExplorer v2.1 catalog.

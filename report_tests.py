@@ -305,6 +305,21 @@ class ViolinsSkippingEmptyBinsTest(unittest.TestCase):
             plt.close(fig)
 
 
+class ViolinYlimTest(unittest.TestCase):
+    def test_a_small_far_bin_keeps_its_median_in_view(self):
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots()
+        try:
+            # A large bin near 0 sets the pooled 1st-99th percentile; the 5-allele bin around 88 lies outside it.
+            data = [np.linspace(-3, 2, 1000), np.array([-9.0, 80.0, 88.0, 120.0, 159.0])]
+            R._violin_ylim(ax, data)
+            lo, hi = ax.get_ylim()
+            self.assertLess(lo, -2.9)
+            self.assertGreater(hi, 88.0)
+        finally:
+            plt.close(fig)
+
+
 class PlotViolinsTest(unittest.TestCase):
     def test_all_empty_regime_does_not_raise(self):
         # every threshold bin is empty for "quick"; the plot must still be written.

@@ -20,10 +20,16 @@
 # runs again on every run.
 #
 # Env overrides: PYTHON, BASE_DATA_DIR, SPIKED_TABLES_DIRS (space-separated), DATA_DIR, HELDOUT_DATA_DIR, RECIPE,
-# MODEL_OUT, TRAIN_CAP, CV_TRAIN_CAP. DATA_DIR's default is the shipped model's training folder, so setting BASE_DATA_DIR or
-# SPIKED_TABLES_DIRS requires setting DATA_DIR too. The "_v4" at the end of its name marks the fourth version of the
-# spiked samples, the one the shipped model was trained on: the spiked samples of make_spiked_samples.sh plus their
-# lower-coverage copies.
+# MODEL_OUT, TRAIN_CAP, CV_TRAIN_CAP, ACCEPT_JUDGING_RULES. DATA_DIR's default is the shipped model's training folder, so
+# setting BASE_DATA_DIR or SPIKED_TABLES_DIRS requires setting DATA_DIR too. The "_v4" at the end of its name marks the
+# fourth version of the spiked samples, the one the shipped model was trained on: the spiked samples of
+# make_spiked_samples.sh plus their lower-coverage copies.
+#
+# ACCEPT_JUDGING_RULES (space-separated, default none) names earlier truth-check judging rules
+# (check_truth_genotypes_against_short_reads.judging_rule_fingerprint) whose marks on BASE_DATA_DIR's per-source parquets
+# step 1 accepts (add_to_training_tables.py --accept-judging-rule). Without it, step 1 stops on parquets marked with any
+# rule but the current one. The default BASE_DATA_DIR's parquets are marked with rule 11088651889f, so
+# ACCEPT_JUDGING_RULES=11088651889f trains on the shipped model's truth labels.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,11 +62,15 @@ for spiked_tables_dir in $SPIKED_TABLES_DIRS; do
   spiked_tables_dir_args+=(--spiked-tables-dir "$spiked_tables_dir")
 done
 [ ${#spiked_tables_dir_args[@]} -gt 0 ] || stop_because_input_is_missing "SPIKED_TABLES_DIRS names no folder"
+accept_judging_rule_args=()
+for judging_rule in ${ACCEPT_JUDGING_RULES:-}; do
+  accept_judging_rule_args+=(--accept-judging-rule "$judging_rule")
+done
 
 echo "==== [1/4] assemble the training tables with the spiked samples ======="
 "$PYTHON" simulated_expansions/add_to_training_tables.py --base-data-dir "$BASE_DATA_DIR" \
-  "${spiked_tables_dir_args[@]}" --out-data-dir "$DATA_DIR" \
-  --training-population variant_loci --training-population all_loci
+  "${spiked_tables_dir_args[@]}" ${accept_judging_rule_args[@]+"${accept_judging_rule_args[@]}"} \
+  --out-data-dir "$DATA_DIR" --training-population variant_loci --training-population all_loci
 
 echo "==== [2/4] train every regime in one run, with RECIPE's settings ======"
 "$PYTHON" train.py --data-dir "$DATA_DIR" --out "$MODEL_OUT" --train-cap "$TRAIN_CAP" --recipe "$RECIPE"

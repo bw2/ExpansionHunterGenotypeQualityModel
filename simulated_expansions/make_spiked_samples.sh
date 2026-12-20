@@ -14,7 +14,7 @@
 #                            genotyper (the training runs' optimized-streaming mode keeps short expansions on the fast
 #                            path, so full_spanning would otherwise hardly see them)
 #   tables-seeking           their per-source parquets, in SPIKED_SAMPLES_WORK_DIR/tables_seeking, numbered apart
-#                            (spike_in_expansions.table_label) so both modes' parquets can be trained on
+#                            (analysis_modes.table_label) so both modes' parquets can be trained on
 #   downsample               a copy of every spiked sample at 15-30x and a matched control of the person's own reads
 #                            downsampled alike (except where the person is already at or below the drawn target), in
 #                            LOWER_COVERAGE_WORK_DIR

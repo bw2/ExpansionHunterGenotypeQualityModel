@@ -40,6 +40,7 @@ import dataset  # noqa: E402
 import eh_json  # noqa: E402
 import features  # noqa: E402
 import model as M  # noqa: E402
+from simulated_expansions import analysis_modes  # noqa: E402
 
 DISEASE_LOCI_TSV = os.path.join(HERE, "disease_loci.tsv")
 SIZE_FACTOR = 1.5
@@ -57,16 +58,26 @@ def simulated_alleles(tables_dir, manifest_tsv):
     alleles or a missed carrier expansion often get) and gives a homozygous call's scored row the truth allele training
     labels it with. The rows then kept are those whose truth is a simulated allele (``copies`` in the manifest, or a
     patient's shorter ``shorter_simulated_allele_copies``). Of a patient's two, only the longer call's row, as
-    ``real_expansions`` takes one call per expansion.
+    ``real_expansions`` takes one call per expansion. A sample's parquet of either analysis mode (named by
+    ``analysis_modes.table_label``) takes its manifest rows.
 
     Returns:
         A ``(rows, n_nonpositive_calls)`` tuple: the rows, and the number of simulated alleles called with no repeats,
         which training drops, so they are counted separately.
+
+    Raises:
+        ValueError: when a parquet of ``tables_dir`` is of a sample the manifest doesn't list.
     """
     manifest = pd.read_csv(manifest_tsv, sep="\t")
+    manifest = manifest.assign(label=manifest["label"].map(analysis_modes.table_labels)).explode("label")
+    paths = sorted(glob.glob(os.path.join(tables_dir, "*.parquet")))
+    unlisted = sorted({os.path.basename(path)[:-len(".parquet")] for path in paths} - set(manifest["label"]))
+    if unlisted:
+        raise ValueError("%d parquets of %s are of samples %s doesn't list, such as %s"
+                         % (len(unlisted), tables_dir, manifest_tsv, ", ".join(unlisted[:5])))
     rows = []
     n_nonpositive_calls = 0
-    for path in sorted(glob.glob(os.path.join(tables_dir, "*.parquet"))):
+    for path in paths:
         label = os.path.basename(path)[:-len(".parquet")]
         # reindex: a manifest without shorter_simulated_allele_copies gets an empty column, which never equals a
         # truth, so its rows are carriers only.
@@ -160,7 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tables-dir", required=True,
                         help="the spiked samples' per-source parquets, such as make_spiked_samples.sh's "
-                             "work_spiked_samples/tables")
+                             "work_spiked_samples/tables (or tables_seeking)")
     parser.add_argument("--manifest-tsv", required=True,
                         help="their manifest, such as work_spiked_samples/spiked/manifest.tsv")
     parser.add_argument("--known-findings-tsv", required=True)

@@ -15,12 +15,26 @@ def allele_row(locus_id, allele_rank, eh, true, has_own_quality_metrics):
 
 
 class SimulatedAllelesTest(unittest.TestCase):
-    def simulated_alleles(self, rows, manifest_rows):
+    def simulated_alleles(self, rows, manifest_rows, table_label="P_spiked_0"):
         with tempfile.TemporaryDirectory() as tmp:
-            pd.DataFrame(rows).to_parquet(os.path.join(tmp, "P_spiked_0.parquet"))
+            pd.DataFrame(rows).to_parquet(os.path.join(tmp, "%s.parquet" % table_label))
             manifest_tsv = os.path.join(tmp, "manifest.tsv")
             pd.DataFrame(manifest_rows).assign(label="P_spiked_0").to_csv(manifest_tsv, sep="\t", index=False)
             return compare.simulated_alleles(tmp, manifest_tsv)
+
+    def test_a_seeking_mode_parquet_takes_its_samples_manifest_rows(self):
+        rows = [allele_row("1-100-112-CCG", 0, 4, 4, True), allele_row("1-100-112-CCG", 1, 14, 16, True)]
+        manifest = [{"locus_id": "1-100-112-CCG", "copies": 16, "shorter_simulated_allele_copies": np.nan,
+                     "gene": "CARRIER"}]
+        # P_spiked_1000000: the seeking-mode parquet of P_spiked_0 (analysis_modes.table_label)
+        simulated, _ = self.simulated_alleles(rows, manifest, table_label="P_spiked_1000000")
+        self.assertEqual(list(zip(simulated["label"], simulated["gene"], simulated["true"])),
+                         [("P_spiked_1000000", "CARRIER", 16)])
+
+    def test_refuses_a_parquet_of_a_sample_the_manifest_does_not_list(self):
+        manifest = [{"locus_id": "1-100-112-CCG", "copies": 16, "gene": "CARRIER"}]
+        with self.assertRaisesRegex(ValueError, "1 parquets of .* are of samples .* doesn't list, such as Q_spiked_0"):
+            self.simulated_alleles([allele_row("1-100-112-CCG", 0, 4, 4, True)], manifest, table_label="Q_spiked_0")
 
     def test_homozygous_calls_get_the_truth_training_labels_them_with(self):
         rows = [allele_row("1-100-112-CCG", 0, 4, 4, True), allele_row("1-100-112-CCG", 1, 4, 16, False),

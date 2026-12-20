@@ -12,6 +12,10 @@ import features
 import train
 
 
+def _empty_provenance(data_dir, settings_by_regime, training_args):
+    return {regime: {} for regime in settings_by_regime}
+
+
 class CalibMaskTest(unittest.TestCase):
     def setUp(self):
         people = ["HG002", "CHM1_CHM13"] + ["S%02d" % i for i in range(20)]
@@ -428,7 +432,7 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
              mock.patch.object(train.M, "serialize_genotyping_regime",
                                return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
              mock.patch.object(train.M, "verify_genotyping_regime"), \
-             mock.patch.object(train, "training_provenance", return_value={}), mock.patch("builtins.print"):
+             mock.patch.object(train, "training_provenance", side_effect=_empty_provenance), mock.patch("builtins.print"):
             train.main()
         self.assertEqual(balance_by_regime, {features.GENOTYPING_REGIME_QUICK: False,
                                              features.GENOTYPING_REGIME_FULL_SPANNING: False,
@@ -515,21 +519,58 @@ class RecipeTest(unittest.TestCase):
 
 class TrainingProvenanceTest(unittest.TestCase):
 
-    def test_records_the_command_tables_and_code_version(self):
+    def test_records_the_command_each_regimes_tables_and_the_code_version(self):
         import hashlib
+        subdirs = ("parquet", "parquet_all_loci")
         with tempfile.TemporaryDirectory() as data_dir:
-            os.makedirs(os.path.join(data_dir, "parquet"))
-            for branch in ("quick", "full"):
-                with open(os.path.join(data_dir, "parquet", "%s.parquet" % branch), "wb") as f:
-                    f.write(branch.encode())
-            provenance = train.training_provenance(data_dir, {"parquet"}, ["--regimes", "full_nonspanning"])
-        self.assertEqual(provenance["command"], "train.py --regimes full_nonspanning")
-        self.assertEqual(provenance["data_dir"], os.path.abspath(data_dir))
-        self.assertEqual(provenance["training_table_sha256"],
-                         {os.path.join("parquet", "%s.parquet" % b): hashlib.sha256(b.encode()).hexdigest()
-                          for b in ("quick", "full")})
-        self.assertRegex(provenance["model_repo_commit"], "^[0-9a-f]{40}$")
-        self.assertIn("model_repo_uncommitted_diff_sha256", provenance)
+            for subdir in subdirs:
+                os.makedirs(os.path.join(data_dir, subdir))
+                for branch in ("quick", "full"):
+                    with open(os.path.join(data_dir, subdir, "%s.parquet" % branch), "w") as f:
+                        f.write(os.path.join(subdir, branch))
+            provenance = train.training_provenance(
+                data_dir, {"quick": dict(train.RECIPE_DEFAULTS, training_population="all_loci",
+                                         length_head_training_population="variant_loci"),
+                           "full_nonspanning": train.RECIPE_DEFAULTS}, ["--recipe", "recipe.json"])
+        sha256 = {os.path.join(subdir, "%s.parquet" % branch):
+                  hashlib.sha256(os.path.join(subdir, branch).encode()).hexdigest()
+                  for subdir in subdirs for branch in ("quick", "full")}
+        self.assertEqual(provenance["quick"]["training_table_sha256"], sha256)
+        self.assertEqual(provenance["full_nonspanning"]["training_table_sha256"],
+                         {table: h for table, h in sha256.items() if os.path.dirname(table) == "parquet"})
+        for record in provenance.values():
+            self.assertEqual(record["command"], "train.py --recipe recipe.json")
+            self.assertEqual(record["data_dir"], os.path.abspath(data_dir))
+            self.assertRegex(record["model_repo_commit"], "^[0-9a-f]{40}$")
+            self.assertIn("model_repo_uncommitted_diff_sha256", record)
+
+    def test_main_takes_it_before_fitting_any_regime_and_adds_each_regimes_settings(self):
+        calls = []
+
+        def fake_training_provenance(data_dir, settings_by_regime, training_args):
+            calls.append("provenance")
+            return _empty_provenance(data_dir, settings_by_regime, training_args)
+
+        def fake_fit_genotyping_regime(genotyping_regime, *args, **kwargs):
+            calls.append(genotyping_regime)
+            branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
+            return None, None, branch, features.feature_names(branch), None
+
+        with tempfile.TemporaryDirectory() as d:
+            out_path = os.path.join(d, "model.json.gz")
+            with mock.patch("sys.argv", ["train.py", "--out", out_path]), \
+                 mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
+                 mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
+                 mock.patch.object(train.M, "serialize_genotyping_regime",
+                                   return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
+                 mock.patch.object(train.M, "verify_genotyping_regime"), \
+                 mock.patch.object(train, "training_provenance", side_effect=fake_training_provenance), \
+                 mock.patch("builtins.print"):
+                train.main()
+            written = train.M.load(out_path)
+        self.assertEqual(calls, ["provenance"] + list(features.GENOTYPING_REGIMES))
+        self.assertEqual(written["training_provenance"][features.GENOTYPING_REGIME_QUICK],
+                         {"settings": train.RECIPE_DEFAULTS, "train_cap": 1_000_000, "recipe": None})
 
 
 class IterationsByRegimeTest(unittest.TestCase):
@@ -558,7 +599,7 @@ class RegimesOptionTest(unittest.TestCase):
                  mock.patch.object(train.M, "serialize_genotyping_regime",
                                    return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
                  mock.patch.object(train.M, "verify_genotyping_regime"), \
-                 mock.patch.object(train, "training_provenance", return_value={}), mock.patch("builtins.print"):
+                 mock.patch.object(train, "training_provenance", side_effect=_empty_provenance), mock.patch("builtins.print"):
                 train.main()
             self.assertEqual(trained, [features.GENOTYPING_REGIME_FULL_SPANNING,
                                        features.GENOTYPING_REGIME_FULL_NONSPANNING])

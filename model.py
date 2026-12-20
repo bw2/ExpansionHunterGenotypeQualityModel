@@ -853,6 +853,18 @@ def round_like_emitted(values):
     return np.round(np.asarray(values, dtype=float), 3)
 
 
+def predict_proba_and_gated_call(qreg, dmodel, X, eh):
+    """Returns ``(proba, gated call)`` of one genotyping regime's heads for ``X``, as deployed.
+
+    ``proba`` is ``predict_proba`` at full precision. The gated call is ``eh`` (the calls, floats) corrected by the
+    LCF, ``round(eh / LCF)``, where pOk < 0.5, both pOk and the LCF rounded as ExpansionHunter writes them
+    (``round_like_emitted``).
+    """
+    proba, raw = predict_proba_and_raw_proba(dmodel, X)
+    lcf = round_like_emitted(predict_lcf(qreg, X, dir_raw_proba=raw))
+    return proba, np.where(round_like_emitted(proba[:, features.OK]) < 0.5, np.round(eh / lcf), eh)
+
+
 def predict_lcf_json(comp, X, dir_raw_proba=None):
     """Returns ``LCF = exp(t)`` for ``X`` from a compiled genotyping regime (see ``predict_lcf``).
 

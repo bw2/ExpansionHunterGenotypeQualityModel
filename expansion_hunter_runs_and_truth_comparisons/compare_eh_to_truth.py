@@ -49,12 +49,14 @@ What a locus contributes:
                        ~3% of the loci more than 2 repeats from the reference straddle it, with the
                        short allele contracted and the long one expanded; a single signed number
                        would have to name one direction and hide the other.
-  coverage             locus coverage ExpansionHunter reported
-  n_spanning_reads     reads spanning the whole repeat. An expansion longer than a read removes
-                       these, so a reference-length call with few of them is the signature of an
-                       expansion the caller did not see.
-  n_flanking_reads     reads overlapping one boundary only
-  n_irr_reads          in-repeat reads
+  coverage             locus coverage ExpansionHunter reported, where has_call. A locus without a
+                       genotype keeps 0 here and in the three read counts below, even where
+                       ExpansionHunter reported coverage or reads for it.
+  n_spanning_reads     reads spanning the whole repeat, where has_call. An expansion longer than a
+                       read removes these, so a reference-length call with few of them is the
+                       signature of an expansion the caller did not see.
+  n_flanking_reads     reads overlapping one boundary only, where has_call
+  n_irr_reads          in-repeat reads, where has_call
 
 The high-confidence check is not optional: the truth genotyper reports the reference length both for a
 locus that genuinely matches the reference and for one DipCall could never call, and those two are
@@ -141,7 +143,8 @@ def parse_eh_json(eh_json_path):
     """Yield (LocusId, record) per locus, where record holds everything this script reads.
 
     Parsed line by line rather than with json.load because this file holds one record per catalog
-    locus and is hundreds of megabytes; only three fields per locus are needed.
+    locus and is hundreds of megabytes; only a few fields per locus are needed (the genotype, the
+    fast-path flag, the coverage, the read counts and the per-allele probabilities).
 
     The repeat counts come from the "Genotype" string ("9/9"), not from AlleleQualityMetrics, because
     the latter is deduplicated by allele size and so lists a homozygote's allele only once. pOk is

@@ -361,6 +361,14 @@ class RunEvalTest(unittest.TestCase):
                              sorted([tuple(older["quick"]), tuple(older["full"]), tuple(older["full"])]))
 
 
+def _write_all_loci_parquet(path, rows, hom_ref_loci_sampling=dataset.HOM_REF_LOCI_SAMPLING):
+    """Writes ``rows`` to ``path`` as a held-out parquet whose hom-ref loci the hash ``hom_ref_loci_sampling``
+    sampled."""
+    df = pd.DataFrame(rows)
+    df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = hom_ref_loci_sampling
+    df.to_parquet(path)
+
+
 class AllLociEarlyWarningTest(unittest.TestCase):
     """heldout.all_loci_early_warning_multi on hand-made all-loci parquets; the model's pOk is read from ``depth``."""
 
@@ -381,7 +389,7 @@ class AllLociEarlyWarningTest(unittest.TestCase):
             paths = []
             for name, rows in parquets.items():
                 paths.append(os.path.join(d, "%s.parquet" % name))
-                pd.DataFrame(rows).to_parquet(paths[-1])
+                _write_all_loci_parquet(paths[-1], rows)
             compiled = {"regimes": {features.GENOTYPING_REGIME_QUICK: (None, features.BRANCH_QUICK,
                                                                        features.QUICK_FEATURES)}}
             with mock.patch.object(M, "predict_proba_json", side_effect=lambda comp, X: np.column_stack(
@@ -465,12 +473,34 @@ def _full_spanning_all_loci_slices(rows):
     full_spanning model whose pOk is each row's ``depth``."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "s1.parquet")
-        pd.DataFrame(rows).to_parquet(path)
+        _write_all_loci_parquet(path, rows)
         compiled = {"regimes": {features.GENOTYPING_REGIME_FULL_SPANNING: (
             None, features.BRANCH_FULL, features.FULL_FEATURES)}}
         with mock.patch.object(M, "predict_proba_json", side_effect=lambda comp, X: np.column_stack(
                 [X["depth"], 1 - X["depth"], np.zeros(len(X))])):
             return heldout.all_loci_full_spanning_multi([path], {"m": compiled})[("m", False)]["slices"]
+
+
+class AllLociSamplingCheckTest(unittest.TestCase):
+    def test_parquets_sampled_by_another_hash_are_refused_with_their_rebuild_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            os.makedirs(os.path.join(d, "real_43"))
+            current, stale, variant_only = (os.path.join(d, "real_43", "%s.parquet" % s)
+                                            for s in ("HG00423", "HG00438", "HG00099"))
+            row = _raw_feature_row(variant_locus=False, all_loci_representative=True, in_all_loci_pool=True,
+                                   all_loci_keep_probability=1.0)
+            _write_all_loci_parquet(current, [row])
+            _write_all_loci_parquet(stale, [row], hom_ref_loci_sampling="crc32")
+            pd.DataFrame([_raw_feature_row()]).to_parquet(variant_only)
+            heldout.assert_all_loci_samples_are_current([current, variant_only])
+            for evaluate in (heldout.all_loci_early_warning_multi, heldout.all_loci_full_spanning_multi):
+                with self.assertRaises(RuntimeError) as raised:
+                    evaluate([current, stale, variant_only], {})
+                self.assertIn("1 held-out parquet(s) hold hom-ref loci sampled by another hash than %s"
+                              % dataset.HOM_REF_LOCI_SAMPLING, str(raised.exception))
+                self.assertIn("(e.g. %s) -- rebuild with: python3 heldout.py --build-only --force --data-dir %s "
+                              "--keep-hom-ref-loci --samples HG00438" % (stale, d), str(raised.exception))
 
 
 class ShortReadTruthCheckTest(unittest.TestCase):

@@ -89,6 +89,7 @@ sys.path.insert(0, REPO)
 import dataset  # noqa: E402
 import eh_json  # noqa: E402
 from simulated_expansions import expanded_allele_reads as sim  # noqa: E402
+from simulated_expansions.analysis_modes import ANALYSIS_MODES, TRAINING_ANALYSIS_MODE, table_label  # noqa: E402
 from simulated_expansions.build_disease_loci_table import motif_family, rotations  # noqa: E402
 
 # The parent of the calibration's folder (calibrate_simulated_reads.CALIBRATION_DIR), which holds its truth downloads
@@ -116,9 +117,6 @@ TRAINING_IMAGE_EH_BUILD = "b44b23a"
 TRAINING_IMAGE = ("weisburd/str-analysis-with-expansion-hunter@sha256:"
                   "0cdc4d636046b949fb3b983022eac84a1880549431f0ca37a9a340af8bdf00ee")
 TRAINING_REFERENCE_FASTA = "gs://str-truth-set/hg38/ref/hg38.fa"
-# The training runs' analysis mode; --analysis-mode seeking genotypes the spiked samples with the full genotyper at
-# every locus, as seeking-mode runs do, giving full_genotyper rows at the short expansions the fast path calls.
-TRAINING_ANALYSIS_MODE = "optimized-streaming"
 EXPANSION_HUNTER_ARGS = ("--max-depth", "150",
                          "--output-motif-composition", "all-loci", "--dont-output-consensus-sequences",
                          "--compress-output-files", "--threads", "4")
@@ -167,9 +165,6 @@ DOWNSAMPLED_COVERAGE_RANGE = (15.0, 30.0)
 # spiked samples (dataset.is_spiked_sample) without clashing with the spike step's.
 DOWNSAMPLED_COPY_NUMBER_OFFSET = 100000
 MATCHED_CONTROL_NUMBER_OFFSET = 200000
-# Added to a spiked sample's number to name the per-source parquet of its genotyping in another analysis mode than the
-# training runs' (tables --analysis-mode), so both parquets of one sample can be trained on side by side.
-OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET = 1000000
 # Where the person's fragment start rate is measured, in bp from each end of the repeat (inside the minicram's 1 kb
 # window, clear of the repeat itself).
 COVERAGE_WINDOW_BP = (100, 1000)
@@ -1095,15 +1090,6 @@ def output_json_name(analysis_mode):
             else "expansion_hunter.%s.json.gz" % analysis_mode)
 
 
-def table_label(label, analysis_mode):
-    """The sample name of a spiked sample's per-source parquet in ``analysis_mode`` (its number plus
-    ``OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET`` outside the training runs' mode)."""
-    if analysis_mode == TRAINING_ANALYSIS_MODE:
-        return label
-    person, k = label.rsplit("_spiked_", 1)
-    return "%s_spiked_%d" % (person, int(k) + OTHER_ANALYSIS_MODE_TABLE_NUMBER_OFFSET)
-
-
 def spiked_labels(work_dir):
     """``(label, sex)`` of the spiked samples ``spike`` wrote, from its manifest."""
     return list(pd.read_csv(os.path.join(work_dir, "spiked", "manifest.tsv"), sep="\t")
@@ -1202,7 +1188,7 @@ def main():
                         help="genotype only the samples without an output JSON, to finish a batch that failed part "
                              "way; an output stays as it is even if the reads or the settings have changed since, so "
                              "delete the ones to be remade (genotype)")
-    parser.add_argument("--analysis-mode", default=TRAINING_ANALYSIS_MODE, choices=("optimized-streaming", "seeking"),
+    parser.add_argument("--analysis-mode", default=TRAINING_ANALYSIS_MODE, choices=ANALYSIS_MODES,
                         help="ExpansionHunter's analysis mode (genotype, tables; default: the training runs', "
                              "%(default)s). seeking gives full_genotyper rows at every locus; its outputs sit next to "
                              "the training mode's in each sample's folder (output_json_name), so give it its own "

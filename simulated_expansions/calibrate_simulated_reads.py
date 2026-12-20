@@ -182,12 +182,17 @@ def simulate_calibration_sample(person, loci, work_dir, reference_fasta, repeat_
 
 def simulate(work_dir, reference_fasta, bwa, bwa_index_prefix, repeat_read_errors_tsv):
     """Simulates, aligns and merges every person's calibration sample into ``simulated/<label>.bam``, keeping a copy
-    of the in-repeat read errors table it used (``used_repeat_read_errors_tsv``) for ``measure_read_errors``."""
+    of the in-repeat read errors table it used (``used_repeat_read_errors_tsv``) for ``measure_read_errors``.
+
+    The copy an earlier run kept is removed before any BAM is replaced, and the new one written once every BAM is,
+    so a run that fails part way leaves no table that ``measure_read_errors`` would take for the one its BAMs were
+    simulated with."""
     loci = pd.read_csv(loci_tsv(work_dir), sep="\t", keep_default_na=False)
     repeat_errors = sim.load_repeat_read_errors(repeat_read_errors_tsv)
     out_dir = os.path.join(work_dir, "simulated")
     os.makedirs(out_dir, exist_ok=True)
-    shutil.copyfile(repeat_read_errors_tsv, used_repeat_read_errors_tsv(work_dir))
+    if os.path.exists(used_repeat_read_errors_tsv(work_dir)):
+        os.remove(used_repeat_read_errors_tsv(work_dir))
     fastq1_path, fastq2_path = os.path.join(out_dir, "simulated_1.fq"), os.path.join(out_dir, "simulated_2.fq")
     dropped = {}
     with open(fastq1_path, "w") as fastq1, open(fastq2_path, "w") as fastq2:
@@ -198,6 +203,7 @@ def simulate(work_dir, reference_fasta, bwa, bwa_index_prefix, repeat_read_error
         fastq1_path, fastq2_path, bwa, bwa_index_prefix, os.path.join(out_dir, "simulated.bam"), reference_fasta,
         [(calibration_label(person), spike.minicram_path(work_dir, person), dropped[person],
           simulated_bam(work_dir, person)) for person in dropped])
+    shutil.copyfile(repeat_read_errors_tsv, used_repeat_read_errors_tsv(work_dir))
     for person in dropped:
         print("%s: %d real pairs replaced by %d simulated reads" % (calibration_label(person), len(dropped[person]),
                                                                      simulated_reads[calibration_label(person)]))

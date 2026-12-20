@@ -521,7 +521,7 @@ def _check_freshness(desc, sources):
     return len(redownload)
 
 
-def rebuild_command_for(path):
+def rebuild_command_for(path, keep_hom_ref_loci=False):
     """Returns the command that actually rebuilds ``path``.
 
     The two builders write to different trees and neither can rebuild the other's output, so a
@@ -530,7 +530,9 @@ def rebuild_command_for(path):
     ``data/<SOURCE_SUBDIR>/`` come only from ``dataset.py``. The command names the data folder that owns
     ``path`` (after resolving symlinks), so it rebuilds that file rather than the builder's default tree.
     A parquet built with the hom-ref loci gets ``--keep-hom-ref-loci``, or the rebuild would replace it with
-    a variant-only one, and so does a folder with the all-loci population, whose assembly needs it. A training combo's rebuild is followed by the marking and assembly commands
+    a variant-only one, and so does a folder with the all-loci population, whose assembly needs it, and any parquet
+    when ``keep_hom_ref_loci`` is True (the all-loci assembly needs a variant-only parquet rebuilt with them). A
+    training combo's rebuild is followed by the marking and assembly commands
     (``_build_mark_and_assemble_commands``), assembling the training populations the folder already has; no
     ``--force``, since a plain run already rebuilds an off-contract per-source parquet (``_parquet_reusable``). A
     spiked sample's parquet (``is_spiked_sample``) comes from
@@ -545,7 +547,7 @@ def rebuild_command_for(path):
     data_dir = os.path.dirname(subdir)
     sample = os.path.splitext(os.path.basename(path))[0]
     heldout_tree = os.path.basename(subdir) == "real_43"
-    keep_hom_ref_loci = parquet_keeps_hom_ref_loci(path)
+    keep_hom_ref_loci = keep_hom_ref_loci or parquet_keeps_hom_ref_loci(path)
     if is_spiked_sample(sample):
         return ("python3 simulated_expansions/spike_in_expansions.py tables --work-dir <the work folder of its spiked "
                 "samples>%s, then train_model.sh (or simulated_expansions/add_to_training_tables.py)"
@@ -561,6 +563,18 @@ def rebuild_command_for(path):
     populations = [p for p, s in BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.items()
                    if os.path.isdir(os.path.join(data_dir, s))]
     return _build_mark_and_assemble_commands(data_dir, keep_hom_ref_loci or "all_loci" in populations, populations)
+
+
+def rebuild_commands_by_builder(paths, keep_hom_ref_loci=False):
+    """Renders ``paths`` grouped by their ``rebuild_command_for`` (with ``keep_hom_ref_loci``), as
+    ``<n> parquet(s) (e.g. <up to 3 of them>) -- rebuild with: <command>`` items joined by "; ", so a command that
+    rebuilds many of them (a data folder's, or the spiked samples') is named once."""
+    paths_by_command = {}
+    for path in paths:
+        paths_by_command.setdefault(rebuild_command_for(path, keep_hom_ref_loci), []).append(path)
+    return "; ".join("%d parquet(s) (e.g. %s) -- rebuild with: %s"
+                     % (len(command_paths), ", ".join(command_paths[:3]), command)
+                     for command, command_paths in paths_by_command.items())
 
 
 def parquet_contract_complaint(path):
@@ -1317,9 +1331,7 @@ def _relabel_hom_calls_from_dropped_twins(df, valid_before_own_filter, no_own_me
     if not kept_mask.any():
         return
 
-    key_cols = [c for c in ("individual", "sample_id", "locus_id") if c in df.columns]
-    if not key_cols:
-        return
+    key_cols = [c for c in ("individual", "sample_id") if c in df.columns] + ["locus_id"]
 
     r1 = df.loc[twin_mask, key_cols].copy()
     r1["_eh1"] = eh.loc[twin_mask].to_numpy(dtype=float)
@@ -1714,10 +1726,10 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
         without_all_loci_sample = [p for p in parts if lacks_current_all_loci_sample(p, keep_hom_ref_loci=True)]
         if without_all_loci_sample:
             raise RuntimeError("%d per-source parquet(s) were built without hom-ref loci, or with them sampled by "
-                               "another hash than %s, so the all-loci population cannot be assembled; rebuild with "
-                               "--keep-hom-ref-loci: %s"
+                               "another hash than %s, so the all-loci population cannot be assembled; rebuild them, "
+                               "then assemble it again: %s"
                                % (len(without_all_loci_sample), HOM_REF_LOCI_SAMPLING,
-                                  ", ".join(without_all_loci_sample[:5])))
+                                  rebuild_commands_by_builder(without_all_loci_sample, keep_hom_ref_loci=True)))
     import pyarrow.parquet as pq
     cap_rows = (_cap_all_loci_rows_per_genotyping_regime if training_population == "all_loci"
                 else _cap_rows_per_genotyping_regime)

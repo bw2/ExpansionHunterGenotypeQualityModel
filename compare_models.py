@@ -14,11 +14,12 @@ the median and the net-helped count are printed as context. The per-sample stati
 also given without ``heldout.FASTPATH_DIAGNOSIS_SAMPLES``, which were used during model development. The MAE
 population is variant loci only (truth differs from the reference) and one row per emitted quality-metric
 entry; the printout says so. Held-out parquets built with ``--keep-hom-ref-loci`` also get the all-loci
-checks: the quick early warning (``heldout.all_loci_early_warning_multi``: AUC of misses, recall at 1% and 5%)
-and full_spanning (``heldout.all_loci_full_spanning_multi``: NLL, AUC of errors, share of hom-ref calls equal
-to the reference with pOk < 0.5). Each row set's verdict (every held-out row, and the rows whose truth the
-short reads don't contradict) counts them with the MAE strata, and the combined verdict reports a regression
-when a row set loses any check or the clinical ship gate (``SHIP_GATE_RUNS``) fails.
+checks, unless one holds hom-ref loci sampled by another hash (``heldout.assert_all_loci_samples_are_current``; the
+printout then names the rebuild commands): the quick early warning (``heldout.all_loci_early_warning_multi``: AUC
+of misses, recall at 1% and 5%) and full_spanning (``heldout.all_loci_full_spanning_multi``: NLL, AUC of errors,
+share of hom-ref calls equal to the reference with pOk < 0.5). Each row set's verdict (every held-out row, and
+the rows whose truth the short reads don't contradict) counts them with the MAE strata, and the combined verdict
+reports a regression when a row set loses any check or the clinical ship gate (``SHIP_GATE_RUNS``) fails.
 
 The "previous model" defaults to the model compiled into the local ExpansionHunter-bw2 checkout's binary
 (``dataset.EXPANSIONHUNTER_BW2_REPO``, ``~/code/ExpansionHunter-bw2``: the file ``ehunter/CMakeLists.txt`` sets
@@ -271,16 +272,14 @@ SHIP_GATE_RUNS = (("seeking_on_minicram", "seeking", 7, 12),
 
 
 def default_ship_gate_paths():
-    """Returns ``(findings_tsv, minicram_results_dir)`` if both exist locally, else ``(None, None)``."""
+    """Returns ``(findings_tsv, minicram_results_dir)``, each its local default, or None where that does not exist."""
     jsons_dir = os.path.join(
         dataset.EXPANSIONHUNTER_BW2_REPO, "test_local_cases_with_known_pathogenic_expansions",
         "old_results_before_genotype_quality_model_20261028")
     candidates = sorted(glob.glob(os.path.join(
         HERE, "simulated_expansions", "work", "retraining_scripts", "ship_gate", "outside_tests",
         "*", "known_expansions_scored_entries_only.known_findings.tsv")))
-    if candidates and os.path.isdir(jsons_dir):
-        return candidates[-1], jsons_dir
-    return None, None
+    return candidates[-1] if candidates else None, jsons_dir if os.path.isdir(jsons_dir) else None
 
 
 def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minicram_results_dir):
@@ -432,10 +431,17 @@ def compare(new_model, prev_model, data_dir, max_alleles, ship_gate_findings=Non
     eval_results = heldout.eval_models_single_pass(
         paths, [("prev", prev_model, prev_compiled), ("new", new_model, new_compiled)],
         max_alleles, drop_modes=drop_modes)
+    # Held-out parquets whose hom-ref loci another hash sampled cost only the all-loci checks.
+    all_loci_paths = paths
+    try:
+        heldout.assert_all_loci_samples_are_current(paths)
+    except RuntimeError as e:
+        print("  note: the all-loci checks are skipped: %s" % e)
+        all_loci_paths = []
     early_warning_results = heldout.all_loci_early_warning_multi(
-        paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
+        all_loci_paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
     full_spanning_all_loci_results = heldout.all_loci_full_spanning_multi(
-        paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
+        all_loci_paths, {"prev": prev_compiled, "new": new_compiled}, drop_modes=drop_modes)
 
     ship_gate = None
     if not skip_ship_gate:
@@ -563,9 +569,10 @@ def print_motif_size_category_comparison(rows):
 
 
 def print_early_warning_comparison(prev, new, paired_rows=None):
-    """Prints two models' ``heldout.all_loci_early_warning_multi`` results (None: no parquet had hom-ref loci)."""
+    """Prints two models' ``heldout.all_loci_early_warning_multi`` results (None: no parquet with hom-ref loci was
+    scored)."""
     if prev is None:
-        print("\n  all-loci early warning: skipped (no held-out parquet was built with --keep-hom-ref-loci)")
+        print("\n  all-loci early warning: skipped (no held-out parquet built with --keep-hom-ref-loci was scored)")
         return
     print("\n  ALL-LOCI EARLY WARNING (fast path, %d samples with hom-ref loci; a miss is a reference-length call "
           "whose truth is more than 2 repeats from the reference; counted in verdict)" % len(prev["per_sample"]))
@@ -585,9 +592,10 @@ def print_early_warning_comparison(prev, new, paired_rows=None):
 
 
 def print_full_spanning_all_loci_comparison(prev, new, paired_rows=None):
-    """Prints two models' ``heldout.all_loci_full_spanning_multi`` results (None: no parquet had hom-ref loci)."""
+    """Prints two models' ``heldout.all_loci_full_spanning_multi`` results (None: no parquet with hom-ref loci was
+    scored)."""
     if prev is None or new is None:
-        print("\n  all-loci full_spanning: skipped (no held-out parquet was built with --keep-hom-ref-loci)")
+        print("\n  all-loci full_spanning: skipped (no held-out parquet built with --keep-hom-ref-loci was scored)")
         return
     print("\n  ALL-LOCI FULL_SPANNING (hom-ref + variant, %d samples with hom-ref loci; mean over samples; "
           "counted in verdict)" % len(prev["per_sample"]))

@@ -146,6 +146,46 @@ class StaleShortReadMarksTest(unittest.TestCase):
             self.assertEqual(evaluate.call_args.kwargs["drop_modes"], (False,))
 
 
+class StaleAllLociSampleTest(unittest.TestCase):
+    def test_parquets_sampled_by_another_hash_cost_only_the_all_loci_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "real_43"))
+            path = os.path.join(d, "real_43", "%s.parquet" % heldout.SAMPLES[0])
+            open(path, "w").close()
+            compiled = {"declared": {"quick": [], "full": []}}
+            with mock.patch.object(compare_models.M, "load_compiled", return_value=compiled), \
+                    mock.patch.object(compare_models.dataset, "assert_parquets_were_checked_against_short_reads"), \
+                    mock.patch.object(compare_models.heldout, "assert_all_loci_samples_are_current",
+                                      side_effect=RuntimeError("sampled by another hash")), \
+                    mock.patch.object(compare_models.heldout, "eval_models_single_pass") as evaluate, \
+                    mock.patch.object(compare_models.heldout, "all_loci_early_warning_multi",
+                                      side_effect=StopIteration) as early_warning, \
+                    mock.patch("builtins.print") as printed:
+                with self.assertRaises(StopIteration):
+                    compare_models.compare("new.json.gz", "prev.json.gz", d, 0)
+            self.assertEqual(evaluate.call_args.args[0], [path])
+            self.assertEqual(early_warning.call_args.args[0], [])
+            self.assertIn("the all-loci checks are skipped: sampled by another hash", str(printed.call_args_list))
+
+
+class DefaultShipGatePathsTest(unittest.TestCase):
+    def test_each_default_is_found_without_the_other(self):
+        with tempfile.TemporaryDirectory() as d:
+            findings = os.path.join(d, "simulated_expansions", "work", "retraining_scripts", "ship_gate", "outside_tests",
+                                    "20261201", "known_expansions_scored_entries_only.known_findings.tsv")
+            jsons_dir = os.path.join(d, "test_local_cases_with_known_pathogenic_expansions",
+                                     "old_results_before_genotype_quality_model_20261028")
+            os.makedirs(os.path.dirname(findings))
+            open(findings, "w").close()
+            os.makedirs(jsons_dir)
+            missing = os.path.join(d, "missing")
+            for here, repo, expected in ((d, missing, (findings, None)), (missing, d, (None, jsons_dir)),
+                                         (d, d, (findings, jsons_dir))):
+                with mock.patch.object(compare_models, "HERE", here), \
+                        mock.patch.object(compare_models.dataset, "EXPANSIONHUNTER_BW2_REPO", repo):
+                    self.assertEqual(compare_models.default_ship_gate_paths(), expected)
+
+
 class AllLociVerdictChecksTest(unittest.TestCase):
     def test_early_warning_and_full_spanning_all_loci_paired_checks_flag_regressions(self):
         samples = ["S%02d" % i for i in range(12)]

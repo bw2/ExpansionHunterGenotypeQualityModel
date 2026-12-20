@@ -146,10 +146,8 @@ def curves_for_regime(data_dir, regime, direction_iterations, q_median_iteration
             uncorrected.setdefault(cell, {})[s] = float(np.average(np.abs(eh - true)[m], weights=w[m]))
         for k in checkpoints:
             dmodel_k, qreg_k = heads[k]
-            proba, raw = M.predict_proba_and_raw_proba(dmodel_k, X)
-            p_ok = M.round_like_emitted(proba[:, 0])
-            lcf = M.round_like_emitted(M.predict_lcf(qreg_k, X, dir_raw_proba=raw))
-            err = np.abs(np.where(p_ok < 0.5, np.round(eh / lcf), eh) - true)
+            proba, gated_call = M.predict_proba_and_gated_call(qreg_k, dmodel_k, X, eh)
+            err = np.abs(gated_call - true)
             p_true = np.clip(proba[np.arange(len(y)), y], 1e-6, 1.0)
             log_loss.setdefault(cell, []).append([k, float(np.average(-np.log(p_true), weights=w))])
             for s, _ in STRATA:

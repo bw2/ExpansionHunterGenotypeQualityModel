@@ -2,6 +2,7 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -207,6 +208,33 @@ class RepeatReadErrorsTest(unittest.TestCase):
         del counts["bases"][(">2/3", 0, "<20")]
         with self.assertRaises(RuntimeError):
             calibrate.repeat_read_error_table(counts)
+
+
+class SimulateTest(unittest.TestCase):
+    def simulate(self, work_dir, errors_tsv, write_samples):
+        with mock.patch.object(calibrate.sim, "load_repeat_read_errors"), \
+             mock.patch.object(calibrate, "simulate_calibration_sample", return_value=set()), \
+             mock.patch.object(calibrate.spike, "write_samples_with_simulated_reads", side_effect=write_samples), \
+             mock.patch("builtins.print"):
+            calibrate.simulate(work_dir, "hg38.fa", "bwa", "bwa_index", errors_tsv)
+
+    def test_keeps_the_table_it_used_only_once_every_bam_is_written(self):
+        with tempfile.TemporaryDirectory() as work_dir:
+            pd.DataFrame({"person": ["P"]}).to_csv(calibrate.loci_tsv(work_dir), sep="\t", index=False)
+            errors_tsv = os.path.join(work_dir, "repeat_read_errors.tsv")
+            used = calibrate.used_repeat_read_errors_tsv(work_dir)
+            os.makedirs(os.path.dirname(used))
+            with open(used, "w") as f:
+                f.write("the table an earlier run's BAMs were simulated with")
+            with open(errors_tsv, "w") as f:
+                f.write("this run's table")
+            with self.assertRaisesRegex(RuntimeError, "bwa failed"):
+                self.simulate(work_dir, errors_tsv, RuntimeError("bwa failed"))
+            # The earlier run's BAMs may still be there, but no table passes for theirs.
+            self.assertFalse(os.path.exists(used))
+            self.simulate(work_dir, errors_tsv, lambda *args: {calibrate.calibration_label("P"): 10})
+            with open(used) as f:
+                self.assertEqual(f.read(), "this run's table")
 
 
 if __name__ == "__main__":

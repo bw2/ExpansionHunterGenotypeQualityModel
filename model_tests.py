@@ -211,6 +211,17 @@ class RoundTripTest(unittest.TestCase):
         np.testing.assert_array_equal(proba, proba_one)
 
 
+class PredictProbaAndGatedCallTest(unittest.TestCase):
+    def test_gates_on_pok_and_divides_by_the_lcf_as_expansion_hunter_writes_them(self):
+        proba = np.array([[0.4996, 0.4, 0.1004], [0.2, 0.7, 0.1], [0.9, 0.05, 0.05]])
+        with mock.patch.object(M, "predict_proba_and_raw_proba", return_value=(proba, None)), \
+             mock.patch.object(M, "predict_lcf", return_value=np.array([0.8004, 0.8004, 0.8004])):
+            got_proba, gated = M.predict_proba_and_gated_call(None, None, None, np.array([1000.0, 1000.0, 1000.0]))
+        np.testing.assert_array_equal(got_proba, proba)  # full precision
+        # pOk 0.4996 is written as 0.500, so its call stays; 1000 / 0.800 (1250), not 1000 / 0.8004 (1249)
+        np.testing.assert_array_equal(gated, [1000.0, 1250.0, 1000.0])
+
+
 class FullLogitCalibratorTest(unittest.TestCase):
 
     def test_fits_an_unconstrained_matrix_that_fits_at_least_as_well_as_the_diagonal_one(self):

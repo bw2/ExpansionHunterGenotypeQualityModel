@@ -1207,6 +1207,35 @@ class AssembleBranchTest(unittest.TestCase):
                 dataset.assemble_branch(d, "quick", "src", training_population="all_loci")
             dataset.assemble_branch(d, "quick", "src")  # the variant-only recipe does not depend on the hash
 
+    def test_all_loci_refusal_names_the_builder_of_each_part(self):
+        # A spiked training folder links a base folder's per-source parquets and the spike step's tables.
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            base_dir, spiked_dir = os.path.join(d, "base"), os.path.join(d, "spiked")
+            base_part = os.path.join(base_dir, dataset.SOURCE_SUBDIR, "HG002_31x.parquet")
+            spiked_parts = [os.path.join(d, "work", "tables", "HG01106_spiked_%d.parquet" % i) for i in range(2)]
+            for path in [base_part] + spiked_parts:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.makedirs(os.path.join(spiked_dir, dataset.SOURCE_SUBDIR))
+            write_contract_parquet(base_part)
+            for path in spiked_parts:
+                self._all_loci_part(path, hom_ref_loci_sampling="crc32")
+            links = [os.path.join(spiked_dir, dataset.SOURCE_SUBDIR, os.path.basename(p))
+                     for p in [base_part] + spiked_parts]
+            for path, link in zip([base_part] + spiked_parts, links):
+                os.symlink(path, link)
+            with self.assertRaises(RuntimeError) as raised:
+                dataset.assemble_branch(spiked_dir, "quick", dataset.SOURCE_SUBDIR, training_population="all_loci",
+                                        drop_truth_contradicted_by_short_reads=False)
+            message = str(raised.exception)
+            # The variant-only part is rebuilt in its own folder, with the hom-ref loci the all-loci population needs.
+            self.assertIn("1 parquet(s) (e.g. %s) -- rebuild with: `python3 dataset.py --build-only --data-dir %s "
+                          "--keep-hom-ref-loci`" % (links[0], base_dir), message)
+            # Both spiked parts are rebuilt by the spike step's tables command, named once.
+            self.assertIn("2 parquet(s) (e.g. %s, %s) -- rebuild with: python3 "
+                          "simulated_expansions/spike_in_expansions.py tables --work-dir" % (links[1], links[2]), message)
+            self.assertEqual(message.count("spike_in_expansions.py"), 1)
+
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
         base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 12.0,
@@ -1309,6 +1338,10 @@ class RebuildCommandForTest(unittest.TestCase):
             for path in (sample, link):
                 self.assertEqual(dataset.rebuild_command_for(path),
                                  "python3 heldout.py --build-only --force --data-dir %s --samples HG00438" % heldout_dir)
+            # Asked for the hom-ref loci, the rebuild of a variant-only parquet keeps them.
+            self.assertEqual(dataset.rebuild_command_for(sample, keep_hom_ref_loci=True),
+                             "python3 heldout.py --build-only --force --data-dir %s --keep-hom-ref-loci "
+                             "--samples HG00438" % heldout_dir)
 
     def test_a_seeking_mode_spiked_table_is_rebuilt_in_that_mode(self):
         # spike_in_expansions.py writes each mode's tables, under that mode's names, to its own folder of the work
