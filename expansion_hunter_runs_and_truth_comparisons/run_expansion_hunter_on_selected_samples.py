@@ -95,6 +95,9 @@ MEMORY = "highmem"
 # extra_disk_gib_beyond_read_data_file in create_expansion_hunter_steps), so 40GiB leaves about 13GB to spare.
 EXTRA_DISK_GIB_BEYOND_READ_DATA_FILE = 40
 CHECKPOINT_INTERVAL_SECONDS = 600
+# About 3x CHM1_CHM13's 3.26 hours with ExpansionHunter-bw2 b44b23a at cpu=2/threads=4 on the whole catalog (peak RSS
+# 5.8 GB), measured on 2026-12-18; the 2026-08-01 cost benchmark's builds took up to 5.87 hours.
+GENOTYPING_TIMEOUT_HOURS = 10
 # Motif composition counts are written for every locus that has a record. Turning them on raises EH's default
 # --max-depth from 150 to 500, which changes the calls at high-coverage loci; MAX_DEPTH keeps it at 150 so the calls
 # match a run without motif composition, which is what the genotype quality model scores in normal use.
@@ -122,6 +125,8 @@ parser.add_argument("--cpu", type=int, default=CPU,
 parser.add_argument("--extra-disk-gib-beyond-read-data-file", type=int, default=EXTRA_DISK_GIB_BEYOND_READ_DATA_FILE,
                     help="Local disk per job beyond the size of the CRAM or BAM, in GiB. Raise it for a sample that "
                          "ran out of disk. Not part of the checkpoint key, so the rerun resumes.")
+parser.add_argument("--genotyping-timeout-hours", type=float, default=GENOTYPING_TIMEOUT_HOURS,
+                    help="Time limit of each genotyping job (each attempt, when a preempted job is rerun).")
 parser.add_argument("--no-resume", action="store_true",
                     help="Do not checkpoint, and do not pass --resume to ExpansionHunter.")
 parser.add_argument("--docker-image", default=DOCKER_IMAGE,
@@ -208,7 +213,9 @@ for _, row in df.iterrows():
         resume_checkpoint_dir=None if args.no_resume else args.checkpoint_dir,
         checkpoint_interval_seconds=args.checkpoint_interval_seconds,
         output_motif_composition=OUTPUT_MOTIF_COMPOSITION,
-        max_depth=MAX_DEPTH)
+        max_depth=MAX_DEPTH,
+        genotyping_timeout_seconds=int(args.genotyping_timeout_hours * 3600))
+    combine_step.timeout(3600)
     combine_step.skip()
 
 result = bp.run()
