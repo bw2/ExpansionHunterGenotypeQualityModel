@@ -415,6 +415,25 @@ class RegeneratedPngTest(unittest.TestCase):
             self.assertEqual(R._regenerated_png(d, "new.png", _write_png, True, {}), os.path.join(d, "new.png"))
 
 
+class LoadGenotypingRegimeDfTest(unittest.TestCase):
+    def test_reads_the_regimes_non_homopolymer_or_only_its_homopolymer_rows(self):
+        import pandas as pd
+        with tempfile.TemporaryDirectory() as data_dir:
+            os.makedirs(os.path.join(data_dir, "parquet"))
+            pd.DataFrame({"motif_size": [1, 3, 3, 1], "eh": [1.0, 2.0, 3.0, 4.0], "chrom": ["1", "1", "2", "2"],
+                          "genotyping_regime": ["full_spanning"] * 3 + ["full_nonspanning"],
+                          "individual": ["HG002"] * 4, "representative": [True] * 4, "unused": [0] * 4},
+                         ).to_parquet(os.path.join(data_dir, "parquet", "full.parquet"))
+            df, branch = R._load_genotyping_regime_df("full_spanning", data_dir)
+            homopolymers, _ = R._load_genotyping_regime_df("full_spanning", data_dir, homopolymers_only=True)
+        self.assertEqual(branch, features.BRANCH_FULL)
+        self.assertEqual(df["eh"].tolist(), [2.0, 3.0])
+        self.assertEqual(df.index.tolist(), [0, 1])
+        self.assertNotIn("unused", df.columns)
+        self.assertEqual(df["chrom"].dtype, "category")
+        self.assertEqual(homopolymers["eh"].tolist(), [1.0])
+
+
 class CheckpointResumeTest(unittest.TestCase):
     @staticmethod
     def _write_pool(data_dir, n_rows):
@@ -442,7 +461,6 @@ class CheckpointResumeTest(unittest.TestCase):
             self.assertEqual(len(self._run(data_dir, out_dir)), len(features.GENOTYPING_REGIMES))
 
     def test_a_checkpoint_without_a_recorded_pool_is_stale(self):
-        import json
         with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as out_dir:
             self._write_pool(data_dir, 5)
             self._run(data_dir, out_dir)
@@ -783,6 +801,7 @@ class SpikedSampleExclusionAndAblationCapTest(unittest.TestCase):
         self.assertEqual(len(ca_idx), 5)
         self.assertEqual(len(Xca), 5)
         self.assertEqual(len(te_idx), 20)
+        self.assertEqual(len(Xte), 20)
         self.assertTrue((df.iloc[ca_idx]["individual"] == "HG002").all())
         self.assertTrue((df.iloc[te_idx]["individual"] == "HG002").all())
 

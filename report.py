@@ -413,24 +413,13 @@ def _load_genotyping_regime_df(genotyping_regime, data_dir, homopolymers_only=Fa
     flips that to keep ONLY homopolymers (the separate side-by-side homopolymer charts).
     """
     branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
-    src = "quick" if genotyping_regime == features.GENOTYPING_REGIME_QUICK else "full"
-    parquet = os.path.join(data_dir, "parquet", "%s.parquet" % src)
-    need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
-            | {"eh", "true", "t", "dir_code", "chrom", "genotyping_regime", "tol_repeats",
-               "representative", "individual"})
-    cols = [c for c in pq.ParquetFile(parquet).schema.names if c in need]
+    parquet = os.path.join(data_dir, "parquet", "%s.parquet" % branch)
+    cols = train._columns_to_read(parquet, ("eh", "true", "t", "dir_code", "chrom", "genotyping_regime", "tol_repeats",
+                                            "representative", "individual"))
     if "representative" not in cols:
         raise SystemExit("ERROR: %s has no 'representative' column; re-assemble it with dataset.py" % parquet)
-    row_filters = [("genotyping_regime", "=", genotyping_regime)]
-    if homopolymers_only:
-        row_filters.append(("motif_size", "=", 1))
-    df = pd.read_parquet(parquet, columns=cols, filters=row_filters)
-    if not homopolymers_only:
-        df = df[df["motif_size"] != 1]
-    for col in ("genotyping_regime", "individual", "chrom"):
-        if col in df.columns and df[col].dtype == object:
-            df[col] = df[col].astype("category")
-    return df.reset_index(drop=True), branch
+    return train._regime_rows(parquet, cols, genotyping_regime,
+                              filters=[("motif_size", "=" if homopolymers_only else "!=", 1)]), branch
 
 
 def _homopolymer_row_counts(data_dir):
@@ -1557,7 +1546,6 @@ def _pills(gid, dims, contents):
             is the default selection.
         contents: ``{(val_key per dim, in dim order): html_string}`` -- the content shown for each combo.
     """
-    import html
     import itertools
 
     def rid(dk, vk):
@@ -2048,8 +2036,9 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "<code>train_model.sh</code>, with a fifth as many calibration rows), where the exported heads "
         "use up to <code>train.py --train-cap</code> rows (3,000,000 in <code>train_model.sh</code>; the "
         "<code>quick</code> and <code>full_spanning</code> direction heads add up to "
-        "<code>--hom-ref-locus-direction-training-rows</code> rows at loci where the truth equals the reference, "
-        "500,000 in <code>train_model.sh</code>, so up to 3,500,000), with the "
+        "<code>hom_ref_locus_direction_training_rows</code> rows at loci where the truth equals the reference, "
+        "500,000 in <code>genotype_quality_model_recipe.json</code>, the recipe <code>train_model.sh</code> trains "
+        "with, so up to 3,500,000), with the "
         "same iteration counts. "
         "None of the held-out HPRC samples below is used.</p>"
         % (train.N_CALIB_INDIVIDUALS, " and ".join(train.ALWAYS_TRAIN_INDIVIDUALS)),

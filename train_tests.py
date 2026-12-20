@@ -197,6 +197,17 @@ def _training_table(table_marker, variant_locus_pattern, extra_people=()):
     return pd.DataFrame(rows)
 
 
+class ColumnsToReadTest(unittest.TestCase):
+    def test_reads_the_feature_inputs_and_the_extra_columns_the_table_has_in_its_order(self):
+        table = _training_table(0.0, (True,))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "quick.parquet")
+            table.assign(unused=0.0).to_parquet(path)
+            columns = train._columns_to_read(path, ("t", "chrom", "not_in_the_table"))
+        self.assertEqual(columns, [c for c in table.columns if c not in (
+            "dir_code", "genotyping_regime", "individual", "representative", "variant_locus")])
+
+
 class LengthHeadTableOptionTest(unittest.TestCase):
     """fit_genotyping_regime with length_head_parquet_subdir: the q-median head's rows come from the other table."""
 

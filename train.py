@@ -479,22 +479,28 @@ def _length_head_table(parquet, genotyping_regime, calibration_people, exclude_c
     """Returns ``fit_heads``' ``length_head_table`` from another branch parquet of the same people: its rows of
     ``genotyping_regime``, the pool without the rows of ``calibration_people`` (``_calibration_people`` of the
     direction head's table, so both tables hold out the same people), and the rows' ``_fold_groups``."""
-    need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
-            | {"t", "chrom", "genotyping_regime", "individual"})
-    cols = [c for c in pq.ParquetFile(parquet).schema.names if c in need]
-    df = _regime_rows(parquet, cols, genotyping_regime, exclude_chroms)
+    df = _regime_rows(parquet, _columns_to_read(parquet, ("t", "chrom", "genotyping_regime", "individual")),
+                      genotyping_regime, exclude_chroms)
     individual, chrom = df["individual"].to_numpy().astype(object), df["chrom"].to_numpy().astype(object)
     calib = _calib_mask(individual, chrom, SEED, calibration_people)
     return df, np.where(~calib)[0], _fold_groups(individual, chrom)
 
 
-def _regime_rows(parquet, columns, genotyping_regime, exclude_chroms=()):
-    """Returns the ``genotyping_regime`` rows of ``parquet`` (``columns`` only, default RangeIndex), without the rows
-    of ``exclude_chroms`` (cross-validation's test chromosomes, ``tune_regime_settings.py``).
+def _columns_to_read(parquet, extra_columns):
+    """Returns the columns of ``parquet`` that building every feature reads (``features.raw_columns_needed``) or that
+    are in ``extra_columns``, in the parquet's order."""
+    need = set(features.raw_columns_needed(features.FULL_FEATURES)) | set(extra_columns)
+    return [c for c in pq.ParquetFile(parquet).schema.names if c in need]
+
+
+def _regime_rows(parquet, columns, genotyping_regime, exclude_chroms=(), filters=()):
+    """Returns the ``genotyping_regime`` rows of ``parquet`` that pass the further PyArrow ``filters`` (``columns``
+    only, default RangeIndex), without the rows of ``exclude_chroms`` (cross-validation's test chromosomes,
+    ``tune_regime_settings.py``).
 
     Pushes the filters down to PyArrow so non-matching row groups and rows are never materialized in pandas.
     """
-    filters = [("genotyping_regime", "=", genotyping_regime)]
+    filters = [("genotyping_regime", "=", genotyping_regime)] + list(filters)
     if exclude_chroms:
         filters.append(("chrom", "not in", sorted(exclude_chroms)))
     df = pd.read_parquet(parquet, columns=columns, filters=filters)
@@ -534,9 +540,8 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
     branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
     parquet = os.path.join(data_dir, parquet_subdir, "%s.parquet" % branch)
     variant_locus_inputs = set() if hom_ref_locus_direction_training_rows is None else {"variant_locus"}
-    need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS) | variant_locus_inputs
-            | {"t", "dir_code", "chrom", "genotyping_regime", "individual", "representative"})
-    cols = [c for c in pq.ParquetFile(parquet).schema.names if c in need]
+    cols = _columns_to_read(parquet, variant_locus_inputs | {"t", "dir_code", "chrom", "genotyping_regime",
+                                                             "individual", "representative"})
     missing_columns = sorted(({"dir_code", "individual", "representative"} | variant_locus_inputs) - set(cols))
     if missing_columns:
         raise SystemExit("ERROR: %s has no %s column(s); re-assemble it with %s" % (
@@ -826,13 +831,7 @@ def main():
         regimes = ([r for r in features.GENOTYPING_REGIMES if r in set(args.regimes)]
                    if args.regimes else list(features.GENOTYPING_REGIMES))
         settings_by_regime = {regime: settings for regime in regimes}
-        args.out = args.out or _default_out(args.training_population, args.length_head_training_population,
-                                            args.hom_ref_locus_direction_training_rows,
-                                            args.quota_by_motif_size_category,
-                                            args.full_nonspanning_balance_too_long_and_too_short_by_called_size,
-                                            regimes, hom_ref_importance_weight=args.hom_ref_importance_weight,
-                                            direction_calibration=args.direction_calibration,
-                                            spiked_sample_direction_weight=args.spiked_sample_direction_weight)
+        args.out = args.out or _default_out(regimes=regimes, **settings)
     # Before training, so a bad --out path fails at once.
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 

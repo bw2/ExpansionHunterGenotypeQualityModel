@@ -26,15 +26,24 @@ import features
 import heldout
 
 
+def with_extraction_version(df):
+    """Records the current ``dataset.EXTRACTION_VERSION`` in ``df``'s attrs, as
+    ``dataset.extract_rows_and_join_truth`` does, so a parquet written from it passes that check of
+    ``dataset.parquet_contract_complaint``; returns ``df``. Shared with ``heldout_tests``."""
+    df.attrs[dataset.EXTRACTION_VERSION_ATTR] = dataset.EXTRACTION_VERSION
+    return df
+
+
 def write_contract_parquet(path, n_rows=1):
-    """Writes a minimal parquet that satisfies the current feature contract (all columns, float64).
+    """Writes a minimal parquet that satisfies the current feature contract (all columns, float64, the current
+    extraction version).
 
     ``dataset._parquet_reusable`` / ``assert_parquets_up_to_date`` reject a parquet that is missing a
-    contract column or holds float32 feature columns, so a cache-hit fixture has to be contract-clean
-    or it is (correctly) treated as needing a rebuild. Shared with ``heldout_tests``.
+    contract column, holds float32 feature columns or records another extraction version, so a cache-hit fixture has
+    to be contract-clean or it is (correctly) treated as needing a rebuild. Shared with ``heldout_tests``.
     """
     stored = features.raw_columns_needed(features.FULL_FEATURES)
-    df = pd.DataFrame({c: np.ones(n_rows, dtype=np.float64) for c in stored})
+    df = with_extraction_version(pd.DataFrame({c: np.ones(n_rows, dtype=np.float64) for c in stored}))
     df["has_own_quality_metrics"] = True  # not a feature, but part of what the extractor produces
     df.to_parquet(path, index=False)
     return df
@@ -170,7 +179,6 @@ class QuotaSampleTest(unittest.TestCase):
             "eh": [10.0, 10.0, 15.0],
             "true": [10.0, 50.0, 15.0],
             "motif_size": [3.0, 3.0, 3.0],
-            "is_negative_locus": [False, False, False],
             "has_own_quality_metrics": [True, False, True],
             "genotyping_branch": ["quick", "quick", "quick"],
             "spanning_at_called": [10.0, 10.0, 10.0],
@@ -220,12 +228,11 @@ class LoadTruthFromGenotypesTsvTest(unittest.TestCase):
             ])
             out, _, _ = dataset._load_truth_from_genotypes_tsv(path, bed)
             self.assertEqual(len(out), 4)  # 2 unique loci x 2 alleles, not 3 x 2
-            self.assertEqual(list(out.columns), ["LocusId", "allele_rank", "true", "purity", "is_negative_locus"])
+            self.assertEqual(list(out.columns), ["LocusId", "allele_rank", "true", "purity"])
             row = out[(out["LocusId"] == "1-1-2-A") & (out["allele_rank"] == 0)].iloc[0]
             self.assertEqual(row["true"], 5)
             self.assertEqual(row["purity"], 1.0)
-            self.assertFalse(row["is_negative_locus"])
-            row = out[(out["LocusId"] == "1-1-2-A") & (out["allele_rank"] == 1)].iloc[0]
+            row =out[(out["LocusId"] == "1-1-2-A") & (out["allele_rank"] == 1)].iloc[0]
             self.assertEqual(row["true"], 9)
 
     def test_filters_drop_hom_ref_nonprimary_and_unparseable(self):
@@ -289,29 +296,27 @@ class JoinTruthTest(unittest.TestCase):
     def test_joins_on_locus_and_rank(self):
         json_df = pd.DataFrame({"locus_id": ["1-1-2-A", "1-1-2-A"], "allele_rank": [0, 1], "eh": [10, 20]})
         tsv_df = pd.DataFrame({"LocusId": ["1-1-2-A", "1-1-2-A"], "allele_rank": [0, 1], "true": [9, 21],
-                              "purity": [1.0, 1.0], "is_negative_locus": [False, False]})
+                              "purity": [1.0, 1.0]})
         merged = dataset._join_truth(json_df, tsv_df)
         self.assertEqual(list(merged["true"]), [9, 21])
         self.assertNotIn("LocusId", merged.columns)
 
     def test_unmatched_json_row_gets_nan_truth(self):
         json_df = pd.DataFrame({"locus_id": ["1-1-2-A"], "allele_rank": [0], "eh": [10]})
-        tsv_df = pd.DataFrame({"LocusId": [], "allele_rank": [], "true": [], "purity": [],
-                              "is_negative_locus": []})
+        tsv_df = pd.DataFrame({"LocusId": [], "allele_rank": [], "true": [], "purity": []})
         merged = dataset._join_truth(json_df, tsv_df)
         self.assertTrue(pd.isna(merged["true"].iloc[0]))
 
     def test_duplicate_json_key_raises(self):
         json_df = pd.DataFrame({"locus_id": ["1-1-2-A", "1-1-2-A"], "allele_rank": [0, 0], "eh": [10, 11]})
-        tsv_df = pd.DataFrame({"LocusId": ["1-1-2-A"], "allele_rank": [0], "true": [9], "purity": [1.0],
-                              "is_negative_locus": [False]})
+        tsv_df = pd.DataFrame({"LocusId": ["1-1-2-A"], "allele_rank": [0], "true": [9], "purity": [1.0]})
         with self.assertRaises(AssertionError):
             dataset._join_truth(json_df, tsv_df)
 
 
 class ExtractRowsAndJoinTruthTest(unittest.TestCase):
     TRUTH_DF = pd.DataFrame({"LocusId": ["1-1-2-A", "1-1-2-A"], "allele_rank": [0, 1], "true": [9.0, 21.0],
-                             "purity": [1.0, 1.0], "is_negative_locus": [False, False]})
+                             "purity": [1.0, 1.0]})
 
     def _run(self, rows, truth_df=None):
         truth_df = self.TRUTH_DF if truth_df is None else truth_df
@@ -329,7 +334,7 @@ class ExtractRowsAndJoinTruthTest(unittest.TestCase):
         rows = [{"locus_id": locus_id, "allele_rank": rank, "eh": eh}
                 for locus_id, rank, eh in (("1-1-2-A", 0, 10.0), ("1-1-2-A", 1, 11.0), ("1-3-4-A", 0, 12.0))]
         truth_df = pd.concat([self.TRUTH_DF, pd.DataFrame({"LocusId": ["1-3-4-A"], "allele_rank": [0], "true": [12.0],
-                                                           "purity": [1.0], "is_negative_locus": [False]})],
+                                                           "purity": [1.0]})],
                              ignore_index=True)
         with mock.patch.object(dataset, "_ROWS_PER_CHUNK", 1):
             merged, _ = self._run(rows, truth_df)
@@ -392,29 +397,28 @@ class AssertCatalogAgreementTest(unittest.TestCase):
 class LabelAndFilterTest(unittest.TestCase):
     def test_drops_and_labels(self):
         df = pd.DataFrame([
-            {"locus_id": "chrM-1-2-A", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "chrM-1-2-A", "eh": 10.0, "true": 10.0,
              "motif_size": 1, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "1-1-2-A", "is_negative_locus": True, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-3-4-A", "eh": np.nan, "true": 10.0,
              "motif_size": 1, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "1-3-4-A", "is_negative_locus": False, "eh": np.nan, "true": 10.0,
+            {"locus_id": "1-5-6-A", "eh": -5.0, "true": 10.0,
              "motif_size": 1, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "1-5-6-A", "is_negative_locus": False, "eh": -5.0, "true": 10.0,
-             "motif_size": 1, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "1-7-8-A", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-7-8-A", "eh": 10.0, "true": 10.0,
              "motif_size": 0, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "1-9-10-A", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-9-10-A", "eh": 10.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5},
-            {"locus_id": "2-1-2-A", "is_negative_locus": False, "eh": 14.0, "true": 10.0,
+            {"locus_id": "2-1-2-A", "eh": 14.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "full", "spanning_at_called": 0},
         ])
         kept, drops = dataset.label_and_filter(df)
-        self.assertEqual(drops, {"chrM_or_unknown_contig": 1, "negative_control_locus": 1,
+        self.assertEqual(drops, {"chrM_or_unknown_contig": 1,
                                  "missing_eh_or_true": 1, "nonpositive_eh_or_true": 1,
                                  "missing_motif_size": 1, "no_own_quality_metrics": 0,
                                  "truth_contradicted_by_short_reads": 0})
         self.assertEqual(len(kept), 2)
         self.assertEqual(sorted(kept["locus_id"]), ["1-9-10-A", "2-1-2-A"])
-        self.assertNotIn("is_negative_locus", kept.columns)
+        # The is_negative_locus column of a parquet that records no extraction version is dropped.
+        self.assertNotIn("is_negative_locus", dataset.label_and_filter(df.assign(is_negative_locus=False))[0].columns)
         quick_row = kept[kept["genotyping_branch"] == "quick"].iloc[0]
         self.assertEqual(quick_row["chrom"], "1")
         self.assertEqual(quick_row["genotyping_regime"], "quick")
@@ -425,10 +429,10 @@ class LabelAndFilterTest(unittest.TestCase):
     def _hom_pair(self, has_own):
         """A homozygous call's two rows: identical features, different truth alleles."""
         return pd.DataFrame([
-            {"locus_id": "1-9-10-A", "is_negative_locus": False, "eh": 20.0, "true": 18.0,
+            {"locus_id": "1-9-10-A", "eh": 20.0, "true": 18.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
              "allele_rank": 0, "has_own_quality_metrics": has_own[0]},
-            {"locus_id": "1-9-10-A", "is_negative_locus": False, "eh": 20.0, "true": 25.0,
+            {"locus_id": "1-9-10-A", "eh": 20.0, "true": 25.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
              "allele_rank": 1, "has_own_quality_metrics": has_own[1]},
         ])
@@ -452,31 +456,31 @@ class LabelAndFilterTest(unittest.TestCase):
         # 10/10 hom call on true 10/50 (missed expansion): rank-0 alone would be OK with t=0,
         # but folding rank-1's truth relabels it TOO_SHORT with true=50 and t=log(10/50).
         df = pd.DataFrame([
-            {"locus_id": "1-9-10-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-9-10-CAG", "eh": 10.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 0, "has_own_quality_metrics": True},
-            {"locus_id": "1-9-10-CAG", "is_negative_locus": False, "eh": 10.0, "true": 50.0,
+            {"locus_id": "1-9-10-CAG", "eh": 10.0, "true": 50.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 1, "has_own_quality_metrics": False},
             # True homozygous 10/10 on 10/10 stays OK with t=0.
-            {"locus_id": "1-20-30-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-20-30-CAG", "eh": 10.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 0, "has_own_quality_metrics": True},
-            {"locus_id": "1-20-30-CAG", "is_negative_locus": False, "eh": 10.0, "true": 10.0,
+            {"locus_id": "1-20-30-CAG", "eh": 10.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 1, "has_own_quality_metrics": False},
             # Missed contraction 20/20 on true 10/20 stays TOO_LONG targeting 10.
-            {"locus_id": "1-40-50-CAG", "is_negative_locus": False, "eh": 20.0, "true": 10.0,
+            {"locus_id": "1-40-50-CAG", "eh": 20.0, "true": 10.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 0, "has_own_quality_metrics": True},
-            {"locus_id": "1-40-50-CAG", "is_negative_locus": False, "eh": 20.0, "true": 20.0,
+            {"locus_id": "1-40-50-CAG", "eh": 20.0, "true": 20.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 1, "has_own_quality_metrics": False},
             # Tie-break when both fail with equal |log(eh/true)| (10 vs 5 and 20): prefer TOO_SHORT (20).
-            {"locus_id": "1-60-70-CAG", "is_negative_locus": False, "eh": 10.0, "true": 5.0,
+            {"locus_id": "1-60-70-CAG", "eh": 10.0, "true": 5.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 0, "has_own_quality_metrics": True},
-            {"locus_id": "1-60-70-CAG", "is_negative_locus": False, "eh": 10.0, "true": 20.0,
+            {"locus_id": "1-60-70-CAG", "eh": 10.0, "true": 20.0,
              "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 10,
              "allele_rank": 1, "has_own_quality_metrics": False},
         ])
@@ -521,8 +525,7 @@ class SampleWithNoVariantTruthLocusTest(unittest.TestCase):
     """``allow_sample_with_no_variant_truth_loci``: a truth file whose every locus is hom-ref, which happens for a
     matched control of the simulated expansions when its person carries the reference allele at all of its loci."""
 
-    EMPTY_TRUTH_DF = pd.DataFrame({"LocusId": [], "allele_rank": [], "true": [], "purity": [],
-                                   "is_negative_locus": []})
+    EMPTY_TRUTH_DF = pd.DataFrame({"LocusId": [], "allele_rank": [], "true": [], "purity": []})
     TRUTH_BY_LOCUS = {"1-5-6-A": (4.0, True, 1.0, 1.0)}
 
     def _run(self, hash_fraction, allow, truth_df=None):
@@ -546,7 +549,7 @@ class SampleWithNoVariantTruthLocusTest(unittest.TestCase):
         # The option is only about a truth with no variant locus at all. A truth that lists one the JSON has no row
         # for means the two disagree on LocusIds, which must still raise.
         truth_of_another_locus = pd.DataFrame({"LocusId": ["1-9-9-A"], "allele_rank": [0], "true": [30.0],
-                                               "purity": [1.0], "is_negative_locus": [False]})
+                                               "purity": [1.0]})
         with self.assertRaises(RuntimeError):
             self._run(0.01, allow=True, truth_df=truth_of_another_locus)
 
@@ -555,7 +558,6 @@ class SampleWithNoVariantTruthLocusTest(unittest.TestCase):
         self.assertEqual(list(merged["locus_id"]), ["1-5-6-A", "1-5-6-A"])
         self.assertEqual(list(merged["true"]), [4.0, 4.0])
         self.assertEqual(list(merged["purity"]), [1.0, 1.0])
-        self.assertEqual(list(merged["is_negative_locus"]), [False, False])
         self.assertEqual(list(merged["variant_locus"]), [False, False])
 
     def test_allowed_returns_nothing_when_no_hom_ref_locus_is_sampled(self):
@@ -611,7 +613,8 @@ class KeepHomRefLociTest(unittest.TestCase):
         self.assertEqual(list(merged["all_loci_keep_probability"]), [0.5, 0.5, 0.02, 0.02])
         self.assertEqual(list(merged["in_all_loci_pool"]), [False, False, True, True])
         self.assertEqual(list(merged["all_loci_representative"]), [False, False, True, True])
-        self.assertEqual(merged.attrs, {dataset.HOM_REF_LOCI_SAMPLING_ATTR: dataset.HOM_REF_LOCI_SAMPLING})
+        self.assertEqual(merged.attrs, {dataset.EXTRACTION_VERSION_ATTR: dataset.EXTRACTION_VERSION,
+                                        dataset.HOM_REF_LOCI_SAMPLING_ATTR: dataset.HOM_REF_LOCI_SAMPLING})
 
     def test_default_extraction_is_unchanged(self):
         rows = [self._row("chr1-1-2-A", 0, 10.0), self._row("chr1-1-2-A", 1, 20.0),
@@ -619,7 +622,7 @@ class KeepHomRefLociTest(unittest.TestCase):
         merged = self._run(rows, {}, keep_hom_ref_loci=False)
         self.assertEqual(list(merged["locus_id"]), ["1-1-2-A", "1-1-2-A"])
         self.assertNotIn("variant_locus", merged.columns)
-        self.assertEqual(merged.attrs, {})
+        self.assertEqual(merged.attrs, {dataset.EXTRACTION_VERSION_ATTR: dataset.EXTRACTION_VERSION})
 
     def test_keep_rates_follow_the_called_size_and_the_branch(self):
         rates = dataset._locus_keep_and_representative_rates
@@ -1001,7 +1004,7 @@ class BuildComboTest(unittest.TestCase):
         ]
         fake_tsv_df = pd.DataFrame({
             "LocusId": ["1-1-2-A", "1-1-2-A", "2-1-2-A"], "allele_rank": [0, 1, 0],
-            "true": [9.0, 21.0, 5.0], "purity": [1.0, 1.0, 1.0], "is_negative_locus": [False, False, False]})
+            "true": [9.0, 21.0, 5.0], "purity": [1.0, 1.0, 1.0]})
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(dataset, "_list_json_inputs", return_value=["gs://x/a.json.gz"]), \
                  mock.patch.object(dataset, "_download",
@@ -1094,6 +1097,21 @@ class SourcesRecordTest(unittest.TestCase):
             with mock.patch.object(dataset, "_gcs_stat", return_value=("md5", 1.0)):
                 self.assertFalse(dataset._parquet_reusable(out_path, sources, force=False))
 
+    def test_rebuilt_when_it_records_another_extraction_version_or_none(self):
+        # Its columns are the current ones, so only the recorded version tells its rows apart from the ones extracted
+        # now (e.g. two no-call rows at a hemizygous locus).
+        with tempfile.TemporaryDirectory() as d:
+            out_path, _, sources = self._built_parquet_without_downloads(d)
+            df = pd.read_parquet(out_path)
+            for attrs in ({}, {dataset.EXTRACTION_VERSION_ATTR: dataset.EXTRACTION_VERSION + 1}):
+                df.attrs = attrs
+                df.to_parquet(out_path, index=False)
+                self.assertIn("extraction version", dataset.parquet_contract_complaint(out_path))
+                with mock.patch.object(dataset, "_gcs_stat", return_value=("md5", 1.0)), \
+                     mock.patch.object(dataset, "_bw2_head_sha", return_value="b1fbc23"), \
+                     mock.patch("builtins.print"):
+                    self.assertFalse(dataset._parquet_reusable(out_path, sources, force=False), attrs)
+
 
 class AssembleBranchTest(unittest.TestCase):
     def test_filters_branch_and_writes_labeled_parquet(self):
@@ -1105,21 +1123,23 @@ class AssembleBranchTest(unittest.TestCase):
             base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
             base["has_own_quality_metrics"] = True  # part of the contract, though not a feature
             base[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN] = False  # checked against short reads
-            pd.DataFrame([
-                dict(base, **{"locus_id": "1-1-2-A", "is_negative_locus": False, "eh": 10.0,
+            with_extraction_version(pd.DataFrame([
+                dict(base, **{"locus_id": "1-1-2-A", "eh": 10.0,
                               "true": 10.0, "motif_size": 3, "genotyping_branch": "quick",
                               "spanning_at_called": 5}),
-                dict(base, **{"locus_id": "1-3-4-A", "is_negative_locus": False, "eh": np.nan,
+                dict(base, **{"locus_id": "1-3-4-A", "eh": np.nan,
                               "true": 10.0, "motif_size": 3, "genotyping_branch": "quick",
                               "spanning_at_called": 5}),
-                dict(base, **{"locus_id": "2-1-2-A", "is_negative_locus": False, "eh": 14.0,
+                dict(base, **{"locus_id": "2-1-2-A", "eh": 14.0,
                               "true": 10.0, "motif_size": 3, "genotyping_branch": "full",
                               "spanning_at_called": 0}),
-            ]).to_parquet(os.path.join(src_dir, "combo1.parquet"))
+            ])).to_parquet(os.path.join(src_dir, "combo1.parquet"))
 
             dataset.assemble_branch(d, "quick", "src")
             quick = pd.read_parquet(os.path.join(d, "parquet", "quick.parquet"))
             self.assertEqual(len(quick), 1)  # the NaN-eh row is dropped, the full row excluded
+            self.assertEqual(quick.attrs[dataset.EXTRACTION_VERSION_ATTR], dataset.EXTRACTION_VERSION)
+            self.assertIsNone(dataset.parquet_contract_complaint(os.path.join(d, "parquet", "quick.parquet")))
 
             dataset.assemble_branch(d, "full", "src")
             full = pd.read_parquet(os.path.join(d, "parquet", "full.parquet"))
@@ -1131,12 +1151,13 @@ class AssembleBranchTest(unittest.TestCase):
             src_dir = os.path.join(d, "src")
             os.makedirs(src_dir)
             base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-            base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0,
+            base.update({"has_own_quality_metrics": True, "true": 10.0,
                          "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
                          dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
             for name in ("a", "b"):
-                pd.DataFrame([dict(base, locus_id="1-%d-%d-A" % (i, i + 1), eh=10.0 + i) for i in range(5)]
-                             ).to_parquet(os.path.join(src_dir, "%s.parquet" % name))
+                with_extraction_version(pd.DataFrame([dict(base, locus_id="1-%d-%d-A" % (i, i + 1), eh=10.0 + i)
+                                                      for i in range(5)])
+                                        ).to_parquet(os.path.join(src_dir, "%s.parquet" % name))
             with mock.patch.object(dataset, "MAX_ALLELES_PER_SOURCE_PER_GENOTYPING_REGIME", 3):
                 dataset.assemble_branch(d, "quick", "src")
                 first = pd.read_parquet(os.path.join(d, "parquet", "quick.parquet"))
@@ -1160,7 +1181,7 @@ class AssembleBranchTest(unittest.TestCase):
         """An all-loci source: 2 representative hom-ref loci, 1 pool-only hom-ref locus, 1 variant locus in the
         pool and 1 variant locus outside it, sampled by the hash ``hom_ref_loci_sampling``."""
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-        base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 10.0,
+        base.update({"has_own_quality_metrics": True, "true": 10.0, "eh": 10.0,
                      "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
                      "all_loci_keep_probability": 0.5, dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
         rows = [dict(base, locus_id="1-1-2-A", variant_locus=False, in_all_loci_pool=True, all_loci_representative=True),
@@ -1170,7 +1191,7 @@ class AssembleBranchTest(unittest.TestCase):
                      true=12.0),
                 dict(base, locus_id="1-9-10-A", variant_locus=True, in_all_loci_pool=False,
                      all_loci_representative=False, true=12.0)]
-        df = pd.DataFrame(rows)
+        df = with_extraction_version(pd.DataFrame(rows))
         df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = hom_ref_loci_sampling
         df.to_parquet(path)
 
@@ -1267,9 +1288,9 @@ class AssembleBranchTest(unittest.TestCase):
 
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-        base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 12.0,
+        base.update({"has_own_quality_metrics": True, "true": 10.0, "eh": 12.0,
                      "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5})
-        df = pd.DataFrame([dict(base, locus_id="1-1-2-A"), dict(base, locus_id="1-3-4-A")])
+        df = with_extraction_version(pd.DataFrame([dict(base, locus_id="1-1-2-A"), dict(base, locus_id="1-3-4-A")]))
         if with_the_column:
             df[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN] = [True, False]
         df.to_parquet(path)
@@ -1974,7 +1995,7 @@ class FileChangedOnlyByCommitsThatChangeNoEhJsonFieldTest(unittest.TestCase):
 
 class AssertPartsShareFeatureContractTest(unittest.TestCase):
     def _write(self, path, columns):
-        df = pd.DataFrame({c: np.ones(1, dtype=np.float64) for c in columns})
+        df = with_extraction_version(pd.DataFrame({c: np.ones(1, dtype=np.float64) for c in columns}))
         df["has_own_quality_metrics"] = True   # part of the contract, though not a feature
         df.to_parquet(path, index=False)
 

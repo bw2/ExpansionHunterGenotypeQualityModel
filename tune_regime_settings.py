@@ -111,9 +111,6 @@ def test_rows(data_dir, regime, manifest_tsvs):
     on the called size (unless the sample's table kept every hom-ref locus), so it can leave out most of the correctly
     called simulated expansions E is measured on.
     """
-    need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
-            | {"eh", "true", "dir_code", "chrom", "individual", "locus_id", "representative", "variant_locus",
-               "truth_reference_repeats", "motif_size", "num_repeats_in_reference"})
     parts = []
     for population, is_spiked in (("all_loci", False), ("variant_loci", True)):
         parquet = os.path.join(data_dir, dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[population],
@@ -121,7 +118,9 @@ def test_rows(data_dir, regime, manifest_tsvs):
         spiked = sorted(i for i in pq.read_table(parquet, columns=["individual"])["individual"].unique().to_pylist()
                         if dataset.is_spiked_sample(i))
         parts.append(pd.read_parquet(
-            parquet, columns=[c for c in pq.ParquetFile(parquet).schema.names if c in need],
+            parquet, columns=train._columns_to_read(parquet, (
+                "eh", "true", "dir_code", "chrom", "individual", "locus_id", "representative", "variant_locus",
+                "truth_reference_repeats", "motif_size", "num_repeats_in_reference")),
             filters=[("genotyping_regime", "=", regime), ("individual", "in" if is_spiked else "not in", spiked)],
         ).assign(is_spiked=is_spiked))
     df = pd.concat(parts, ignore_index=True)

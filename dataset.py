@@ -12,7 +12,7 @@ For each ``(sample, coverage)`` combo on each genotyping branch this module:
      the JSON via ``eh_json.extract_rows``, keeping only rows at those loci (``eh`` and every feature
      come from the JSON, never a TSV).
   3. Joins the truth on ``(locus_id, allele_rank)`` -- ascending-by-truth-value Short/Long pairing --
-     attaching only ``true`` / ``purity`` / the negative-control flag (always False for this source).
+     attaching only ``true`` / ``purity``.
   4. Writes one parquet per combo, then assembles + labels + filters into
      ``data/parquet/{quick,full}.parquet``.
 
@@ -581,21 +581,32 @@ def rebuild_commands_by_builder(paths, keep_hom_ref_loci=False):
                      for command, command_paths in paths_by_command.items())
 
 
+# The version of the rows and values the extraction (``extract_rows_and_join_truth``, with ``eh_json.extract_rows``)
+# gives, which ``extract_rows_and_join_truth`` records under EXTRACTION_VERSION_ATTR in the table's ``attrs`` (pandas
+# writes them into the parquet's metadata) and ``assemble_branch`` records in the branch parquets. A parquet that
+# records another version, or none, can hold other rows than one extracted now (e.g. two no-call rows at a hemizygous
+# locus, where ``eh_json._no_call_rows`` gives one), so ``parquet_contract_complaint`` refuses it. Increase it whenever
+# the extraction changes the rows or values it gives.
+EXTRACTION_VERSION_ATTR = "extraction_version"
+EXTRACTION_VERSION = 1
+
+
 def parquet_contract_complaint(path):
     """Returns why a cached parquet no longer matches the current feature contract, or None if it does.
 
-    Three things go stale without any upstream file changing, so an mtime comparison cannot see them:
+    Four things go stale without any upstream file changing, so an mtime comparison cannot see them:
 
     - a column the contract has since gained (``features.missing_feature_columns``),
     - ``has_own_quality_metrics``, which is not a feature but decides which rows
       ``label_and_filter`` keeps, so a parquet without it silently trains on alleles
-      ExpansionHunter never scores, and
+      ExpansionHunter never scores,
     - float32 feature columns, left by the pipeline that downcast every float64 column before
       writing. ``features.build_matrix`` now refuses those, because the C++ scorer feeds the model
       full doubles and training on quantized values puts tree thresholds ~1 float32 ULP away from
-      what inference sees.
+      what inference sees, and
+    - an extraction version other than ``EXTRACTION_VERSION`` recorded in its metadata, or none.
 
-    All three are rebuild-able, so reporting them here lets the normal (no ``--force``) run fix itself
+    All four are rebuild-able, so reporting them here lets the normal (no ``--force``) run fix itself
     instead of failing several steps later with an assertion that names neither the file nor the fix.
     """
     import pyarrow.parquet as pq  # local: only the parquet-facing callers need this dependency
@@ -612,6 +623,10 @@ def parquet_contract_complaint(path):
     if narrowed:
         return ("%d feature column(s) are float32 (e.g. %s); training requires float64 end to end"
                 % (len(narrowed), ", ".join(narrowed[:3])))
+    version = pd.read_parquet(path, columns=[]).attrs.get(EXTRACTION_VERSION_ATTR)
+    if version != EXTRACTION_VERSION:
+        return ("its metadata records extraction version %s, not %d (EXTRACTION_VERSION), so its rows can differ from "
+                "the ones extracted now (e.g. two no-call rows at a hemizygous locus)" % (version, EXTRACTION_VERSION))
     return None
 
 
@@ -757,15 +772,14 @@ def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_l
     of that length (``_loci_eh_skips_for_read_length``): they never get a JSON record, so counting them
     would make every sample look like a catalog mismatch.
 
-    ``is_negative_locus`` is always False (no negative-control rows). HOM/HEMI rows have
-    ``NumRepeatsShortAllele == NumRepeatsLongAllele``, so every kept locus yields exactly two allele
+    HOM/HEMI rows have ``NumRepeatsShortAllele == NumRepeatsLongAllele``, so every kept locus yields exactly two allele
     rows: ``allele_rank=0`` from the Short columns, ``allele_rank=1`` from the Long columns
     (ascending-by-truth-value pairing). Duplicate LocusId rows are collapsed via ``drop_duplicates``
     before filtering. A leading ``chr`` is stripped from every LocusId (EH's v2.1 LocusIds have none).
 
     Returns:
         A ``(truth_df, truth_locus_ids, truth_by_locus)`` tuple. ``truth_df`` holds the variant loci in the
-        ``{LocusId, allele_rank, true, purity, is_negative_locus}`` contract ``_join_truth`` expects;
+        ``{LocusId, allele_rank, true, purity}`` contract ``_join_truth`` expects;
         ``truth_locus_ids`` is the set of LocusIds passing filter (a), hom-ref loci included.
         ``truth_by_locus`` is ``{locus_id: (reference_repeats, is_hom_ref, short_purity, long_purity)}`` over
         ``truth_locus_ids`` with ``build_truth_by_locus``, else None.
@@ -817,8 +831,7 @@ def _load_truth_from_genotypes_tsv(tsv_path, high_confidence_bed_path, eh_read_l
     # as "missing_eh_or_true" downstream.
     for c in ("true", "purity"):
         out[c] = pd.to_numeric(out[c], errors="coerce")
-    out["is_negative_locus"] = False
-    out = out[["LocusId", "allele_rank", "true", "purity", "is_negative_locus"]]
+    out = out[["LocusId", "allele_rank", "true", "purity"]]
     return out, truth_locus_ids, truth_by_locus
 
 
@@ -998,7 +1011,6 @@ def _kept_rows_of_locus(locus_id, locus_rows, variant_truth_locus_ids, truth_by_
         if not is_variant_locus:
             row["true"] = reference_repeats
             row["purity"] = long_purity if row["allele_rank"] else short_purity
-            row["is_negative_locus"] = False
     return locus_rows
 
 
@@ -1020,7 +1032,8 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
 
     ``source_desc`` (e.g. ``"HG002 31x"``) names the sample in the catalog-agreement check's message.
     Raises if no JSON row falls on a variant truth locus, which would mean the two disagree on LocusIds,
-    or if too many truth loci have no JSON record (``_assert_catalog_agreement``).
+    or if too many truth loci have no JSON record (``_assert_catalog_agreement``). The table's ``attrs`` record
+    ``EXTRACTION_VERSION``, which a parquet written from it keeps.
 
     With ``keep_hom_ref_loci``, a sample of the hom-ref truth loci is kept too, every row gets the
     all-loci columns (see ``_kept_rows_of_locus``), and the table's ``attrs`` name the hash that sampled them
@@ -1106,12 +1119,13 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     _assert_catalog_agreement(json_locus_ids, truth_locus_ids, truth_df, source_desc)
     if not variant_chunks:
         # Nothing to join truth onto: every locus of this sample is hom-ref. The hom-ref rows already carry the
-        # columns the join adds ("true", "purity", "is_negative_locus"), so the table matches the other samples'.
+        # columns the join adds ("true", "purity"), so the table matches the other samples'.
         merged = pd.concat(hom_ref_chunks, ignore_index=True) if hom_ref_chunks else pd.DataFrame()
     else:
         merged = _join_truth(pd.concat(variant_chunks, ignore_index=True), truth_df)
         if hom_ref_chunks:
             merged = pd.concat([merged] + hom_ref_chunks, ignore_index=True)
+    merged.attrs[EXTRACTION_VERSION_ATTR] = EXTRACTION_VERSION
     if keep_hom_ref_loci:
         merged.attrs[HOM_REF_LOCI_SAMPLING_ATTR] = HOM_REF_LOCI_SAMPLING
     return merged
@@ -1400,8 +1414,8 @@ def row_eligibility(df):
     picks its rows from these columns before reading any feature column, so both select the same population.
 
     Args:
-        df: Rows with ``chrom`` (``_chrom_from_locus``), ``eh``, ``true``, ``motif_size``, ``is_negative_locus``
-            and, when the parquet has it, ``has_own_quality_metrics``.
+        df: Rows with ``chrom`` (``_chrom_from_locus``), ``eh``, ``true``, ``motif_size`` and, when the parquet has
+            it, ``has_own_quality_metrics``.
 
     Returns:
         ``(eh, true, motif, valid, drops, no_own_metrics)``: the numeric ``eh`` / ``true`` / ``motif_size`` Series;
@@ -1413,7 +1427,6 @@ def row_eligibility(df):
     eh = pd.to_numeric(df["eh"], errors="coerce")
     true = pd.to_numeric(df["true"], errors="coerce")
     motif = pd.to_numeric(df["motif_size"], errors="coerce")
-    negative = df["is_negative_locus"].fillna(False).astype(bool)
 
     # ExpansionHunter scores the model once per AlleleQualityMetrics entry, and emits only ONE entry
     # for a homozygous or hemizygous call. The extractor still yields one row per genotype copy (the
@@ -1431,7 +1444,6 @@ def row_eligibility(df):
     valid = pd.Series(True, index=df.index)
     drops = {}
     for name, bad in (("chrM_or_unknown_contig", df["chrom"].isna()),
-                      ("negative_control_locus", negative),
                       ("missing_eh_or_true", eh.isna() | true.isna()),
                       ("nonpositive_eh_or_true", (eh <= 0) | (true <= 0)),
                       ("missing_motif_size", motif.isna() | (motif <= 0))):
@@ -1444,7 +1456,7 @@ def row_eligibility(df):
 def label_and_filter(df, drop_truth_contradicted_by_short_reads=False, keep_hom_twin_true=False):
     """Adds ``chrom`` + the q/direction labels and drops unusable rows.
 
-    Drops chrM/unknown contigs, negative-control loci, missing/non-positive ``eh``/``true``, missing
+    Drops chrM/unknown contigs, missing/non-positive ``eh``/``true``, missing
     motif, and alleles ExpansionHunter never scores (``has_own_quality_metrics`` False -- the second
     genotype copy of a homozygous call), then derives the labels + genotyping-regime routing via
     ``features.add_labels``. Before dropping a homozygous call's ``has_own_quality_metrics=False``
@@ -1463,8 +1475,8 @@ def label_and_filter(df, drop_truth_contradicted_by_short_reads=False, keep_hom_
 
     Returns:
         A ``(kept_df, drop_counts)`` tuple. ``kept_df`` has ``chrom`` + the label columns added and
-        the ``is_negative_locus`` column dropped. ``locus_id`` stays, so the assembled branch tables can be
-        joined per locus.
+        the ``is_negative_locus`` column (always False) of a parquet that records no ``EXTRACTION_VERSION`` dropped.
+        ``locus_id`` stays, so the assembled branch tables can be joined per locus.
     """
     df = df.copy()
     df["chrom"] = _chrom_from_locus(df["locus_id"])
@@ -1487,7 +1499,7 @@ def label_and_filter(df, drop_truth_contradicted_by_short_reads=False, keep_hom_
 
     df = df[keep].reset_index(drop=True)
     features.add_labels(df)
-    df = df.drop(columns=[c for c in ("is_negative_locus",) if c in df.columns])
+    df = df.drop(columns="is_negative_locus", errors="ignore")
     return df, drops
 
 
@@ -1501,14 +1513,14 @@ def _assert_parts_share_feature_contract(parts):
 
     Uses the same ``parquet_contract_complaint`` as ``_parquet_reusable`` and the eval path, so all
     three agree on what "off-contract" means: a missing feature column, a missing
-    ``has_own_quality_metrics``, or float32 feature storage. The rebuild command is chosen per path,
-    since ``dataset.py`` and ``heldout.py`` each write only their own tree.
+    ``has_own_quality_metrics``, float32 feature storage, or another ``EXTRACTION_VERSION``. The rebuild command is
+    chosen per path, since ``dataset.py`` and ``heldout.py`` each write only their own tree.
     """
     stale = {p: c for p, c in ((p, parquet_contract_complaint(p)) for p in parts) if c}
     if stale:
         raise RuntimeError(
             "%d per-combo parquet(s) no longer match the current feature contract and would "
-            "contribute all-NaN or quantized columns if concatenated: %s."
+            "contribute all-NaN, quantized or differently extracted rows if concatenated: %s."
             % (len(stale), "; ".join("%s %s -- rebuild with: %s" % (p, c, rebuild_command_for(p))
                                      for p, c in sorted(stale.items()))))
 
@@ -1779,6 +1791,8 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
     df = pd.concat(kept_parts, ignore_index=True)
     del kept_parts
     df.attrs[SOURCE_PARQUETS_ATTR] = _source_parquets_fingerprint(parts)  # read by assert_parquets_up_to_date
+    # Every part records the current extraction version (checked above); parquet_contract_complaint reads this record.
+    df.attrs[EXTRACTION_VERSION_ATTR] = EXTRACTION_VERSION
     if training_population == "all_loci":
         # Every part holds the current hash's sample (checked above); assert_parquets_up_to_date reads this record.
         df.attrs[HOM_REF_LOCI_SAMPLING_ATTR] = HOM_REF_LOCI_SAMPLING
@@ -1957,18 +1971,17 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
       parquets there now (``SOURCE_PARQUETS_ATTR``, recorded by ``assemble_branch``): one was removed or added, or a
       link was pointed at another file, since it was assembled, which leaves no file newer than it when the new
       target is older.
-    - **Contract drift**: a parquet missing a feature column the contract has since gained, or holding
-      float32 feature columns from the old downcasting pipeline (``parquet_contract_complaint``).
+    - **Contract drift**: a parquet missing a feature column the contract has since gained, holding
+      float32 feature columns from the old downcasting pipeline, or recording another ``EXTRACTION_VERSION``
+      (``parquet_contract_complaint``).
     - **Another hom-ref sample**: an all-loci branch parquet whose metadata does not record the current hom-ref
       sampling hash (``HOM_REF_LOCI_SAMPLING``, recorded by ``assemble_branch``), so it holds other hom-ref loci
       than the assembly would take from the per-source parquets now (``lacks_current_all_loci_sample``).
 
-    What it does NOT catch is a changed FORMULA for a column that already exists: editing
-    ``eh_json.py``'s ``flanking_frac`` expression touches no upstream file's mtime and no column name,
-    so a parquet built by the old code still passes. After changing how an existing feature is computed,
-    rebuild the per-source parquets yourself with ``dataset.py --build-only --force`` (with
-    ``--keep-hom-ref-loci`` if they keep the hom-ref loci, or the rebuild drops them), then mark and
-    assemble them with the later commands of ``_build_mark_and_assemble_commands``.
+    A changed FORMULA for a column that already exists (e.g. editing ``eh_json.py``'s ``flanking_frac``
+    expression) touches no upstream file's mtime and no column name, so a parquet built by the old code passes
+    unless ``EXTRACTION_VERSION`` is increased with the change. Then ``parquet_contract_complaint`` refuses it, and
+    the commands of ``_build_mark_and_assemble_commands`` rebuild, mark and assemble the per-source parquets.
 
     Raises ``SystemExit`` with an actionable message rather than silently training on stale data.
     """

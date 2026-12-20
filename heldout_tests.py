@@ -28,7 +28,7 @@ def _raw_feature_row(**overrides):
     """One row with every raw column ``features.build_matrix`` needs (full branch), plus the
     join/labeling columns ``dataset.label_and_filter`` needs; override any field by keyword."""
     row = {c: 1.0 for c in features.FULL_FEATURES if c not in ("ci_asymmetry", "ci_over_eh")}
-    row.update({"ci_start": 1.0, "ci_end": 3.0, "locus_id": "1-1-2-AAA", "is_negative_locus": False,
+    row.update({"ci_start": 1.0, "ci_end": 3.0, "locus_id": "1-1-2-AAA",
                "allele_rank": 0, "genotyping_branch": "full", "spanning_at_called": 5,
                # Not a feature, but part of the extractor's contract: run_eval refuses a parquet
                # without it, since label_and_filter could not then drop unscoreable hom copies.
@@ -209,7 +209,7 @@ class BuildSampleTest(unittest.TestCase):
         fake_rows = [{"locus_id": "1-1-2-A", "allele_rank": 0, "eh": 10.0,
                      "genotyping_branch": "quick", "sample_id": "HG00438"}]
         fake_tsv_df = pd.DataFrame({"LocusId": ["1-1-2-A"], "allele_rank": [0], "true": [9.0],
-                                   "purity": [1.0], "is_negative_locus": [False]})
+                                   "purity": [1.0]})
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(dataset, "_list_json_inputs", return_value=["gs://x/json/a.json.gz"]), \
                  mock.patch.object(dataset, "_download",
@@ -243,6 +243,8 @@ class AssertParquetsCarryContractTest(unittest.TestCase):
             df = df.drop(columns=["coverage"])
         elif damage == "float32":
             df["coverage"] = df["coverage"].astype(np.float32)
+        elif damage == "no_extraction_version":
+            df.attrs = {}
         else:
             df = df.drop(columns=["has_own_quality_metrics"])
         df.to_parquet(stale, index=False)
@@ -266,6 +268,15 @@ class AssertParquetsCarryContractTest(unittest.TestCase):
                 _, stale = self._pair(d, damage)
                 with self.assertRaises(RuntimeError, msg=damage):
                     heldout.assert_parquets_carry_contract([stale])
+
+    def test_a_parquet_that_records_no_extraction_version_is_caught_though_its_columns_are_current(self):
+        # Its rows can differ from the ones extracted now, e.g. two no-call rows at a hemizygous locus, which the
+        # accuracy-by-size report would count as two No Calls.
+        with tempfile.TemporaryDirectory() as d:
+            fresh, stale = self._pair(d, "no_extraction_version")
+            heldout.assert_parquets_carry_contract([fresh])  # must not raise
+            with self.assertRaisesRegex(RuntimeError, "OLD.parquet its metadata records extraction version None"):
+                heldout.assert_parquets_carry_contract([stale])
 
     def test_error_names_the_command_that_can_actually_rebuild_the_path(self):
         with tempfile.TemporaryDirectory() as d:
@@ -315,7 +326,7 @@ class RunEvalTest(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as d:
             parquet_path = os.path.join(d, "S.parquet")
-            pd.DataFrame(rows).to_parquet(parquet_path)
+            dataset_tests.with_extraction_version(pd.DataFrame(rows)).to_parquet(parquet_path)
             out_json = os.path.join(d, "eval.json")
             # A model declaring the current contract. (run_eval builds each matrix from the MODEL's
             # declared feature_names, so a model exported under an older contract is applied too; see
@@ -392,7 +403,7 @@ class DiploidPairingTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             parquet_path = os.path.join(d, "S.parquet")
-            pd.DataFrame(rows).to_parquet(parquet_path)
+            dataset_tests.with_extraction_version(pd.DataFrame(rows)).to_parquet(parquet_path)
             with mock.patch.object(M, "load", return_value=fake_model), \
                  mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
                  mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
@@ -627,8 +638,8 @@ class LoadSampledForEvalTest(unittest.TestCase):
                 rows += [_raw_feature_row(locus_id=locus, eh=10.0, true=10.0, motif_size=3, allele_rank=0),
                          _raw_feature_row(locus_id=locus, eh=10.0, true=30.0, motif_size=3, allele_rank=1,
                                           has_own_quality_metrics=False)]
-            elif i % 7 == 0:   # ineligible: a negative-control locus, an unknown contig, no truth
-                rows += [_raw_feature_row(locus_id=locus, eh=10.0, true=12.0, motif_size=3, is_negative_locus=True),
+            elif i % 7 == 0:   # ineligible: a nonpositive call, an unknown contig, no truth
+                rows += [_raw_feature_row(locus_id=locus, eh=0.0, true=12.0, motif_size=3),
                          _raw_feature_row(locus_id="chrUn" + locus[1:], eh=10.0, true=12.0, motif_size=3),
                          _raw_feature_row(locus_id=locus, eh=10.0, true=np.nan, motif_size=3, allele_rank=1)]
             else:
@@ -639,8 +650,36 @@ class LoadSampledForEvalTest(unittest.TestCase):
             needed = set(pd.DataFrame(rows).columns)
             capped = heldout._load_sampled_for_eval(path, needed, 12)
             whole, _ = dataset.label_and_filter(pd.read_parquet(path, columns=sorted(needed & set(rows[0]))))
-        expected = whole.sample(12, random_state=20260616).reset_index(drop=True)
+        self.assertEqual(len(capped), 12)
+        expected = whole[whole["locus_id"].isin(capped["locus_id"])].reset_index(drop=True)
         pd.testing.assert_frame_equal(capped[expected.columns], expected)
+
+    def test_capped_sampling_keeps_a_locus_whole_so_a_reversed_correction_pairs_with_the_truth_by_size(self):
+        # 30 heterozygous quick loci called 5/6 on truth 6/7 and corrected to 7/6 (the LCF is read from depth): by
+        # size the corrected genotype is the truth, so its diploid gated error is 0, though each row's own error is 1.
+        rows = []
+        for i in range(30):
+            locus = "1-%d-%d-AAA" % (10 * i, 10 * i + 5)
+            rows += [_raw_feature_row(locus_id=locus, eh=5.0, true=6.0, motif_size=3, depth=5 / 7,
+                                      genotyping_branch="quick"),
+                     _raw_feature_row(locus_id=locus, eh=6.0, true=7.0, motif_size=3, depth=1.0, allele_rank=1,
+                                      genotyping_branch="quick")]
+        fake_model = {"feature_names": {b: features.feature_names(b)
+                                        for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
+                      "genotyping_regimes": {r: r for r in features.GENOTYPING_REGIMES}}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "S.parquet")
+            dataset_tests.with_extraction_version(pd.DataFrame(rows)).to_parquet(path)
+            capped = heldout._load_sampled_for_eval(path, set(rows[0]), 25)
+            with mock.patch.object(M, "load", return_value=fake_model), \
+                 mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
+                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
+                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda regime, X: (
+                     X["depth"].to_numpy(), np.tile([0.1, 0.45, 0.45], (len(X), 1)))):
+                quick = heldout.run_eval([path], "fake_model.json.gz", os.path.join(d, "eval.json"),
+                                         max_alleles=25)["genotyping_regimes"][features.GENOTYPING_REGIME_QUICK]
+        self.assertEqual(capped.groupby("locus_id").size().tolist(), [2] * 12)  # 12 whole loci fit in 25 rows
+        self.assertEqual((quick["n"], quick["mae_gated"], quick["diploid_mae_gated"]), (24, 1.0, 0.0))
 
     def test_per_regime_cap_does_not_starve_full_nonspanning_behind_quick(self):
         rows = []

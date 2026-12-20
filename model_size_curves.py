@@ -33,7 +33,6 @@ import os
 import time
 
 import numpy as np
-import pyarrow.parquet as pq
 
 import dataset
 import features
@@ -60,11 +59,9 @@ def load_regime(data_dir, regime):
     branch = features.GENOTYPING_REGIME_BRANCH[regime]
     dataset.assert_parquets_up_to_date(data_dir, branches=(branch,))
     path = os.path.join(data_dir, "parquet", "%s.parquet" % branch)
-    need = (set(features.FULL_FEATURES) | set(features.ENGINEERED_RAW_INPUTS)
-            | {"t", "dir_code", "chrom", "genotyping_regime", "true", "eh", "motif_size", "individual",
-               "representative"})
-    cols = [c for c in pq.ParquetFile(path).schema.names if c in need]
-    return pq.read_table(path, columns=cols, filters=[("genotyping_regime", "=", regime)]).to_pandas().reset_index(drop=True)
+    return train._regime_rows(path, train._columns_to_read(path, ("t", "dir_code", "chrom", "genotyping_regime", "true",
+                                                                  "eh", "motif_size", "individual", "representative")),
+                              regime)
 
 
 def split(df):

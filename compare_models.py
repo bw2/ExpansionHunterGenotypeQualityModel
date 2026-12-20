@@ -163,14 +163,11 @@ def paired_gated_mae_by_motif_size_category(prev, new, samples):
 
     Returns:
         One dict per regime and category that both results report: ``regime``, ``category``, ``prev`` and ``new``
-        (that category's run_eval metrics), and ``_paired_statistics``' keys. None when either result was scored
-        before run_eval reported the categories.
+        (that category's run_eval metrics), and ``_paired_statistics``' keys.
     """
     rows = []
     for rk in features.GENOTYPING_REGIMES:
         p_regime, n_regime = prev["genotyping_regimes"][rk], new["genotyping_regimes"][rk]
-        if "by_motif_size_category" not in p_regime or "by_motif_size_category" not in n_regime:
-            return None
         for category in features.MOTIF_SIZE_CATEGORY_LABELS:
             p = p_regime["by_motif_size_category"].get(category)
             if not p:
@@ -212,7 +209,6 @@ def _paired_metric_statistics(prev_vals, new_vals, higher_is_better):
         "deltas": deltas,
         "interval": (float(low), float(high)),
         "winner": winner,
-        "higher_is_better": higher_is_better,
     }
 
 
@@ -283,7 +279,12 @@ def default_ship_gate_paths():
 
 
 def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minicram_results_dir):
-    """Scores both models on the 30 confirmed pathogenic expansion minicram cases and checks ship-gate limits."""
+    """Scores both models on the 30 confirmed pathogenic expansion minicram cases and checks ship-gate limits.
+
+    Every case of every ``SHIP_GATE_RUNS`` run must be scored, or the run's limits would be judged on the cases left
+    (or on none): a run without cases in the findings, or with a case whose JSON under ``minicram_results_dir`` is
+    missing or lacks its locus, fails its "cases scored" check, and the cases not scored are printed.
+    """
     if not findings_tsv or not minicram_results_dir:
         return None
     if not os.path.exists(findings_tsv) or not os.path.isdir(minicram_results_dir):
@@ -298,6 +299,7 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
         sub = findings[findings["run"] == run_name]
         extracted = []
         meta = []
+        unscored = []
         for rec in sub.to_dict("records"):
             sample_id = rec["sample_id"]
             locus_id = rec["locus_id"]
@@ -308,9 +310,18 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
             locus_rows = [r for r in json_cache[cache_key]
                           if r["locus_id"] == locus_id and r.get("has_own_quality_metrics", True)]
             if not locus_rows:
+                unscored.append("%s %s" % (sample_id, locus_id))
                 continue
             extracted.append(max(locus_rows, key=lambda r: r["eh"]))
             meta.append(rec)
+        checks.append({
+            "label": "ship gate %s: cases scored (of %d in the findings)" % (run_label, len(sub)),
+            "prev": len(extracted), "new": len(extracted), "limit_str": "all",
+            "passed": bool(extracted) and not unscored,
+        })
+        if unscored:
+            print("  ship gate %s: %d case(s) not scored, their JSON under %s missing or without the locus: %s"
+                  % (run_label, len(unscored), os.path.join(minicram_results_dir, run_name), ", ".join(unscored)))
         if not extracted:
             continue
         df = pd.DataFrame(extracted)
@@ -351,8 +362,6 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
             "prev": prev_cert_doubted, "new": new_cert_doubted, "limit_str": "info",
             "passed": True,
         })
-    if not checks:
-        return None
     failures = [c["label"] for c in checks if not c["passed"]]
     return {"checks": checks, "failures": failures, "passed": not failures}
 
@@ -555,10 +564,7 @@ def print_paired_comparison(rows, samples):
 
 
 def print_motif_size_category_comparison(rows):
-    """Prints ``paired_gated_mae_by_motif_size_category`` rows (None: a result predates the categories)."""
-    if rows is None:
-        print("\n  by motif size category: skipped (a result was scored before run_eval reported the categories)")
-        return
+    """Prints ``paired_gated_mae_by_motif_size_category`` rows."""
     print("\n  gated MAE by motif size category (bp), mean over samples; context, not counted in the verdict")
     print("     %-17s %-6s %9s %9s %9s %8s %-28s %s" % ("regime", "motif", "alleles", "prev", "new", "change",
                                                        "paired delta [95% interval]", "winner"))

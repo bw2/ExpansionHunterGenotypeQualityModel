@@ -5,6 +5,7 @@ import unittest
 
 import numpy as np
 
+from compare_eh_to_truth import catalog_row_numbers
 from splice_older_run_homopolymer_fast_path_comparisons import (
     read_catalog_homopolymer_mask, splice_comparison_arrays)
 
@@ -69,6 +70,14 @@ class ReadCatalogHomopolymerMaskTests(unittest.TestCase):
             with gzip.open(path, "wt") as f:
                 f.write("chr1\t100\t110\tA\t.\nchr1\t200\t212\tCAG\t.\nchr2\t5\t15\tT\t.\n")
             np.testing.assert_array_equal(read_catalog_homopolymer_mask(path), np.array([True, False, True]))
+
+    def test_numbers_every_line_as_compare_eh_to_truth_does(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "catalog.bed")
+            with open(path, "wt") as f:
+                f.write("#chrom\tstart\tend\tmotif\nchr1\t100\t110\tA\t.\n")
+            np.testing.assert_array_equal(read_catalog_homopolymer_mask(path), np.array([False, True]))
+            self.assertEqual(catalog_row_numbers(path)["1-100-110-A"], 1)
 
 
 if __name__ == "__main__":

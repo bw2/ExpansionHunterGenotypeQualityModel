@@ -45,9 +45,10 @@ SAMPLE_TABLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sh
 
 
 def read_catalog_homopolymer_mask(catalog_bed_path):
-    """Return a boolean array, one entry per catalog row in file order: is the row's motif a single base?
+    """Return a boolean array, one entry per catalog line in file order: is the line's motif a single base?
 
-    compare_eh_to_truth.py aligns its arrays to the catalog's rows in file order, so this lines up with them.
+    compare_eh_to_truth.py aligns its arrays to the catalog's lines in file order (catalog_row_numbers), so this lines
+    up with them.
 
     Args:
         catalog_bed_path (str): local path of the catalog BED (gzipped or not), motif in column 4
@@ -56,13 +57,8 @@ def read_catalog_homopolymer_mask(catalog_bed_path):
         numpy.ndarray: dtype bool
     """
     opener = gzip.open if catalog_bed_path.endswith(".gz") else open
-    motif_lengths = []
     with opener(catalog_bed_path, "rt") as f:
-        for line in f:
-            if line.startswith("#") or line.startswith("track") or not line.strip():
-                continue
-            motif_lengths.append(len(line.split("\t", 4)[3]))
-    return np.array(motif_lengths) == 1
+        return np.array([len(line.split("\t", 4)[3]) for line in f]) == 1
 
 
 def splice_comparison_arrays(older_arrays, newer_arrays, is_homopolymer):

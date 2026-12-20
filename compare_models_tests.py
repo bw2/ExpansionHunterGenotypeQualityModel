@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 
 import compare_models
 import heldout
@@ -74,8 +75,6 @@ class PairedGatedMaeComparisonTest(unittest.TestCase):
         # A one-sided verdict says how many of the judged strata it rests on.
         self.assertEqual(compare_models.verdict_of(rows[:1] + rows[2:])[0],
                          "NEW is better in 1 of 2 judged strata, worse in none")
-        # No categories in these results (scored before run_eval reported them): no category rows.
-        self.assertIsNone(compare_models.paired_gated_mae_by_motif_size_category(prev, new, samples))
         few_prev, few = self._result({r: (lambda i: 1.0) for r in ("quick", "full_spanning", "full_nonspanning")}, 5)
         few_new, _ = self._result({r: (lambda i: 0.5) for r in ("quick", "full_spanning", "full_nonspanning")}, 5)
         self.assertEqual({r["winner"] for r in compare_models.paired_gated_mae_comparison(few_prev, few_new, few)},
@@ -207,6 +206,37 @@ class DefaultShipGatePathsTest(unittest.TestCase):
                 with mock.patch.object(compare_models, "HERE", here), \
                         mock.patch.object(compare_models.dataset, "EXPANSIONHUNTER_BW2_REPO", repo):
                     self.assertEqual(compare_models.default_ship_gate_paths(), expected)
+
+
+class ClinicalShipGateTest(unittest.TestCase):
+    def test_a_run_with_a_case_left_unscored_or_without_cases_fails_the_gate(self):
+        runs = [run for run, _, _, _ in compare_models.SHIP_GATE_RUNS]
+        with tempfile.TemporaryDirectory() as d:
+            findings = os.path.join(d, "findings.tsv")
+            jsons = {run: os.path.join(d, run, "P1", "P1.json.gz") for run in runs}
+            for path in jsons.values():
+                os.makedirs(os.path.dirname(path))
+                open(path, "w").close()
+
+            def evaluate(findings_runs):
+                # One case per run, called at a pathogenic size (not an under-call) and not doubted by either model.
+                pd.DataFrame([{"run": run, "sample_id": "P1", "locus_id": "DMPK", "finding": "expected expanded",
+                               "long_call": 100, "pathogenic_min": 50, "validated_size": np.nan}
+                              for run in findings_runs]).to_csv(findings, sep="\t", index=False)
+                with mock.patch.object(compare_models.eh_json, "extract_rows", return_value=[
+                            {"locus_id": "DMPK", "eh": 100, "has_own_quality_metrics": True}]), \
+                        mock.patch.object(compare_models.M, "predict_proba_of_compiled",
+                                          side_effect=lambda df, compiled: np.tile([0.9, 0.05, 0.05], (len(df), 1))), \
+                        mock.patch("builtins.print") as printed:
+                    return compare_models.evaluate_clinical_ship_gate(None, None, findings, d), str(printed.call_args_list)
+
+            self.assertTrue(evaluate(runs)[0]["passed"])
+            os.remove(jsons["seeking_on_minicram"])
+            gate, printed = evaluate(runs)
+            self.assertEqual(gate["failures"], ["ship gate seeking: cases scored (of 1 in the findings)"])
+            self.assertIn("1 case(s) not scored, their JSON under %s missing or without the locus: P1 DMPK"
+                          % os.path.join(d, "seeking_on_minicram"), printed)
+            self.assertEqual(evaluate(runs[1:])[0]["failures"], ["ship gate seeking: cases scored (of 0 in the findings)"])
 
 
 class AllLociVerdictChecksTest(unittest.TestCase):

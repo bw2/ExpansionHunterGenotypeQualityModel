@@ -368,11 +368,12 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
     """Reads and labels one sample parquet for evaluation, sampling per genotyping regime BEFORE reading features.
 
     When ``cap`` is set, each genotyping regime (``quick``, ``full_spanning``, ``full_nonspanning``) is capped
-    independently at ``cap`` eligible rows (so ``quick`` does not starve ``full_nonspanning``). Reads only the
-    narrow eligibility + regime columns first to select the exact seeded per-regime rows, gathers any
-    homozygous rank-1 twins so ``dataset.label_and_filter`` folds their truth and records ``hom_twin_true``,
-    then materializes only those rows from the feature batches. When no regime has more than ``cap`` eligible
-    rows, the whole parquet is read.
+    independently at ``cap`` eligible rows (so ``quick`` does not starve ``full_nonspanning``), taken as whole loci:
+    the alleles a locus has in one regime are scored together, so its corrected genotype pairs with its truth by
+    size (``_truth_paired_by_size``) as when the whole parquet is read. Reads only the narrow eligibility + regime
+    columns first to select the exact seeded per-regime rows, gathers any homozygous rank-1 twins so
+    ``dataset.label_and_filter`` folds their truth and records ``hom_twin_true``, then materializes only those rows
+    from the feature batches. When no regime has more than ``cap`` eligible rows, the whole parquet is read.
     """
     pf = pq.ParquetFile(parquet_path)
     schema_cols = pf.schema_arrow.names
@@ -380,8 +381,7 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
     read_cols = [c for c in schema_cols if c in needed_cols]
 
     if cap and pf.metadata.num_rows > cap:
-        elig_candidates = ("variant_locus", "locus_id", "eh", "true", "motif_size",
-                           "is_negative_locus", "has_own_quality_metrics",
+        elig_candidates = ("variant_locus", "locus_id", "eh", "true", "motif_size", "has_own_quality_metrics",
                            "genotyping_branch", "spanning_at_called")
         elig_cols = [c for c in elig_candidates if c in schema_set]
         elig_chunks = []
@@ -425,9 +425,11 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
                 continue
             if r_idx.size > cap:
                 any_capped = True
-                sampled_local = pd.Series(np.arange(r_idx.size)).sample(
-                    cap, random_state=20260616).to_numpy()
-                sel = r_idx[sampled_local]
+                # Whole loci in a seeded random order, as many as fit within the cap.
+                locus_codes = pd.factorize(elig_loci[r_idx])[0]
+                locus_order = np.random.default_rng(20260616).permutation(locus_codes.max() + 1)
+                n_loci = int(np.searchsorted(np.cumsum(np.bincount(locus_codes)[locus_order]), cap, side="right"))
+                sel = r_idx[np.isin(locus_codes, locus_order[:n_loci])]
             else:
                 sel = r_idx
             chosen_parts.append(elig_positions[sel])
@@ -703,7 +705,7 @@ def all_loci_full_spanning_multi(paths, compiled_models, drop_modes=(False,)):
     per_sample = {(key, d): {} for key in compiled_models for d in drop_modes}
     for sample, df in _all_loci_representative_frames(
             paths, fs_specs, features.BRANCH_FULL,
-            {"motif_size", "is_negative_locus", "variant_locus", "genotyping_branch", "spanning_at_called"}):
+            {"motif_size", "variant_locus", "genotyping_branch", "spanning_at_called"}):
         df, _ = dataset.label_and_filter(df)
         df = df[df["genotyping_regime"] == features.GENOTYPING_REGIME_FULL_SPANNING].reset_index(drop=True)
         if not len(df):
@@ -751,7 +753,7 @@ def eval_models_single_pass(paths, model_specs, max_alleles, drop_modes=(False,)
         dataset.assert_parquets_were_checked_against_short_reads(paths)
     assert_parquets_carry_contract(paths)
     needed = (set(features.ENGINEERED_RAW_INPUTS)
-              | {"variant_locus", "locus_id", "eh", "true", "motif_size", "is_negative_locus",
+              | {"variant_locus", "locus_id", "eh", "true", "motif_size",
                  "genotyping_branch", "spanning_at_called", "has_own_quality_metrics",
                  dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN})
     for _, mpath, cm in model_specs:
