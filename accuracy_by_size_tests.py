@@ -255,37 +255,36 @@ class AccumulateAllBinCountsTest(unittest.TestCase):
 
 
 class PlotAccuracyBySizeTest(unittest.TestCase):
-    def test_the_title_counts_one_repeat_misses_as_same_not_as_exactly_right(self):
-        # Reference 10, truth 7/10 called 6/10: the 6 misses by one repeat and the 10 is a reference call at the
-        # reference-sized truth allele, yet classify calls both alleles "Same".
-        true, calls = np.array([7.0, 10.0]), np.array([6.0, 10.0])
-        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 10),
+    @staticmethod
+    def classify_and_plot(true, calls, reference):
+        """Classifies the two alleles of one pure 3 bp locus whose reference is ``reference`` repeats and plots them.
+
+        Returns:
+            ``(the alleles' categories, the plotted raw, unfiltered bin counts, the figure's title)``.
+        """
+        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - reference),
                             "locus": ["L", "L"], "pok": [np.nan, np.nan],
-                            "category": A.classify(calls - true, calls, true - 10, calls - 10, calls == 10,
-                                                   np.array([False, False]))})
+                            "category": A.classify(calls - true, calls, true - reference, calls - reference,
+                                                   calls == reference, np.array([False, False]))})
         data = dict(_accumulate(cat)[(False, "raw", "off", "all")], total_loci=1)
-        self.assertEqual(data["same"], 2)
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(matplotlib.figure.Figure, "suptitle", autospec=True) as suptitle:
             A.plot_accuracy_by_size(data, os.path.join(d, "p.png"), "EH", "HG002", "non-homopolymer")
-        title = suptitle.call_args[0][1]
+        return list(cat["category"]), data, suptitle.call_args[0][1]
+
+    def test_the_title_counts_one_repeat_misses_as_same_not_as_exactly_right(self):
+        # Reference 10, truth 7/10 called 6/10: the 6 misses by one repeat and the 10 is a reference call at the
+        # reference-sized truth allele, yet classify calls both alleles "Same".
+        _, data, title = self.classify_and_plot(np.array([7.0, 10.0]), np.array([6.0, 10.0]), 10)
+        self.assertEqual(data["same"], 2)
         self.assertNotIn("exactly right", title)
         self.assertIn("got 2 out of 2 alleles (100.0%) \"Same\": within 1 repeat", title)
         self.assertIn("neither a reference call at a non-reference truth nor in the wrong direction", title)
 
     def test_the_title_says_a_reference_call_one_repeat_off_is_not_same(self):
         # Reference 9, truth 10/10, called 9/10: the reference call one repeat off is Called Het Ref, not Same.
-        true, calls = np.array([10.0, 10.0]), np.array([9.0, 10.0])
-        cat = pd.DataFrame({"motif": [3, 3], "purity": [1.0, 1.0], "xbin": A.xbin(true - 9),
-                            "locus": ["L", "L"], "pok": [np.nan, np.nan],
-                            "category": A.classify(calls - true, calls, true - 9, calls - 9, calls == 9,
-                                                   np.array([False, False]))})
-        self.assertEqual(list(cat["category"]), ["Called Het Ref", "Same"])
-        data = dict(_accumulate(cat)[(False, "raw", "off", "all")], total_loci=1)
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(matplotlib.figure.Figure, "suptitle", autospec=True) as suptitle:
-            A.plot_accuracy_by_size(data, os.path.join(d, "p.png"), "EH", "HG002", "non-homopolymer")
-        title = suptitle.call_args[0][1]
+        categories, _, title = self.classify_and_plot(np.array([10.0, 10.0]), np.array([9.0, 10.0]), 9)
+        self.assertEqual(categories, ["Called Het Ref", "Same"])
         self.assertIn("got 1 out of 2 alleles (50.0%) \"Same\"", title)
         self.assertIn("neither a reference call at a non-reference truth nor in the wrong direction", title)
 

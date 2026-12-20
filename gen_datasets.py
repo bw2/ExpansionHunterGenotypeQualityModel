@@ -30,14 +30,9 @@ TOOL = "EHv5-bw2-optimized"
 EVAL_CAP_DEFAULT = 30_000        # apply-based eval (violins / MAE); applies to each genotyping regime separately
 CORRECTED_CAP_DEFAULT = 400_000  # stacked accuracy-by-size: whole-locus cohort for raw AND corrected panels
 DEFAULT_DATA_DIR = os.path.join(HERE, "data")  # training data dir (dataset.py / report.py --data-dir)
-# Held-out evaluation dir holding real_43/ (heldout.py --data-dir). Several of these exist side by side,
-# one per EH build / truth version, so the one that matches the model being scored has to be named
-# rather than assumed: scoring a model against a different extraction than it was trained for silently
-# measures rows that extraction changed.
-DEFAULT_HELDOUT_EVAL_DATA_DIR = os.path.join(HERE, "data_eval_43")
 
 
-def _heldout_parquets(heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
+def _heldout_parquets(heldout_eval_data_dir=heldout.DEFAULT_HELDOUT_DATA_DIR):
     """Returns the per-sample parquets for the held-out HPRC samples still in ``heldout.SAMPLES``.
 
     Filters the ``<heldout_eval_data_dir>/real_43/`` glob down to ``heldout.SAMPLES`` so samples promoted
@@ -51,7 +46,7 @@ def _heldout_parquets(heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
 
 
 # key -> {label, coverage_label, list of per-allele parquets}.
-def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
+def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=heldout.DEFAULT_HELDOUT_DATA_DIR):
     """Returns the dataset specs.
 
     Args:
@@ -124,7 +119,7 @@ def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model):
 
 def generate(dataset_key, model_path, out_dir, eval_cap=EVAL_CAP_DEFAULT,
              corrected_cap=CORRECTED_CAP_DEFAULT, skip_eval=False, data_dir=DEFAULT_DATA_DIR,
-             heldout_eval_data_dir=DEFAULT_HELDOUT_EVAL_DATA_DIR):
+             heldout_eval_data_dir=heldout.DEFAULT_HELDOUT_DATA_DIR):
     """Writes one dataset's eval + stacked artifacts into ``out_dir`` (no download; no fitting).
 
     Applies the exported ``model_path`` to that dataset's local per-allele parquets. Returns the number
@@ -180,7 +175,7 @@ def main():
                         help="only (re)generate the stacked-bar JSON")
     parser.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
                         help="training data dir holding real_quick/ (for the HG002 genome dataset)")
-    parser.add_argument("--heldout-eval-data-dir", default=DEFAULT_HELDOUT_EVAL_DATA_DIR,
+    parser.add_argument("--heldout-eval-data-dir", default=heldout.DEFAULT_HELDOUT_DATA_DIR,
                         help="held-out evaluation data dir holding real_43/ (for the held-out HPRC "
                              "dataset); pass the one built from the same ExpansionHunter extraction and "
                              "truth version as --model")

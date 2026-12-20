@@ -1181,6 +1181,20 @@ class AssembleBranchTest(unittest.TestCase):
             dataset.assemble_branch(d, "quick", "src")
             self.assertEqual(len(pd.read_parquet(os.path.join(d, "parquet", "quick.parquet"))), 2)
 
+    def test_the_all_loci_population_records_the_hom_ref_sampling_hash_of_its_parts(self):
+        # pandas keeps attrs through a concat only when every part has the same ones, so parts with other records
+        # in their attrs would lose it.
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src"))
+            for name in ("a", "b"):
+                self._all_loci_part(os.path.join(d, "src", "%s.parquet" % name))
+            part = pd.read_parquet(os.path.join(d, "src", "b.parquet"))
+            part.attrs["another_record"] = "x"
+            part.to_parquet(os.path.join(d, "src", "b.parquet"))
+            dataset.assemble_branch(d, "quick", "src", training_population="all_loci")
+            self.assertEqual(pd.read_parquet(os.path.join(d, "parquet_all_loci", "quick.parquet")).attrs.get(
+                dataset.HOM_REF_LOCI_SAMPLING_ATTR), dataset.HOM_REF_LOCI_SAMPLING)
+
     def test_all_loci_cap_bounds_the_representative_rows_and_tops_up_only_from_the_pool(self):
         df = pd.DataFrame({"genotyping_regime": ["quick"] * 6, "motif_size": [3.0] * 6,
                            "eh": [10.0, 10.0, 10.0, 10.0, 40.0, 40.0],
@@ -1305,6 +1319,24 @@ class AssembleBranchTest(unittest.TestCase):
             os.remove(spiked)
             with self.assertRaisesRegex(RuntimeError, "dataset.py --keep-truth-labels-contradicted-by-short-reads"):
                 dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR)
+
+    def test_a_handoff_fixed_folder_is_offered_its_builders_option_to_keep_every_label(self):
+        # A dataset.py run would replace the folder's parquets with plain e90307c tables.
+        with tempfile.TemporaryDirectory() as d:
+            part = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_10x.parquet")
+            os.makedirs(os.path.dirname(part))
+            self._part_with_one_contradicted_locus(part, with_the_column=False)
+            open(part + dataset.HOMOPOLYMER_HANDOFF_FIX_SUMMARY_SUFFIX, "w").close()
+            option = ("build_per_source_parquets_with_homopolymer_handoff_fix.py "
+                      "--keep-truth-labels-contradicted-by-short-reads")
+            for marking_rule in (None, "an-earlier-rule"):
+                if marking_rule:
+                    check_truth_genotypes_against_short_reads.write_truth_contradicted_column(
+                        part, {"1-1-2-A"}, {"measurements": "a.tsv.gz", "judging_rule": marking_rule})
+                with self.assertRaises(RuntimeError, msg=marking_rule) as raised:
+                    dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR)
+                self.assertIn(option, str(raised.exception))
+                self.assertNotIn("dataset.py --keep-truth-labels", str(raised.exception))
 
 
 class RebuildCommandForTest(unittest.TestCase):
@@ -1577,6 +1609,26 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
             for b in ("quick", "full"):
                 os.utime(os.path.join(d, "parquet", "%s.parquet" % b), (newer, newer))
             dataset.assert_parquets_up_to_date(d)  # must not raise
+
+    def test_an_all_loci_table_without_the_current_hom_ref_sample_exits_even_when_fresh_and_on_contract(self):
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(dataset, "PROMOTED_HELDOUT_SAMPLES", ()):
+            json_p, tsv_p = self._setup(d)
+            os.makedirs(os.path.join(d, "parquet_all_loci"))
+            newer = max(os.path.getmtime(json_p), os.path.getmtime(tsv_p)) + 100
+            for sampling in (None, "crc32", dataset.HOM_REF_LOCI_SAMPLING):
+                for b in ("quick", "full"):
+                    path = os.path.join(d, "parquet_all_loci", "%s.parquet" % b)
+                    df = write_contract_parquet(path).assign(variant_locus=False)
+                    if sampling:
+                        df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = sampling
+                    df.to_parquet(path, index=False)
+                    os.utime(path, (newer, newer))
+                if sampling == dataset.HOM_REF_LOCI_SAMPLING:
+                    dataset.assert_parquets_up_to_date(d, parquet_subdir="parquet_all_loci")  # must not raise
+                else:
+                    with self.assertRaisesRegex(SystemExit, "sampled by the current hash", msg=sampling):
+                        dataset.assert_parquets_up_to_date(d, parquet_subdir="parquet_all_loci")
 
     def test_off_contract_parquet_exits_even_when_mtimes_are_fine(self):
         # float32 feature columns and a missing feature column both leave every upstream mtime

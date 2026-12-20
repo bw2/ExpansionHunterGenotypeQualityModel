@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import gen_datasets
 import heldout
@@ -59,9 +60,11 @@ class HeldoutEvalDataDirTest(unittest.TestCase):
         self.assertEqual(specs["heldout_hprc"]["coverage_label"],
                          "3 held-out HPRC samples (short-read WGS)")
 
-    def test_the_default_tree_is_the_repos_own(self):
-        self.assertEqual(gen_datasets.DEFAULT_HELDOUT_EVAL_DATA_DIR,
-                         os.path.join(gen_datasets.HERE, "data_eval_43"))
+    def test_the_cli_defaults_to_heldout_pys_tree(self):
+        with mock.patch.object(gen_datasets, "generate", return_value=1) as generate, \
+                mock.patch("sys.argv", ["gen_datasets.py", "--dataset", "heldout_hprc", "--model", "m.json.gz"]):
+            gen_datasets.main()
+        self.assertEqual(generate.call_args.args[7], heldout.DEFAULT_HELDOUT_DATA_DIR)
 
 
 if __name__ == "__main__":

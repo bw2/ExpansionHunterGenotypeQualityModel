@@ -143,11 +143,11 @@ class JudgeTruthGenotypeTest(unittest.TestCase):
 
 class LociOfEachPersonTest(unittest.TestCase):
     @staticmethod
-    def write_source(path, eh_of_second_locus=10.0):
-        """Two loci: 1-100-110-AC (truth 10/10, called 10/10) and 2-50-60-AC (truth 10/12, called 10 and
-        ``eh_of_second_locus``)."""
+    def write_source(path, eh_of_second_locus=10.0, eh_of_first_locus=10.0):
+        """Two loci: 1-100-110-AC (truth 10/10, called 10 and ``eh_of_first_locus``) and 2-50-60-AC (truth 10/12,
+        called 10 and ``eh_of_second_locus``)."""
         rows = []
-        for locus_id, truths, ehs in (("1-100-110-AC", (10.0, 10.0), (10.0, 10.0)),
+        for locus_id, truths, ehs in (("1-100-110-AC", (10.0, 10.0), (10.0, eh_of_first_locus)),
                                       ("2-50-60-AC", (10.0, 12.0), (10.0, eh_of_second_locus))):
             for rank, (true, eh) in enumerate(zip(truths, ehs)):
                 rows.append({"locus_id": locus_id, "allele_rank": rank, "eh": eh, "true": true, "motif_size": 2,
@@ -201,12 +201,15 @@ class LociOfEachPersonTest(unittest.TestCase):
         self.assertNotEqual(keys[0], keys[2])
 
     def test_a_person_is_checked_at_the_union_of_the_disagreeing_loci_of_their_sources(self):
+        # P_10x disagrees only at 1-100-110-AC (called 10/12), P_30x only at 2-50-60-AC (called 10/10).
         with tempfile.TemporaryDirectory() as d:
-            self.write_source(os.path.join(d, "P_10x.parquet"), eh_of_second_locus=12.0)
+            self.write_source(os.path.join(d, "P_10x.parquet"), eh_of_second_locus=12.0, eh_of_first_locus=12.0)
             self.write_source(os.path.join(d, "P_30x.parquet"))
             table, truth = check.person_loci_and_truth("P", [os.path.join(d, "P_10x.parquet"),
                                                              os.path.join(d, "P_30x.parquet")])
-        self.assertEqual(table["locus_id"].tolist(), ["2-50-60-AC"])
+        self.assertEqual(table["locus_id"].tolist(), ["1-100-110-AC", "2-50-60-AC"])
+        self.assertEqual(truth.loc["1-100-110-AC"].tolist(), [10, 10, 2])
+        self.assertEqual(truth.loc["2-50-60-AC"].tolist(), [10, 12, 2])
 
 
 class MarkPersonTest(unittest.TestCase):

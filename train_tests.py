@@ -1,5 +1,6 @@
 """Tests for train's held-out calibration rows and per-regime model sizes."""
 
+import contextlib
 import os
 import tempfile
 import unittest
@@ -14,6 +15,37 @@ import train
 
 def _empty_provenance(data_dir, settings_by_regime, training_args):
     return {regime: {} for regime in settings_by_regime}
+
+
+@contextlib.contextmanager
+def _stubbed_fit_heads_collaborators(train_direction=None, train_q_median=None):
+    """Patches fit_heads' collaborators: a pass-through feature builder, a gate that always fires with uniform raw
+    probabilities, and the direction and q-median trainers, with ``train_direction`` and ``train_q_median`` as their
+    side effects."""
+    with mock.patch.object(train.features, "build_matrix", side_effect=lambda df, branch, names=None: (df, names)), \
+         mock.patch.object(train.M, "train_direction", side_effect=train_direction), \
+         mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
+                           side_effect=lambda dmodel, df, idx, branch: (
+                               np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
+         mock.patch.object(train.M, "train_q_median", side_effect=train_q_median):
+        yield
+
+
+def _run_main(argv, fit_genotyping_regime, training_provenance=_empty_provenance):
+    """Runs train.main() with the command-line arguments ``argv`` after ``--out``, fitting with
+    ``fit_genotyping_regime``, stubbed serialization and ``training_provenance``, and returns the model it wrote."""
+    with tempfile.TemporaryDirectory() as d:
+        out_path = os.path.join(d, "model.json.gz")
+        with mock.patch("sys.argv", ["train.py", "--out", out_path] + argv), \
+             mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
+             mock.patch.object(train, "fit_genotyping_regime", side_effect=fit_genotyping_regime), \
+             mock.patch.object(train.M, "serialize_genotyping_regime",
+                               return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
+             mock.patch.object(train.M, "verify_genotyping_regime"), \
+             mock.patch.object(train, "training_provenance", side_effect=training_provenance), \
+             mock.patch("builtins.print"):
+            train.main()
+        return train.M.load(out_path)
 
 
 class CalibMaskTest(unittest.TestCase):
@@ -287,13 +319,7 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
         for hom_ref_locus_rows in (3, None):
             direction_rows.clear()
             q_median_rows.clear()
-            with mock.patch.object(train.features, "build_matrix",
-                                   side_effect=lambda df, branch, names=None: (df, names)), \
-                 mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
-                 mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
-                                   side_effect=lambda dmodel, df, idx, branch: (
-                                       np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
-                 mock.patch.object(train.M, "train_q_median", side_effect=fake_train_q_median):
+            with _stubbed_fit_heads_collaborators(fake_train_direction, fake_train_q_median):
                 train.fit_heads(df, pool, pool[:4], df["person"].to_numpy(object), "quick", 5, (5, 5), "test",
                                 hom_ref_locus_direction_training_rows=hom_ref_locus_rows)
             if hom_ref_locus_rows is None:
@@ -350,13 +376,7 @@ class QuotaByMotifSizeCategoryTest(unittest.TestCase):
                 return real_quota_sample(motif, eh, idx, cap, seed, by_motif_size_category)
 
             with mock.patch.object(train.dataset, "quota_sample", side_effect=recording_quota_sample), \
-                 mock.patch.object(train.features, "build_matrix",
-                                   side_effect=lambda df, branch, names=None: (df, names)), \
-                 mock.patch.object(train.M, "train_direction"), \
-                 mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
-                                   side_effect=lambda dmodel, df, idx, branch: (
-                                       np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
-                 mock.patch.object(train.M, "train_q_median"):
+                 _stubbed_fit_heads_collaborators():
                 train.fit_heads(df, pool, pool[:4], df["person"].to_numpy(object), "quick", 5, (5, 5), "test",
                                 quota_by_motif_size_category=by_category)
             # The exported direction head, the two gating heads and the q-median head.
@@ -398,12 +418,7 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
             weights_by_head.append((kwargs["sample_weight"], kwargs["too_long_too_short_calibration_weight"]))
             return None
 
-        with mock.patch.object(train.features, "build_matrix", side_effect=lambda df, branch, names=None: (df, names)), \
-             mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
-             mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks",
-                               side_effect=lambda dmodel, df, idx, branch: (
-                                   np.zeros(idx.size), np.full((idx.size, 3), 1.0 / 3.0))), \
-             mock.patch.object(train.M, "train_q_median", return_value=None), mock.patch("builtins.print"):
+        with _stubbed_fit_heads_collaborators(fake_train_direction), mock.patch("builtins.print"):
             train.fit_heads(df, pool, pool[:8], df["person"].to_numpy(object), "full", None, (5, 5), "test",
                             balance_too_long_and_too_short_by_called_size=balance)
         return weights_by_head
@@ -424,16 +439,7 @@ class FullNonspanningTooLongTooShortBalancingTest(unittest.TestCase):
             balance_by_regime[genotyping_regime] = kwargs["balance_too_long_and_too_short_by_called_size"]
             return None, None, features.GENOTYPING_REGIME_BRANCH[genotyping_regime], ["motif_size"], None
 
-        with tempfile.TemporaryDirectory() as d, \
-             mock.patch("sys.argv", ["train.py", "--out", os.path.join(d, "model.json.gz"),
-                                     "--full-nonspanning-balance-too-long-and-too-short-by-called-size"]), \
-             mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
-             mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
-             mock.patch.object(train.M, "serialize_genotyping_regime",
-                               return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
-             mock.patch.object(train.M, "verify_genotyping_regime"), \
-             mock.patch.object(train, "training_provenance", side_effect=_empty_provenance), mock.patch("builtins.print"):
-            train.main()
+        _run_main(["--full-nonspanning-balance-too-long-and-too-short-by-called-size"], fake_fit_genotyping_regime)
         self.assertEqual(balance_by_regime, {features.GENOTYPING_REGIME_QUICK: False,
                                              features.GENOTYPING_REGIME_FULL_SPANNING: False,
                                              features.GENOTYPING_REGIME_FULL_NONSPANNING: True})
@@ -556,18 +562,7 @@ class TrainingProvenanceTest(unittest.TestCase):
             branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
             return None, None, branch, features.feature_names(branch), None
 
-        with tempfile.TemporaryDirectory() as d:
-            out_path = os.path.join(d, "model.json.gz")
-            with mock.patch("sys.argv", ["train.py", "--out", out_path]), \
-                 mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
-                 mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
-                 mock.patch.object(train.M, "serialize_genotyping_regime",
-                                   return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
-                 mock.patch.object(train.M, "verify_genotyping_regime"), \
-                 mock.patch.object(train, "training_provenance", side_effect=fake_training_provenance), \
-                 mock.patch("builtins.print"):
-                train.main()
-            written = train.M.load(out_path)
+        written = _run_main([], fake_fit_genotyping_regime, fake_training_provenance)
         self.assertEqual(calls, ["provenance"] + list(features.GENOTYPING_REGIMES))
         self.assertEqual(written["training_provenance"][features.GENOTYPING_REGIME_QUICK],
                          {"settings": train.RECIPE_DEFAULTS, "train_cap": 1_000_000, "recipe": None})
@@ -590,25 +585,15 @@ class RegimesOptionTest(unittest.TestCase):
             branch = features.GENOTYPING_REGIME_BRANCH[genotyping_regime]
             return None, None, branch, features.feature_names(branch), None
 
-        with tempfile.TemporaryDirectory() as d:
-            out_path = os.path.join(d, "partial.json.gz")
-            with mock.patch("sys.argv", ["train.py", "--out", out_path,
-                                         "--regimes", "full_nonspanning", "full_spanning", "full_nonspanning"]), \
-                 mock.patch.object(train.dataset, "assert_parquets_up_to_date"), \
-                 mock.patch.object(train, "fit_genotyping_regime", side_effect=fake_fit_genotyping_regime), \
-                 mock.patch.object(train.M, "serialize_genotyping_regime",
-                                   return_value={"q_median": {"trees": []}, "direction": {"trees": []}}), \
-                 mock.patch.object(train.M, "verify_genotyping_regime"), \
-                 mock.patch.object(train, "training_provenance", side_effect=_empty_provenance), mock.patch("builtins.print"):
-                train.main()
-            self.assertEqual(trained, [features.GENOTYPING_REGIME_FULL_SPANNING,
-                                       features.GENOTYPING_REGIME_FULL_NONSPANNING])
-            written = train.M.load(out_path)
-            self.assertEqual(list(written["genotyping_regimes"]),
-                             [features.GENOTYPING_REGIME_FULL_SPANNING,
-                              features.GENOTYPING_REGIME_FULL_NONSPANNING])
-            self.assertEqual(written["feature_names"]["quick"], features.QUICK_FEATURES)
-            self.assertEqual(written["feature_names"]["full"], features.FULL_FEATURES)
+        written = _run_main(["--regimes", "full_nonspanning", "full_spanning", "full_nonspanning"],
+                            fake_fit_genotyping_regime)
+        self.assertEqual(trained, [features.GENOTYPING_REGIME_FULL_SPANNING,
+                                   features.GENOTYPING_REGIME_FULL_NONSPANNING])
+        self.assertEqual(list(written["genotyping_regimes"]),
+                         [features.GENOTYPING_REGIME_FULL_SPANNING,
+                          features.GENOTYPING_REGIME_FULL_NONSPANNING])
+        self.assertEqual(written["feature_names"]["quick"], features.QUICK_FEATURES)
+        self.assertEqual(written["feature_names"]["full"], features.FULL_FEATURES)
 
     def test_direction_calibration_and_spiked_sample_weight_get_their_own_default_output_name(self):
         self.assertIn("_direction_calibration_full_logit.", train._default_out(direction_calibration="full_logit"))

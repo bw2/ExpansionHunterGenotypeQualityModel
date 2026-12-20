@@ -2250,7 +2250,7 @@ def _regenerated_png(out_dir, name, plot_fn, regenerate, drawn):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.path.join(HERE, "data"))
-    parser.add_argument("--heldout-eval-data-dir", default=os.path.join(HERE, "data_eval_43"),
+    parser.add_argument("--heldout-eval-data-dir", default=heldout.DEFAULT_HELDOUT_DATA_DIR,
                         help="held-out evaluation data dir holding real_43/ (gen_datasets.py / "
                              "heldout.py --data-dir); pass the one built from the same ExpansionHunter "
                              "extraction and truth version as --model, since several of these exist "

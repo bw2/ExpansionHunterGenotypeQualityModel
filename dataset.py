@@ -911,6 +911,8 @@ HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN = {
 # under HOM_REF_LOCI_SAMPLING_ATTR in the ``attrs`` of a table built with ``keep_hom_ref_loci`` (pandas writes them
 # into the parquet's metadata). A parquet that records another hash, or none, holds other hom-ref loci than one built
 # now, so an all-loci build rebuilds it and the all-loci assembly refuses it (``lacks_current_all_loci_sample``).
+# ``assemble_branch`` records it in the all-loci branch parquets too, and ``assert_parquets_up_to_date`` refuses one
+# that records another hash, or none.
 HOM_REF_LOCI_SAMPLING_ATTR = "hom_ref_loci_sampling"
 HOM_REF_LOCI_SAMPLING = "blake2b-48"
 
@@ -1276,8 +1278,12 @@ def assert_parquets_were_checked_against_short_reads(paths, accepted_judging_rul
             command = check_truth_genotypes_against_short_reads_command("<its training data folder>", folder)
         else:
             command = check_truth_genotypes_against_short_reads_command(folder, heldout_data_dir_of(folder))
-        keep_every_truth_label = ("keep every truth label (dataset.py --keep-truth-labels-contradicted-by-short-reads; "
-                                  "for heldout.py, leave out --drop-truth-labels-contradicted-by-short-reads)")
+        # A folder built with the homopolymer hand-off fix is assembled by its builder, which has the same option (a
+        # dataset.py run would replace its parquets with plain e90307c tables).
+        keep_every_truth_label = ("keep every truth label (%s --keep-truth-labels-contradicted-by-short-reads; "
+                                  "for heldout.py, leave out --drop-truth-labels-contradicted-by-short-reads)"
+                                  % ("build_per_source_parquets_with_homopolymer_handoff_fix.py"
+                                     if built_with_homopolymer_handoff_fix(first) else "dataset.py"))
         # A folder with spiked samples is assembled by simulated_expansions/add_to_training_tables.py (dataset.py
         # refuses it), which always leaves out the contradicted labels but can accept an earlier judging rule's marks.
         spiked = holds_spiked_samples(folder)
@@ -1570,10 +1576,9 @@ def _quota_top_up(motif_size, eh, idx, chosen, cap, seed, by_motif_size_category
     The quota is ``quota_sample``'s for ``cap`` rows of ``idx`` (by default across all nine motif-size
     categories so rare motif categories are not starved before ``train.py --quota-by-motif-size-category``
     sees them); rows already in ``chosen`` count toward it, so only cells ``chosen`` under-fills (the rare
-    ones) get extra rows.
+    ones) get extra rows. ``cap`` is positive and smaller than ``idx.size``: a pool within the cap has no quota to
+    fill (``_cap_rows_per_genotyping_regime`` keeps it whole).
     """
-    if not cap or idx.size <= cap:
-        return idx[:0]
     cell, cells, counts, level = _quota_cells_and_level(
         motif_size, eh, idx, cap, by_motif_size_category=by_motif_size_category)
     already = np.isin(idx, chosen)
@@ -1625,7 +1630,7 @@ def _cap_rows_per_genotyping_regime(df, cap, seed, in_pool=None, is_representati
         pool, uniform = np.where(in_regime & in_pool)[0], np.where(in_regime & is_representative)[0]
         if uniform.size > cap:
             uniform = np.sort(np.random.default_rng(seed).choice(uniform, cap, replace=False))
-        # A pool within the cap is kept whole, as quota_sample would keep it (_quota_top_up adds nothing then).
+        # A pool within the cap is kept whole, as quota_sample would keep it.
         extra = (np.setdiff1d(pool, uniform) if pool.size <= cap
                  else _quota_top_up(motif, eh, pool, uniform, cap, seed + 1))
         kept += [uniform, extra]
@@ -1753,6 +1758,9 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
         del part_df
     df = pd.concat(kept_parts, ignore_index=True)
     del kept_parts
+    if training_population == "all_loci":
+        # Every part holds the current hash's sample (checked above); assert_parquets_up_to_date reads this record.
+        df.attrs[HOM_REF_LOCI_SAMPLING_ATTR] = HOM_REF_LOCI_SAMPLING
 
     out_path = os.path.join(data_dir, BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[training_population],
                             "%s.parquet" % branch)
@@ -1916,15 +1924,18 @@ def check_truth_genotypes_against_short_reads_command(data_dir, heldout_data_dir
 
 def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_subdir="parquet"):
     """Exits nonzero if a branch parquet (``data_dir/<parquet_subdir>/<branch>.parquet``) is missing, older than an
-    upstream JSON/TSV, or off-contract.
+    upstream JSON/TSV, off-contract, or (for the all-loci population) holds hom-ref loci sampled by another hash.
 
-    A guard for the downstream train/report steps, covering two kinds of staleness:
+    A guard for the downstream train/report steps, covering three kinds of staleness:
 
     - **Refreshed inputs**: an upstream file whose mtime is newer than the branch parquet -- an EH
       JSON or truth-genotypes TSV that was re-downloaded, or a per-combo parquet that was rebuilt
       (see ``_upstream_source_files``) -- after the branch parquet was assembled.
     - **Contract drift**: a parquet missing a feature column the contract has since gained, or holding
       float32 feature columns from the old downcasting pipeline (``parquet_contract_complaint``).
+    - **Another hom-ref sample**: an all-loci branch parquet whose metadata does not record the current hom-ref
+      sampling hash (``HOM_REF_LOCI_SAMPLING``, recorded by ``assemble_branch``), so it holds other hom-ref loci
+      than the assembly would take from the per-source parquets now (``lacks_current_all_loci_sample``).
 
     What it does NOT catch is a changed FORMULA for a column that already exists: editing
     ``eh_json.py``'s ``flanking_frac`` expression touches no upstream file's mtime and no column name,
@@ -1952,6 +1963,10 @@ def assert_parquets_up_to_date(data_dir, branches=("quick", "full"), parquet_sub
         if complaint:
             sys.exit("ERROR: %s does not match the current feature contract -- %s. Re-run %s to rebuild it."
                      % (parquet, complaint, command_that_builds_branch_parquets(data_dir, parquet_subdir)))
+        if lacks_current_all_loci_sample(
+                parquet, keep_hom_ref_loci=parquet_subdir == BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION["all_loci"]):
+            sys.exit("ERROR: %s does not record hom-ref loci sampled by the current hash (%s). Re-run %s to rebuild it."
+                     % (parquet, HOM_REF_LOCI_SAMPLING, command_that_builds_branch_parquets(data_dir, parquet_subdir)))
     print("  parquet freshness OK: %s newer than all %d upstream source file(s)"
           % (", ".join(branches), len(upstream)), flush=True)
 

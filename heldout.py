@@ -34,6 +34,12 @@ import metrics
 import model as M
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The default held-out data folder holding real_43/ (this script's, compare_models.py's, gen_datasets.py's and
+# report.py's): train_model.sh's default HELDOUT_DATA_DIR, the held-out tree of the shipped model's extraction. Several
+# of these exist side by side, one per EH build / truth version, so the one that matches the model being scored has to
+# be named rather than assumed: scoring a model against a different extraction than it was trained for silently
+# measures rows that extraction changed.
+DEFAULT_HELDOUT_DATA_DIR = os.path.join(HERE, "data_eval_43.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth")
 
 # The 81 held-out short-read samples (absent from the training pool): the 138 1kGP samples with a
 # DipCall high-confidence BED, a truth-genotypes TSV and a Broad short-read CRAM, minus the 49 of
@@ -379,13 +385,9 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
             if kept_local.size:
                 elig_chunks.append(kept_local + offset)
                 elig_locus_chunks.append(elig["locus_id"].to_numpy()[kept_local])
-                if "genotyping_branch" in elig.columns and "spanning_at_called" in elig.columns:
-                    regimes = np.asarray(features.genotyping_regime_of(
-                        elig["genotyping_branch"].iloc[kept_local],
-                        elig["spanning_at_called"].iloc[kept_local]), dtype=object)
-                else:
-                    regimes = np.full(kept_local.size, features.GENOTYPING_REGIME_QUICK, dtype=object)
-                elig_regime_chunks.append(regimes)
+                elig_regime_chunks.append(np.asarray(features.genotyping_regime_of(
+                    elig["genotyping_branch"].iloc[kept_local],
+                    elig["spanning_at_called"].iloc[kept_local]), dtype=object))
             if valid_twin.any():
                 twin_local = np.flatnonzero(valid_twin)
                 twin_loci = elig["locus_id"].to_numpy()[twin_local]
@@ -837,9 +839,7 @@ def run_eval(paths, model_path, out_json, max_alleles, drop_truth_contradicted_b
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    # The default is train_model.sh's default HELDOUT_DATA_DIR: the held-out tree of the shipped model's extraction.
-    parser.add_argument("--data-dir", default=os.path.join(
-        HERE, "data_eval_43.eh_e90307c_with_homopolymer_handoff_fix_and_new_truth"))
+    parser.add_argument("--data-dir", default=DEFAULT_HELDOUT_DATA_DIR)
     # The default is train_model.sh's default MODEL_OUT for a model trained today.
     parser.add_argument("--model", default=os.path.join(
         HERE, "model", "genotype_quality_model_from_HG002_and_CHM1_CHM13_plus50.%s.json.gz"

@@ -332,16 +332,17 @@ from the training pool (see Training data above), scoring against their truth. `
 `report/heldout.json` benchmark dump; the report's held-out HPRC section is fed by the
 `report/eval_heldout_hprc.json` / `report/stacked_heldout_hprc.json` artifacts, which `report.py`
 **regenerates by default** from the locally-built held-out parquets (via `gen_datasets.generate`, no
-download) — pass `--skip-heldout-samples` to opt out. The parquets are read from
-`data_eval_43/real_43/`; when several held-out trees exist side by side, one per ExpansionHunter
+download) — pass `--skip-heldout-samples` to opt out. The parquets are read from the `real_43/` folder of a
+held-out tree; when several held-out trees exist side by side, one per ExpansionHunter
 extraction and truth version, name the one built from the same extraction the model was trained on with
-`report.py --heldout-eval-data-dir` (`gen_datasets.py` takes the same option, `heldout.py` calls it
+`report.py --heldout-eval-data-dir` (`gen_datasets.py` takes the same option, `heldout.py` and `compare_models.py` call it
 `--data-dir`), and the report's held-out section names the tree it read. `heldout.py --build-only --data-dir
 data_eval_43` builds those parquets locally (about 0.7 GB of gzipped JSON per sample on the v2.1 catalog, so about 57 GB for all 81, downloaded
 one sample at a time and deleted after use). The shipped model's held-out tree comes from the homopolymer hand-off fix
 instead (see [Building the training tables](#building-the-training-tables)), and `train_model.sh` passes it to
-`report.py` and `compare_models.py` as `HELDOUT_DATA_DIR`. It is also `heldout.py`'s default `--data-dir`; `heldout.py`
-evaluates such hand-off-fixed parquets as they are and refuses to rebuild them.
+`report.py` and `compare_models.py` as `HELDOUT_DATA_DIR`. It is also the default of all four scripts
+(`heldout.DEFAULT_HELDOUT_DATA_DIR`); `heldout.py` evaluates such hand-off-fixed parquets as they are and refuses to
+rebuild them.
 
 ## Tests
 

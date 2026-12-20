@@ -685,6 +685,12 @@ class MainTest(unittest.TestCase):
                  mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 heldout.main()
 
+    def test_the_default_data_dir_is_the_held_out_tree_train_model_sh_scores(self):
+        with open(os.path.join(heldout.HERE, "train_model.sh")) as f:
+            line = next(line for line in f if line.startswith("HELDOUT_DATA_DIR="))
+        self.assertEqual(line.strip(), 'HELDOUT_DATA_DIR="${HELDOUT_DATA_DIR:-$HERE/%s}"'
+                         % os.path.relpath(heldout.DEFAULT_HELDOUT_DATA_DIR, heldout.HERE))
+
 
 if __name__ == "__main__":
     unittest.main()

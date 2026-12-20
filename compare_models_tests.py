@@ -136,6 +136,7 @@ class StaleShortReadMarksTest(unittest.TestCase):
             open(os.path.join(d, "real_43", "%s.parquet" % heldout.SAMPLES[0]), "w").close()
             compiled = {"declared": {"quick": [], "full": []}}
             with mock.patch.object(compare_models.M, "load_compiled", return_value=compiled), \
+                    mock.patch.object(compare_models.M, "fingerprint", side_effect=os.path.basename), \
                     mock.patch.object(compare_models.dataset, "assert_parquets_were_checked_against_short_reads",
                                       side_effect=RuntimeError("marked with an earlier judging rule")), \
                     mock.patch.object(compare_models.heldout, "eval_models_single_pass",
@@ -154,6 +155,7 @@ class StaleAllLociSampleTest(unittest.TestCase):
             open(path, "w").close()
             compiled = {"declared": {"quick": [], "full": []}}
             with mock.patch.object(compare_models.M, "load_compiled", return_value=compiled), \
+                    mock.patch.object(compare_models.M, "fingerprint", side_effect=os.path.basename), \
                     mock.patch.object(compare_models.dataset, "assert_parquets_were_checked_against_short_reads"), \
                     mock.patch.object(compare_models.heldout, "assert_all_loci_samples_are_current",
                                       side_effect=RuntimeError("sampled by another hash")), \
@@ -166,6 +168,27 @@ class StaleAllLociSampleTest(unittest.TestCase):
             self.assertEqual(evaluate.call_args.args[0], [path])
             self.assertEqual(early_warning.call_args.args[0], [])
             self.assertIn("the all-loci checks are skipped: sampled by another hash", str(printed.call_args_list))
+
+
+class ComparisonHeaderTest(unittest.TestCase):
+    def test_two_models_of_the_same_name_are_told_apart_by_their_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "real_43"))
+            open(os.path.join(d, "real_43", "%s.parquet" % heldout.SAMPLES[0]), "w").close()
+            models = []
+            for folder in ("deployed", "retrained"):
+                os.makedirs(os.path.join(d, folder))
+                models.append(os.path.join(d, folder, "genotype_quality_model.20261216.json.gz"))
+                with open(models[-1], "w") as f:
+                    f.write(folder)
+            with mock.patch.object(compare_models.M, "load_compiled", side_effect=StopIteration), \
+                    mock.patch("builtins.print") as printed:
+                with self.assertRaises(StopIteration):
+                    compare_models.compare(models[1], models[0], d, 0)
+            fingerprints = [compare_models.M.fingerprint(path) for path in models]
+            self.assertNotEqual(fingerprints[0], fingerprints[1])
+            for fingerprint, path in zip(fingerprints, models):
+                self.assertIn("%s (%s)" % (fingerprint, path), str(printed.call_args_list))
 
 
 class DefaultShipGatePathsTest(unittest.TestCase):

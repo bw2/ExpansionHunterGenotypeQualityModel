@@ -15,40 +15,49 @@ import tune_regime_settings as tune
 
 def _rows(**columns):
     n = len(next(iter(columns.values())))
-    base = {"is_spiked": [False] * n, "is_simulated_allele": [False] * n, "representative": [True] * n,
+    base = {"is_spiked": [False] * n, "correctly_called_simulated_expansions": [0] * n, "representative": [True] * n,
             "variant_locus": [True] * n, "motif_size": [3] * n, "dir_code": [features.OK] * n, "true": [10.0] * n,
-            "truth_reference_repeats": [10.0] * n, "p_ok": [0.9] * n, "p_too_long": [0.05] * n, "gated": [10.0] * n}
+            "p_ok": [0.9] * n, "p_too_long": [0.05] * n, "gated": [10.0] * n}
     base.update(columns)
     return pd.DataFrame(base)
 
 
+def _calls(individual_locus_true, **columns):
+    """Rows of ``(individual, locus_id, true)`` tuples: heterozygous calls of their own truth allele, at loci of 3 bp
+    motifs and 20 reference repeats, unless ``columns`` say otherwise."""
+    df = pd.DataFrame(individual_locus_true, columns=["individual", "locus_id", "true"])
+    return df.assign(eh=df["true"], dir_code=features.OK, motif_size=3, n_alleles=2, n_distinct_alleles=2,
+                     truth_reference_repeats=20.0).assign(**columns)
+
+
 class PooledMetricsTest(unittest.TestCase):
     def test_each_metric_counts_its_own_rows(self):
-        rows = _rows(  # the last row: a matched control's (or a carrier's own) allele above the reference
-            is_spiked=[True, True, False, False, False, True],
-            is_simulated_allele=[True, True, False, False, False, False],
-            variant_locus=[True, True, True, True, False, True],
-            motif_size=[3, 3, 3, 1, 3, 3],
-            true=[20.0, 20.0, 12.0, 12.0, 10.0, 20.0],
-            truth_reference_repeats=[10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
-            p_too_long=[0.7, 0.1, 0.0, 0.0, 0.0, 0.9],
-            p_ok=[0.2, 0.9, 0.9, 0.9, 0.3, 0.05],
-            gated=[20.0, 20.0, 11.0, 15.0, 10.0, 20.0])
+        rows = _rows(  # the sixth row: a matched control's (or a carrier's own) allele above the reference
+            is_spiked=[True, True, False, False, False, True, True],
+            correctly_called_simulated_expansions=[1, 1, 0, 0, 0, 0, 2],  # the last: a patient's homozygous call
+            variant_locus=[True, True, True, True, False, True, True],
+            motif_size=[3, 3, 3, 1, 3, 3, 3],
+            true=[20.0, 20.0, 12.0, 12.0, 10.0, 20.0, 20.0],
+            p_too_long=[0.7, 0.1, 0.0, 0.0, 0.0, 0.9, 0.8],
+            p_ok=[0.2, 0.9, 0.9, 0.9, 0.3, 0.05, 0.1],
+            gated=[20.0, 20.0, 11.0, 15.0, 10.0, 20.0, 20.0])
         m = tune.pooled_metrics(rows)
-        self.assertEqual((m["E"], m["n_E"]), (0.5, 2))       # one of the two correct simulated expanded calls doubted
+        self.assertEqual((m["E"], m["n_E"]), (0.75, 4))      # three of the four correct simulated expansions doubted
         self.assertEqual((m["M_nh"], m["M_h"]), (1.0, 3.0))  # real variant rows only
         self.assertEqual(m["F"], 1.0)                        # the real hom-ref correct call is flagged
 
 
-class IsSimulatedAlleleTest(unittest.TestCase):
+class CorrectlyCalledSimulatedExpansionsTest(unittest.TestCase):
     MANIFEST_COLUMNS = ["label", "person", "locus_id", "simulated_alleles", "copies", "shorter_simulated_allele_copies",
                         "person_allele_repeats"]
 
-    def _is_simulated_allele(self, rows):
+    def _correctly_called_simulated_expansions(self, rows):
         with tempfile.TemporaryDirectory() as d:
             spiked = os.path.join(d, "spiked_manifest.tsv")
             pd.DataFrame([["P_spiked_1", "P", "FMR1", 1, 50, None, 29],      # a carrier: simulated 50, own 29
-                          ["P_spiked_2", "P", "FMR1", 2, 60, 40, 29]],     # a patient: simulated 60 and 40
+                          ["P_spiked_2", "P", "FMR1", 2, 60, 40, 29],      # a patient: simulated 60 and 40
+                          ["P_spiked_1", "P", "PRNP", 1, 5, None, 4],      # a carrier: simulated 5, own 4
+                          ["P_spiked_2", "P", "EIF4A3", 2, 7, 7, 6]],      # a patient: simulated 7 and 7
                          columns=self.MANIFEST_COLUMNS).to_csv(spiked, sep="\t", index=False)
             # The lower-coverage manifest: a copy of the carrier and its matched control, which has no simulated allele
             lower_coverage = os.path.join(d, "lower_coverage_manifest.tsv")
@@ -56,18 +65,28 @@ class IsSimulatedAlleleTest(unittest.TestCase):
                           ["P_spiked_200001", "P", "FMR1", 0, None, None, 29]],
                          columns=self.MANIFEST_COLUMNS).drop(columns="shorter_simulated_allele_copies").to_csv(
                 lower_coverage, sep="\t", index=False)
-            return tune.is_simulated_allele(rows.assign(is_spiked=rows["individual"].str.contains("_spiked_")),
-                                            [spiked, lower_coverage])
+            return tune.correctly_called_simulated_expansions(
+                rows.assign(is_spiked=rows["individual"].str.contains("_spiked_")), [spiked, lower_coverage])
 
     def test_only_the_alleles_the_manifests_simulated_count(self):
-        rows = pd.DataFrame([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
-                             ("P_spiked_2", "FMR1", 60.0), ("P_spiked_2", "FMR1", 40.0),
-                             ("P_spiked_100001", "FMR1", 50.0), ("P_spiked_100001", "FMR1", 29.0),
-                             ("P_spiked_200001", "FMR1", 29.0), ("P_spiked_200001", "FMR1", 50.0),
-                             ("P_spiked_1", "HTT", 50.0), ("P", "FMR1", 50.0)],
-                            columns=["individual", "locus_id", "true"])
-        np.testing.assert_array_equal(self._is_simulated_allele(rows),
-                                      [True, False, True, True, True, False, False, False, False, False])
+        rows = _calls([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
+                       ("P_spiked_2", "FMR1", 60.0), ("P_spiked_2", "FMR1", 40.0),
+                       ("P_spiked_100001", "FMR1", 50.0), ("P_spiked_100001", "FMR1", 29.0),
+                       ("P_spiked_200001", "FMR1", 29.0), ("P_spiked_200001", "FMR1", 50.0),
+                       ("P_spiked_1", "HTT", 50.0), ("P", "FMR1", 50.0)])
+        np.testing.assert_array_equal(self._correctly_called_simulated_expansions(rows),
+                                      [1, 0, 1, 1, 1, 0, 0, 0, 0, 0])
+
+    def test_a_homozygous_calls_row_counts_each_simulated_allele_its_call_gets_right(self):
+        rows = _calls([("P_spiked_1", "PRNP", 4.0),    # 5/5 on truth 4/5: the row keeps the carrier's own 4
+                       ("P_spiked_2", "EIF4A3", 7.0),  # 7/7 on the patient's simulated 7/7
+                       ("P_spiked_1", "FMR1", 29.0)],  # 50/50 on truth 29/50: too long for the carrier's own 29
+                      eh=[5.0, 7.0, 50.0], dir_code=[features.OK, features.OK, features.TOO_LONG],
+                      motif_size=[24, 20, 3], n_distinct_alleles=1, truth_reference_repeats=[4.0, 6.0, 20.0])
+        np.testing.assert_array_equal(self._correctly_called_simulated_expansions(rows), [1, 2, 0])
+        # The same rows as heterozygous calls' rows count only their own truth allele
+        np.testing.assert_array_equal(self._correctly_called_simulated_expansions(rows.assign(n_distinct_alleles=2)),
+                                      [0, 1, 0])
 
     def test_a_samples_tables_of_both_analysis_modes_take_its_manifest_row(self):
         with tempfile.TemporaryDirectory() as d:
@@ -75,15 +94,13 @@ class IsSimulatedAlleleTest(unittest.TestCase):
             pd.DataFrame([["P_spiked_1", "P", "FMR1", 1, 50, None, 29]], columns=self.MANIFEST_COLUMNS).to_csv(
                 manifest, sep="\t", index=False)
             # P_spiked_1000001: the seeking-mode table of P_spiked_1 (analysis_modes.table_label)
-            rows = pd.DataFrame([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
-                                 ("P_spiked_1000001", "FMR1", 50.0), ("P_spiked_1000001", "FMR1", 29.0)],
-                                columns=["individual", "locus_id", "true"]).assign(is_spiked=True)
-            np.testing.assert_array_equal(tune.is_simulated_allele(rows, [manifest]), [True, False, True, False])
+            rows = _calls([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
+                           ("P_spiked_1000001", "FMR1", 50.0), ("P_spiked_1000001", "FMR1", 29.0)], is_spiked=True)
+            np.testing.assert_array_equal(tune.correctly_called_simulated_expansions(rows, [manifest]), [1, 0, 1, 0])
 
     def test_refuses_a_spiked_sample_that_no_manifest_lists(self):
-        rows = pd.DataFrame([("Q_spiked_1", "FMR1", 50.0)], columns=["individual", "locus_id", "true"])
         with self.assertRaisesRegex(ValueError, "1 spiked samples are in no --manifest-tsv, such as Q_spiked_1"):
-            self._is_simulated_allele(rows)
+            self._correctly_called_simulated_expansions(_calls([("Q_spiked_1", "FMR1", 50.0)]))
 
 
 class TestRowsTest(unittest.TestCase):
@@ -101,12 +118,13 @@ class TestRowsTest(unittest.TestCase):
                                                    ("P_spiked_1", "HTT", 20.0, "quick")]}
             for subdir, rows in rows_by_subdir.items():
                 os.makedirs(os.path.join(d, subdir))
-                pd.DataFrame(rows, columns=["individual", "locus_id", "true", "genotyping_regime"]).to_parquet(
+                _calls([r[:3] for r in rows], genotyping_regime=[r[3] for r in rows]).to_parquet(
                     os.path.join(d, subdir, "quick.parquet"))
             rows = tune.test_rows(d, "quick", [manifest])
         self.assertEqual(
-            list(zip(rows["individual"], rows["locus_id"], rows["is_spiked"], rows["is_simulated_allele"])),
-            [("P", "HTT", False, False), ("P", "AR", False, False), ("P_spiked_1", "FMR1", True, True)])
+            list(zip(rows["individual"], rows["locus_id"], rows["is_spiked"],
+                     rows["correctly_called_simulated_expansions"])),
+            [("P", "HTT", False, 0), ("P", "AR", False, 0), ("P_spiked_1", "FMR1", True, 1)])
 
 
 class ScoreFoldTest(unittest.TestCase):

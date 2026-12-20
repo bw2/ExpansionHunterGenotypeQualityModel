@@ -1,11 +1,14 @@
-"""Builds the per-source parquets that ExpansionHunter-bw2 5656d6a would give, without re-genotyping, then assembles
-the training tables from them.
+"""Builds per-source parquets that approximate, without re-genotyping, those ExpansionHunter-bw2 5656d6a would give,
+then assembles the training tables from them.
 
 5656d6a stops the fast path's in-repeat hand-off (85bd281) at homopolymers, where poly-G artifact reads made the full
 genotyper call false 200-300 repeat alleles. For homopolymers that restores the routing of EH b1fbc23. So, per source,
 every homopolymer locus that the b1fbc23 run genotyped on the fast path and the e90307c run did not gets the rows
 today's extraction gives from the b1fbc23 JSON
 (``build_per_source_parquets_on_hail_batch.py --eh-results-root .../expansion_hunter_v2.1``). Every other row is kept.
+This reproduces only 5656d6a's homopolymer routing change on the e90307c run: no row has the call changes of the
+commits between e90307c and 5656d6a, e.g. f3d540f (at loci that reach --max-depth, read pairs without a duplicate or
+QC-fail flag are kept first).
 
 A locus's genotyping branch in a run is that of its rows in the run's per-source parquet. Every variant locus is in
 both parquets. A hom-ref locus is in a parquet only if it was called and its keep rate let it in
@@ -24,10 +27,10 @@ the source is an error. So:
   HG002_10x and HG03492, so the case is treated as absent and a warning is printed if it occurs.
 
 Checks, per source (in its summary, and printed): the rows of homopolymer loci that both runs genotyped on the fast
-path must be identical in every column, which is the premise that the b1fbc23 rows are what 5656d6a gives; the rows of
-the replaced variant loci must equal those of the old b1fbc23 table (``data/real_quick.eh_b1fbc23``,
-``data_eval_43/real_43.eh_b1fbc23``: the same JSON extracted by the code of that time, variant loci only) in the
-columns both have; and every homopolymer variant locus must be in both parquets.
+path must be identical in every column, which is the premise that the b1fbc23 rows are what the e90307c build gives
+with 5656d6a's routing; the rows of the replaced variant loci must equal those of the old b1fbc23 table
+(``data/real_quick.eh_b1fbc23``, ``data_eval_43/real_43.eh_b1fbc23``: the same JSON extracted by the code of that
+time, variant loci only) in the columns both have; and every homopolymer variant locus must be in both parquets.
 
 Outputs, in folders of their own (the current tables are only read): ``<out-heldout-data-dir>/real_43/<sample>.parquet``
 for the 131 promoted and held-out samples; ``<out-data-dir>/real_quick/<combo>.parquet`` for the 4 training combos

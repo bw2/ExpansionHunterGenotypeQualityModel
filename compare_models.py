@@ -401,8 +401,9 @@ def compare(new_model, prev_model, data_dir, max_alleles, ship_gate_findings=Non
         return
     print("\n==================== MODEL COMPARISON (held-out HPRC, %d samples, cap %s alleles/regime/sample) "
           "====================" % (len(paths), max_alleles or "none"))
-    print("  prev: %s" % os.path.basename(prev_model))
-    print("  new:  %s" % os.path.basename(new_model))
+    # The content fingerprints tell apart two models of the same name (e.g. the deployed one and a same-day retrain).
+    print("  prev: %s (%s)" % (M.fingerprint(prev_model), os.path.abspath(prev_model)))
+    print("  new:  %s (%s)" % (M.fingerprint(new_model), os.path.abspath(new_model)))
     # Load and compile each model once; both feature-contract comparison and all row-set evaluations
     # reuse these compact compiled structures (raw JSON dicts are released immediately).
     prev_compiled = M.load_compiled(prev_model)
@@ -633,7 +634,7 @@ def main():
     parser.add_argument("--prev-model", default=None,
                         help="model to compare against (default: the deployed ExpansionHunter-bw2 "
                              "model, else the most recent other model/*.json.gz)")
-    parser.add_argument("--data-dir", default=os.path.join(HERE, "data_eval_43"),
+    parser.add_argument("--data-dir", default=heldout.DEFAULT_HELDOUT_DATA_DIR,
                         help="dir holding the held-out real_43/<sample>.parquet files")
     parser.add_argument("--max-alleles-per-sample", type=int, default=gen_datasets.EVAL_CAP_DEFAULT,
                         help="seeded per-regime per-sample allele cap (0 = all alleles); both models use the same "

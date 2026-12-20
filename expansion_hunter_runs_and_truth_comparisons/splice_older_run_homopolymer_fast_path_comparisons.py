@@ -1,5 +1,5 @@
-"""Splice an older ExpansionHunter run's homopolymer fast-path comparisons into a newer run's, giving the comparisons
-that ExpansionHunter-bw2 5656d6a would give without re-genotyping.
+"""Splice an older ExpansionHunter run's homopolymer fast-path comparisons into a newer run's, approximating without
+re-genotyping the comparisons that ExpansionHunter-bw2 5656d6a would give.
 
 ExpansionHunter-bw2 85bd281 added an in-repeat read hand-off to the optimized-streaming fast path: a fast-path locus
 goes to the full genotyper when enough reads look like the repeat. At C and G homopolymers, poly-G artifact reads from
@@ -12,9 +12,10 @@ genotyped on the fast path and the newer run (e.g. e90307c, with the hand-off) d
 the older run's value. Every other locus keeps the newer run's values. The same rule picks the loci that
 ../build_per_source_parquets_with_homopolymer_handoff_fix.py replaces in the training tables.
 
-What this does not reproduce, compared with re-genotyping with ExpansionHunter-bw2 HEAD:
-  - commits after the newer run's build that change calls, e.g. f3d540f (at loci that reach --max-depth, read pairs
-    without a duplicate or QC-fail flag are kept first);
+This reproduces only 5656d6a's homopolymer routing change on the two runs. What it does not reproduce, compared with
+re-genotyping with ExpansionHunter-bw2 5656d6a or a later build:
+  - commits after the newer run's build that change calls, e.g. f3d540f, which precedes 5656d6a (at loci that reach
+    --max-depth, read pairs without a duplicate or QC-fail flag are kept first);
   - at spliced loci, pOk, pTooShort and pTooLong come from the genotype-quality model built into the older run.
 
 Both runs must have been compared against the same truth and catalog (compare_eh_to_truth.py), so that their arrays

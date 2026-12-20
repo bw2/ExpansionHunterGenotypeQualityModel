@@ -6,8 +6,9 @@ rows; ``hom_ref_locus_direction_training_rows`` is scaled by ``--train-cap / --f
 variant rows keep the full-size recipe's proportions. The fold's model then scores the test chromosomes' rows of the
 regime's tables (``test_rows``):
 
-- E: the spiked samples' simulated expanded alleles (``is_simulated_allele``) called correctly, share doubted
-  (pTooLong >= 0.5), of the variant-locus table, which keeps all of them (the all-loci table keeps a sample);
+- E: the spiked samples' simulated expanded alleles called correctly (``correctly_called_simulated_expansions``),
+  share doubted (pTooLong >= 0.5), of the variant-locus table, which keeps all of them (the all-loci table keeps a
+  sample);
 - M_nh, M_h: the real people's representative variant-locus alleles of the all-loci table, gated MAE
   (non-homopolymer, homopolymer);
 - F: the real people's representative correct calls at loci where the truth equals the reference (all-loci table),
@@ -27,6 +28,7 @@ import argparse
 import json
 import os
 
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -42,19 +44,29 @@ MAE_TOLERANCE = 0.01          # selection_rule.md step 1: within 1% of the best 
 E_TIE_PERCENTAGE_POINTS = 0.5  # selection_rule.md step 2
 
 
-def is_simulated_allele(rows, manifest_tsvs):
-    """True for the rows whose truth is a simulated allele of their spiked sample at their locus.
+def correctly_called_simulated_expansions(rows, manifest_tsvs):
+    """How many of its spiked sample's simulated expanded alleles at its locus each row's call gets right.
 
     A spiked sample's simulated alleles at a locus are those its row of the simulation manifests
     (``spike_in_expansions.py``'s ``<work dir>/spiked/manifest.tsv``, by ``label`` and ``locus_id``) gives:
     ``copies``, and a patient's ``shorter_simulated_allele_copies``, as
     ``simulated_expansions/compare_simulated_and_real_expansions.py`` finds them. A carrier's own allele and a matched
-    control's alleles (no simulated allele) are not simulated alleles. A sample's table in either analysis mode (the
-    training runs' or seeking, named by ``analysis_modes.table_label``) takes its manifest row.
+    control's alleles (no simulated allele) are not simulated alleles. A simulated allele counts when it is above the
+    locus's reference (``truth_reference_repeats``), the call is within ``features.tol_repeats`` of it, and the row is
+    labeled OK. A heterozygous call's row stands for its own truth allele (``true``). A diploid homozygous call's one
+    scored row stands for both truth alleles but keeps one of them as ``true`` (``dataset.label_and_filter`` keeps the
+    shorter when both are within tolerance), so each simulated allele is checked against the shared call: a carrier's
+    simulated allele counts when the row kept the carrier's own allele, and a patient's two simulated alleles count
+    twice. A sample's table in either analysis mode (the training runs' or seeking, named by
+    ``analysis_modes.table_label``) takes its manifest row.
 
     Args:
-        rows: Rows with ``individual``, ``locus_id``, ``true`` and ``is_spiked``.
+        rows: Rows with ``individual``, ``locus_id``, ``eh``, ``true``, ``dir_code``, ``motif_size``, ``n_alleles``,
+            ``n_distinct_alleles``, ``truth_reference_repeats`` and ``is_spiked``.
         manifest_tsvs: The simulation manifests of the spiked samples of ``rows``.
+
+    Returns:
+        Per row, 0, 1 or 2.
 
     Raises:
         ValueError: when a spiked sample of ``rows`` is in none of the manifests.
@@ -69,15 +81,29 @@ def is_simulated_allele(rows, manifest_tsvs):
     if unlisted:
         raise ValueError("%d spiked samples are in no --manifest-tsv, such as %s"
                          % (len(unlisted), ", ".join(unlisted[:5])))
-    alleles = rows[["individual", "locus_id", "true"]].astype({"individual": str, "locus_id": str}).merge(
+    alleles = rows[["individual", "locus_id"]].astype(str).merge(
         manifest, on=["individual", "locus_id"], how="left", validate="many_to_one")
-    return ((alleles["true"] == alleles["copies"])
-            | (alleles["true"] == alleles["shorter_simulated_allele_copies"])).to_numpy()
+    true = rows["true"].to_numpy(float)
+    copies = alleles["copies"].to_numpy(float)
+    shorter = alleles["shorter_simulated_allele_copies"].to_numpy(float)
+
+    def called_right(simulated):
+        """Whether each row's ``simulated`` allele is above the reference and within tolerance of the row's call."""
+        return (simulated > rows["truth_reference_repeats"].to_numpy(float)) & (features.direction_codes(
+            rows["eh"], simulated, features.tol_repeats(rows["motif_size"].to_numpy(float) * np.round(simulated)))
+            == features.OK)
+    # Rows labeled TOO_LONG or TOO_SHORT count no allele: a homozygous call that misses its other truth allele
+    # should be doubted.
+    return np.where(rows["dir_code"].to_numpy() == features.OK,
+                    np.where(((rows["n_alleles"] == 2) & (rows["n_distinct_alleles"] == 1)).to_numpy(),
+                             called_right(copies).astype(int) + called_right(shorter),
+                             ((true == copies) | (true == shorter)) & called_right(true)),
+                    0)
 
 
 def test_rows(data_dir, regime, manifest_tsvs):
     """The regime's rows with what scoring needs (all chromosomes; folds pick theirs), with ``is_spiked`` and
-    ``is_simulated_allele`` columns (``manifest_tsvs``: the spiked samples' simulation manifests).
+    ``correctly_called_simulated_expansions`` columns (``manifest_tsvs``: the spiked samples' simulation manifests).
 
     The real people's rows come from the regime's all-loci table, and the spiked samples' rows from its variant-locus
     table, which keeps each spiked sample's variant loci whole (a sample has far fewer rows than the per-source cap).
@@ -99,7 +125,7 @@ def test_rows(data_dir, regime, manifest_tsvs):
             filters=[("genotyping_regime", "=", regime), ("individual", "in" if is_spiked else "not in", spiked)],
         ).assign(is_spiked=is_spiked))
     df = pd.concat(parts, ignore_index=True)
-    df["is_simulated_allele"] = is_simulated_allele(df, manifest_tsvs)
+    df["correctly_called_simulated_expansions"] = correctly_called_simulated_expansions(df, manifest_tsvs)
     return df
 
 
@@ -117,14 +143,15 @@ def pooled_metrics(rows):
     variant = rows["variant_locus"].astype(bool)
     homopolymer = rows["motif_size"] == 1
     correct = rows["dir_code"] == features.OK
-    expanded = rows["is_simulated_allele"] & variant & (rows["true"] > rows["truth_reference_repeats"])
+    expansions = rows["correctly_called_simulated_expansions"] * variant
     err = (rows["true"] - rows["gated"]).abs()
 
     def share(mask, values):
         return float(values[mask].mean()) if mask.any() else float("nan")
     return {
-        "E": share(expanded & correct, rows["p_too_long"] >= 0.5),
-        "n_E": int((expanded & correct).sum()),
+        "E": float((expansions * (rows["p_too_long"] >= 0.5)).sum() / expansions.sum())
+        if expansions.any() else float("nan"),
+        "n_E": int(expansions.sum()),
         "M_nh": share(real & variant & ~homopolymer, err),
         "M_h": share(real & variant & homopolymer, err),
         "F": share(real & ~variant & correct, rows["p_ok"] < 0.5),
@@ -193,8 +220,8 @@ def main():
                 args.regime, args.data_dir, args.train_cap, dict(s, hom_ref_locus_direction_training_rows=hom_ref_rows),
                 exclude_chroms=set(fold["test"]))
             p_ok, p_too_long, gated = score_fold(test, qreg, dmodel, branch, names)
-            fold_rows = test[["is_spiked", "is_simulated_allele", "representative", "variant_locus", "motif_size",
-                              "dir_code", "true", "truth_reference_repeats"]].assign(
+            fold_rows = test[["is_spiked", "correctly_called_simulated_expansions", "representative", "variant_locus",
+                              "motif_size", "dir_code", "true"]].assign(
                 p_ok=p_ok, p_too_long=p_too_long, gated=gated)
             scored[name].append(fold_rows)
             per_fold.append({"regime": args.regime, "candidate": name, "fold": i, **pooled_metrics(fold_rows)})
