@@ -16,8 +16,7 @@ What a locus contributes:
   has_truth        the locus is COMPARABLE in this sample: ExpansionHunter called it, a truth
                    genotype exists, the locus lies wholly inside this sample's DipCall
                    high-confidence regions, and the two sides agree about ploidy. A locus with truth
-                   but no call is not comparable and contributes nothing, the same convention the
-                   earlier boundary-comparison work used.
+                   but no call is not comparable and contributes nothing.
   pok_sum_compared the same pOk, but only where has_truth, so a rate and a confidence can be read off
                    the same set of observations. ptooshort_sum_compared and ptoolong_sum_compared
                    are the matching restrictions of the other two.
@@ -146,7 +145,7 @@ def parse_eh_json(eh_json_path):
 
     The repeat counts come from the "Genotype" string ("9/9"), not from AlleleQualityMetrics, because
     the latter is deduplicated by allele size and so lists a homozygote's allele only once. pOk is
-    averaged over the AlleleQualityMetrics entries, which is what the earlier reports used.
+    averaged over the AlleleQualityMetrics entries.
 
     A locus record starts where its object opens inside "LocusResults", found by counting braces, not
     at its "LocusId" line: ExpansionHunter writes a locus's keys in alphabetical order, so "Coverage"

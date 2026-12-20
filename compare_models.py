@@ -556,9 +556,9 @@ def print_motif_size_category_comparison(rows):
     print("     %-17s %-6s %9s %9s %9s %8s %-28s %s" % ("regime", "motif", "alleles", "prev", "new", "change",
                                                        "paired delta [95% interval]", "winner"))
     for row in rows:
-        print("     %-17s %-6s %9d %9.4f %9.4f %+7.1f%% %+.4f [%+.4f, %+.4f]  %s"
-              % (row["regime"], row["category"], row["prev"]["n"], row["prev_mean"],
-                 row["new_mean"], 100 * (row["new_mean"] / row["prev_mean"] - 1),
+        print("     %-17s %-6s %9d %9.4f %9.4f %8s %+.4f [%+.4f, %+.4f]  %s"
+              % (row["regime"], row["category"], row["prev"]["n"], row["prev_mean"], row["new_mean"],
+                 "%+7.1f%%" % (100 * (row["new_mean"] / row["prev_mean"] - 1)) if row["prev_mean"] else "N/A",
                  row["deltas"].mean(), row["interval"][0], row["interval"][1], row["winner"]))
 
 

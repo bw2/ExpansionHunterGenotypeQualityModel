@@ -75,7 +75,7 @@ def datasets(data_dir=DEFAULT_DATA_DIR, heldout_eval_data_dir=DEFAULT_HELDOUT_EV
     }
 
 
-def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model=None):
+def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model):
     """Builds the stacked accuracy-by-size counts (raw + each LCF-correction variant, non-homo + homo).
 
     Each parquet is categorized via ``accuracy_by_size.categorize_parquet`` (model applied row-aligned,
@@ -95,9 +95,6 @@ def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model=None):
     purities = [v[0] for v in A.PURITY_VARIANTS]
     poks = [v[0] for v in A.POK_VARIANTS]
     acc = A.empty_bin_counts()
-
-    if compiled_model is None:
-        compiled_model = M.load_compiled(model_path)
 
     for p in spec["parquets"]:
         m = A.categorize_parquet(p, model_path, corrected_cap=corrected_cap, compiled_model=compiled_model)
@@ -162,7 +159,7 @@ def generate(dataset_key, model_path, out_dir, eval_cap=EVAL_CAP_DEFAULT,
                          compiled_model=compiled_model)
     print("\n==== stacked accuracy-by-size: %s ====" % dataset_key, flush=True)
     gen_stacked(spec, model_path, os.path.join(out_dir, "stacked_%s.json" % dataset_key),
-                corrected_cap or None, compiled_model=compiled_model)
+                corrected_cap or None, compiled_model)
     return len(parquets)
 
 

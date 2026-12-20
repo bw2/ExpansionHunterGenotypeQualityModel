@@ -35,6 +35,7 @@ import features
 import model as M
 import report
 import train
+from simulated_expansions import spike_in_expansions as spike
 
 FULL_TRAIN_CAP = 3_000_000
 MAE_TOLERANCE = 0.01          # selection_rule.md step 1: within 1% of the best candidate
@@ -48,7 +49,8 @@ def is_simulated_allele(rows, manifest_tsvs):
     (``spike_in_expansions.py``'s ``<work dir>/spiked/manifest.tsv``, by ``label`` and ``locus_id``) gives:
     ``copies``, and a patient's ``shorter_simulated_allele_copies``, as
     ``simulated_expansions/compare_simulated_and_real_expansions.py`` finds them. A carrier's own allele and a matched
-    control's alleles (no simulated allele) are not simulated alleles.
+    control's alleles (no simulated allele) are not simulated alleles. A sample's table in either analysis mode (the
+    training runs' or seeking, named by ``spike_in_expansions.table_label``) takes its manifest row.
 
     Args:
         rows: Rows with ``individual``, ``locus_id``, ``true`` and ``is_spiked``.
@@ -60,7 +62,10 @@ def is_simulated_allele(rows, manifest_tsvs):
     # reindex: a manifest without shorter_simulated_allele_copies gets an empty column, which never equals a truth.
     manifest = pd.concat([pd.read_csv(path, sep="\t").reindex(
         columns=["label", "locus_id", "copies", "shorter_simulated_allele_copies"]) for path in manifest_tsvs],
-        ignore_index=True).rename(columns={"label": "individual"})
+        ignore_index=True)
+    manifest = pd.concat([manifest.assign(label=[spike.table_label(label, mode) for label in manifest["label"]])
+                          for mode in (spike.TRAINING_ANALYSIS_MODE, "seeking")],
+                         ignore_index=True).rename(columns={"label": "individual"})
     unlisted = sorted(set(rows.loc[rows["is_spiked"], "individual"].astype(str)) - set(manifest["individual"]))
     if unlisted:
         raise ValueError("%d spiked samples are in no --manifest-tsv, such as %s"
@@ -121,7 +126,7 @@ def pooled_metrics(rows):
 
 
 def choose(metrics, candidates):
-    """The candidate selection_rule.md picks, from ``{name: pooled metrics}``.
+    """The candidate selection_rule.md picks, from ``{name: pooled metrics}`` and ``{name: recipe entry}``.
 
     Raises:
         ValueError: when no candidate is within ``MAE_TOLERANCE`` of both the best M_nh and the best M_h, for which
@@ -137,7 +142,8 @@ def choose(metrics, candidates):
                             ", ".join("%s M_nh %g M_h %g" % (n, m["M_nh"], m["M_h"]) for n, m in metrics.items())))
     lowest_e = min(metrics[n]["E"] for n in kept)
     tied = [n for n in kept if metrics[n]["E"] * 100 <= lowest_e * 100 + E_TIE_PERCENTAGE_POINTS]
-    return min(tied, key=lambda n: (metrics[n]["F"], len(candidates[n])))
+    return min(tied, key=lambda n: (metrics[n]["F"],
+                                    sum(v != train.RECIPE_DEFAULTS[k] for k, v in candidates[n].items())))
 
 
 def main():
@@ -160,6 +166,12 @@ def main():
         candidates = json.load(f)[args.regime]
     settings = {name: train.regime_settings_from_recipe({args.regime: c})[args.regime]
                 for name, c in candidates.items()}
+    # Exits, as train.py does, if a table the candidates train on or the folds are scored on (all loci) is missing,
+    # stale or off-contract.
+    for subdir in sorted(train.training_parquet_subdirs(settings.values())
+                         | {dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION["all_loci"]}):
+        dataset.assert_parquets_up_to_date(args.data_dir, branches=(features.GENOTYPING_REGIME_BRANCH[args.regime],),
+                                           parquet_subdir=subdir)
     rows = test_rows(args.data_dir, args.regime, args.manifest_tsv)
     folds = report.make_folds()
     scored = {name: [] for name in candidates}

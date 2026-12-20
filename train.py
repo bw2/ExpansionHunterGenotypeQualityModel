@@ -280,23 +280,62 @@ def direction_head_sample_weights(df, rows, balance_too_long_and_too_short_by_ca
     return weights
 
 
-def _out_of_fold_gate_fires(df, train_pool, fold_groups, branch, train_cap, X_calib, y_calib, scored,
-                            hom_ref_locus_rows=None, quota_by_motif_size_category=False,
-                            balance_too_long_and_too_short_by_called_size=False,
-                            too_long_too_short_calibration_weight=None,
-                            hom_ref_importance_weight="none", target_hom_to_var_ratio=None,
-                            direction_calibration=None, spiked_sample_weight=None):
+def _fit_direction_head(df, pool, seed, n_iter, branch, calib_rows, X_calib, train_cap, hom_ref_locus_rows=None,
+                        quota_by_motif_size_category=False, balance_too_long_and_too_short_by_called_size=False,
+                        hom_ref_importance_weight="none", target_hom_to_var_ratio=None, direction_calibration=None,
+                        spiked_sample_weight=None, label=None):
+    """Fits a direction head for ``n_iter`` iterations on ``df``'s ``pool`` and calibrates it on ``df``'s
+    ``calib_rows`` (``X_calib``: their feature matrix), with ``fit_heads``' direction-head options.
+
+    The head trains on ``direction_training_rows`` (seeded by ``seed``), weighted by ``direction_head_sample_weights``.
+    With ``balance_too_long_and_too_short_by_called_size``, the TOO_LONG and TOO_SHORT calibrators' rows are weighted
+    by ``too_long_too_short_balancing_weights`` too. With ``label`` (a prefix), prints the training rows and weights.
+
+    Returns:
+        ``(dmodel, feature_names)``.
+    """
+    y = df["dir_code"].to_numpy(int)
+    rows = direction_training_rows(df, pool, train_cap, hom_ref_locus_rows, seed, quota_by_motif_size_category)
+    weights = direction_head_sample_weights(
+        df, rows, balance_too_long_and_too_short_by_called_size, hom_ref_importance_weight=hom_ref_importance_weight,
+        target_hom_to_var_ratio=target_hom_to_var_ratio, spiked_sample_weight=spiked_sample_weight)
+    calibration_weights = (too_long_too_short_balancing_weights(called_bp_of(df.iloc[calib_rows]), y[calib_rows])
+                           if balance_too_long_and_too_short_by_called_size else None)
+    if label:
+        print("  [%s] fit direction (%d iterations) on %d train (%.0f%% homopolymer) / %d calib ..."
+              % (label, n_iter, rows.size, 100 * (df["motif_size"].to_numpy(float)[rows] == 1).mean(),
+                 calib_rows.size), flush=True)
+        if hom_ref_importance_weight != "none" and weights is not None and "variant_locus" in df.columns:
+            vtr = df["variant_locus"].to_numpy(bool)[rows]
+            print("  [%s] hom-ref importance weighting (%s, target hom/var=%.3f): var_w=%.3f, hom_w=%.3f"
+                  % (label, hom_ref_importance_weight, target_hom_to_var_ratio,
+                     float(weights[vtr].mean()) if vtr.any() else 0.0,
+                     float(weights[~vtr].mean()) if (~vtr).any() else 0.0), flush=True)
+        if balance_too_long_and_too_short_by_called_size:
+            for name, idx, row_weights in (("training", rows, weights),
+                                           ("calibration", calib_rows, calibration_weights)):
+                balanced = called_bp_of(df.iloc[idx]) >= TOO_LONG_TOO_SHORT_BALANCING_CALLED_BP_BIN_EDGES[0]
+                print("  [%s] %s rows called %d bp or longer: %d; too-long rows weighted %s, too-short rows %s"
+                      % (label, name, TOO_LONG_TOO_SHORT_BALANCING_CALLED_BP_BIN_EDGES[0], int(balanced.sum()),
+                         sorted(set(np.round(row_weights[balanced & (y[idx] == features.TOO_LONG)], 2).tolist())),
+                         sorted(set(np.round(row_weights[balanced & (y[idx] == features.TOO_SHORT)], 2).tolist()))),
+                      flush=True)
+    X, names = features.build_matrix(df.iloc[rows], branch)
+    return M.train_direction(X, y[rows], X_calib, y[calib_rows], n_iter=n_iter, sample_weight=weights,
+                             too_long_too_short_calibration_weight=calibration_weights,
+                             calibration=direction_calibration), names
+
+
+def _out_of_fold_gate_fires(df, train_pool, fold_groups, branch, calib_rows, X_calib, scored, direction_head_options):
     """Returns ``(fires, oof_raw_proba)`` for the rows of the scored pool: whether the gate (pOk < 0.5) fires on
     each out of fold, and its out-of-fold raw direction probabilities (``model.raw_proba``) for ``train_q_median``.
 
     The pool's groups (``fold_groups``: people for the exported model, with HG002 and CHM1_CHM13 split
     by chromosome; chromosomes for the report's cross-validation) are split into two seeded halves; a
     direction head fit on one half's rows of ``train_pool`` predicts the scored rows of the other half, so no row is
-    scored by a model that saw its group. Each half's head is sampled like the exported one
-    (``direction_training_rows``, with ``hom_ref_locus_rows`` and ``quota_by_motif_size_category``).
-    ``balance_too_long_and_too_short_by_called_size``, ``hom_ref_importance_weight``, and
-    ``too_long_too_short_calibration_weight`` are the head's row weighting and calibration weighting, as in
-    ``fit_heads``.
+    scored by a model that saw its group. Each half's head is fit like the exported one, by ``_fit_direction_head``
+    with ``fit_heads``' ``direction_head_options`` and calibration rows (``calib_rows``, ``X_calib``), for
+    ``GATING_DIRECTION_ITERATIONS`` iterations.
     ``scored`` is ``(table, pool, fold_groups)`` of the table whose pool is judged: ``df``'s own
     ``(df, train_pool, fold_groups)``, or another table of the same people (``fit_heads``' ``length_head_table``).
     """
@@ -309,17 +348,8 @@ def _out_of_fold_gate_fires(df, train_pool, fold_groups, branch, train_cap, X_ca
     fires = np.zeros(score_pool.size, dtype=bool)
     oof_raw = np.zeros((score_pool.size, M.N_CLASSES), dtype=np.float64)
     for fit_mask, score_mask in ((in_half, ~scored_in_half), (~in_half, scored_in_half)):
-        fit_rows = direction_training_rows(df, train_pool[fit_mask], train_cap, hom_ref_locus_rows, SEED + 5,
-                                           quota_by_motif_size_category)
-        Xfit, _ = features.build_matrix(df.iloc[fit_rows], branch)
-        weights = direction_head_sample_weights(
-            df, fit_rows, balance_too_long_and_too_short_by_called_size,
-            hom_ref_importance_weight=hom_ref_importance_weight,
-            target_hom_to_var_ratio=target_hom_to_var_ratio, spiked_sample_weight=spiked_sample_weight)
-        dmodel = M.train_direction(Xfit, df["dir_code"].to_numpy(int)[fit_rows], X_calib, y_calib,
-                                   n_iter=GATING_DIRECTION_ITERATIONS, sample_weight=weights,
-                                   too_long_too_short_calibration_weight=too_long_too_short_calibration_weight,
-                                   calibration=direction_calibration)
+        dmodel, _ = _fit_direction_head(df, train_pool[fit_mask], SEED + 5, GATING_DIRECTION_ITERATIONS, branch,
+                                        calib_rows, X_calib, **direction_head_options)
         p_ok, oof_raw[score_mask] = _predict_p_ok_and_raw_in_chunks(dmodel, score_df, score_pool[score_mask], branch)
         fires[score_mask] = p_ok < 0.5
     return fires, oof_raw
@@ -371,7 +401,8 @@ def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterat
         fold_groups: Per-row group labels for the out-of-fold gating split (``_out_of_fold_gate_fires``):
             the person for the exported model, the chromosome for the report's chromosome CV.
         branch: Feature contract (``features.BRANCH_QUICK`` / ``features.BRANCH_FULL``).
-        train_cap: Max rows per head fit (None = no cap).
+        train_cap: Max rows per head fit, besides a direction head's ``hom_ref_locus_direction_training_rows``
+            (None = no cap).
         iterations: ``(direction iterations, q-median iterations)``, e.g. ``ITERATIONS_BY_REGIME[regime]``.
         label: Prefix for progress lines.
         length_head_table: Optional ``(rows, pool, fold_groups)`` of another table of the same people (with ``t``)
@@ -401,53 +432,20 @@ def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterat
     Returns:
         ``(qreg, dmodel, feature_names, X_calib)``.
     """
-    motif = df["motif_size"].to_numpy(float)
-    y = df["dir_code"].to_numpy(int)
-    tr = direction_training_rows(df, train_pool, train_cap, hom_ref_locus_direction_training_rows,
-                                 quota_by_motif_size_category=quota_by_motif_size_category)
-    ca = calib_rows
-    Xca, _ = features.build_matrix(df.iloc[ca], branch)
-    print("  [%s] fit direction (%d iterations) on %d train (%.0f%% homopolymer) / %d calib ..."
-          % (label, iterations[0], tr.size, 100 * (motif[tr] == 1).mean(), ca.size), flush=True)
-    weights = direction_head_sample_weights(
-        df, tr, balance_too_long_and_too_short_by_called_size,
-        hom_ref_importance_weight=hom_ref_importance_weight,
-        target_hom_to_var_ratio=target_hom_to_var_ratio, spiked_sample_weight=spiked_sample_weight)
-    if hom_ref_importance_weight != "none" and weights is not None and "variant_locus" in df.columns:
-        vtr = df["variant_locus"].to_numpy(bool)[tr]
-        print("  [%s] hom-ref importance weighting (%s, target hom/var=%.3f): var_w=%.3f, hom_w=%.3f"
-              % (label, hom_ref_importance_weight, target_hom_to_var_ratio,
-                 float(weights[vtr].mean()) if vtr.any() else 0.0,
-                 float(weights[~vtr].mean()) if (~vtr).any() else 0.0), flush=True)
-    calibration_weights = None
-    if balance_too_long_and_too_short_by_called_size:
-        calibration_weights = too_long_too_short_balancing_weights(called_bp_of(df.iloc[ca]), y[ca])
-        for name, rows, row_weights in (("training", tr, weights), ("calibration", ca, calibration_weights)):
-            called_bp = called_bp_of(df.iloc[rows])
-            balanced = called_bp >= TOO_LONG_TOO_SHORT_BALANCING_CALLED_BP_BIN_EDGES[0]
-            print("  [%s] %s rows called %d bp or longer: %d; too-long rows weighted %s, too-short rows %s"
-                  % (label, name, TOO_LONG_TOO_SHORT_BALANCING_CALLED_BP_BIN_EDGES[0], int(balanced.sum()),
-                     sorted(set(np.round(row_weights[balanced & (y[rows] == features.TOO_LONG)], 2).tolist())),
-                     sorted(set(np.round(row_weights[balanced & (y[rows] == features.TOO_SHORT)], 2).tolist()))),
-                  flush=True)
-    Xtr, names = features.build_matrix(df.iloc[tr], branch)
-    dmodel = M.train_direction(Xtr, y[tr], Xca, y[ca], n_iter=iterations[0], sample_weight=weights,
-                               too_long_too_short_calibration_weight=calibration_weights,
-                               calibration=direction_calibration)
-    del Xtr
+    Xca, _ = features.build_matrix(df.iloc[calib_rows], branch)
+    direction_head_options = dict(
+        train_cap=train_cap, hom_ref_locus_rows=hom_ref_locus_direction_training_rows,
+        quota_by_motif_size_category=quota_by_motif_size_category,
+        balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
+        hom_ref_importance_weight=hom_ref_importance_weight, target_hom_to_var_ratio=target_hom_to_var_ratio,
+        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight)
+    dmodel, names = _fit_direction_head(df, train_pool, SEED, iterations[0], branch, calib_rows, Xca, label=label,
+                                        **direction_head_options)
 
     length_df, length_pool, length_groups = length_head_table or (df, train_pool, fold_groups)
     fires, oof_raw_proba = _out_of_fold_gate_fires(
-        df, train_pool, fold_groups, branch, train_cap, Xca, y[ca],
-        scored=(length_df, length_pool, length_groups),
-        hom_ref_locus_rows=hom_ref_locus_direction_training_rows,
-        quota_by_motif_size_category=quota_by_motif_size_category,
-        balance_too_long_and_too_short_by_called_size=(
-            balance_too_long_and_too_short_by_called_size),
-        too_long_too_short_calibration_weight=calibration_weights,
-        hom_ref_importance_weight=hom_ref_importance_weight,
-        target_hom_to_var_ratio=target_hom_to_var_ratio,
-        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight)
+        df, train_pool, fold_groups, branch, calib_rows, Xca, scored=(length_df, length_pool, length_groups),
+        direction_head_options=direction_head_options)
     firing_pool_positions = np.flatnonzero(fires)
     qtr = dataset.quota_sample(length_df["motif_size"].to_numpy(float), length_df["eh"].to_numpy(float),
                                length_pool[firing_pool_positions], train_cap, SEED + 6, quota_by_motif_size_category)
@@ -667,6 +665,11 @@ def settings_problem(settings):
                     "rows)")
     if settings["hom_ref_importance_weight"] != "none" and rows is None:
         return "hom_ref_importance_weight requires hom_ref_locus_direction_training_rows"
+    if (settings["full_nonspanning_balance_too_long_and_too_short_by_called_size"]
+            and settings["direction_calibration"] in ("logit", "full_logit")):
+        return ("full_nonspanning_balance_too_long_and_too_short_by_called_size weights only the isotonic calibration, "
+                "so it can't be combined with direction_calibration %s, which would ignore the weights"
+                % settings["direction_calibration"])
     return None
 
 
@@ -705,6 +708,11 @@ def parquet_subdirs_of(settings):
             else dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION[length_head_population])
 
 
+def training_parquet_subdirs(settings_list):
+    """The set of parquet subdirs (``parquet_subdirs_of``) that regimes with any of ``settings_list`` train from."""
+    return {s for settings in settings_list for s in parquet_subdirs_of(settings) if s}
+
+
 def fit_genotyping_regime_from_settings(genotyping_regime, data_dir, train_cap, settings, exclude_chroms=()):
     """``fit_genotyping_regime`` with a regime's settings (``{RECIPE_DEFAULTS key: value}``); the
     full_nonspanning_balance_too_long_and_too_short_by_called_size setting applies to the full_nonspanning regime only.
@@ -735,7 +743,8 @@ def main():
                                       "--spiked-sample-direction-weight / "
                                       "subset of --regimes (as _only_<regime>...) before the date")
     parser.add_argument("--train-cap", type=int, default=1_000_000,
-                        help="max train rows per genotyping_regime fit (0 = no cap)")
+                        help="max training rows of each head of a genotyping_regime fit; a direction head's "
+                             "--hom-ref-locus-direction-training-rows rows are drawn on top of it (0 = no cap)")
     parser.add_argument("--training-population", choices=sorted(dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION),
                         help="which assembled branch parquets to train on (dataset.py --training-population)")
     parser.add_argument("--length-head-training-population",
@@ -827,7 +836,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
     # Refuse to train on parquets that are missing or older than their upstream JSON/TSV sources.
-    for subdir in sorted({s for settings in settings_by_regime.values() for s in parquet_subdirs_of(settings) if s}):
+    for subdir in sorted(training_parquet_subdirs(settings_by_regime.values())):
         dataset.assert_parquets_up_to_date(args.data_dir, parquet_subdir=subdir)
 
     genotyping_regimes_json = {}

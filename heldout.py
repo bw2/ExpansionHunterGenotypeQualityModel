@@ -252,13 +252,11 @@ def _by_motif_size_category(acc):
 
 def _finalize(acc, n_samples):
     n = acc["n"]
-    per_sample_dip = acc.get("per_sample_diploid", {})
     per_sample = {}
     for s, totals in sorted(acc["per_sample"].items()):
         entry = dict(zip(("n", "sum_gated_abs_error", "homopolymer_n", "homopolymer_sum_gated_abs_error"), totals))
-        if s in per_sample_dip:
-            entry.update(dict(zip(("diploid_n", "diploid_sum_gated_abs_error", "homopolymer_diploid_n",
-                                   "homopolymer_diploid_sum_gated_abs_error"), per_sample_dip[s])))
+        entry.update(zip(("diploid_n", "diploid_sum_gated_abs_error", "homopolymer_diploid_n",
+                          "homopolymer_diploid_sum_gated_abs_error"), acc["per_sample_diploid"][s]))
         per_sample[s] = entry
     homopolymer, by_motif_size_category = _stratum_summary(acc, "h_"), _by_motif_size_category(acc)
     if n == 0:
@@ -417,20 +415,14 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
             chosen_loci_parts.append(elig_loci[sel])
 
         if any_capped:
-            chosen_rows = np.concatenate(chosen_parts) if chosen_parts else np.empty(0, dtype=np.int64)
-            chosen_loci = np.concatenate(chosen_loci_parts) if chosen_loci_parts else np.empty(0, dtype=object)
+            chosen_rows = np.concatenate(chosen_parts)
             # Also gather any homozygous rank-1 twin rows so dataset.label_and_filter folds their truth
             # into the kept rank-0 rows identically to full-load.
-            twin_rows = [twin_pos_by_locus[loc] for loc in chosen_loci if loc in twin_pos_by_locus]
-            if twin_rows:
-                all_rows = np.concatenate([chosen_rows, np.asarray(twin_rows, dtype=np.int64)])
-                orig_slot_unsorted = np.concatenate([
-                    np.arange(len(chosen_rows), dtype=np.int64),
-                    np.full(len(twin_rows), -1, dtype=np.int64),
-                ])
-            else:
-                all_rows = chosen_rows
-                orig_slot_unsorted = np.arange(len(chosen_rows), dtype=np.int64)
+            twin_rows = np.asarray([twin_pos_by_locus[loc] for loc in np.concatenate(chosen_loci_parts)
+                                    if loc in twin_pos_by_locus], dtype=np.int64)
+            all_rows = np.concatenate([chosen_rows, twin_rows])
+            orig_slot_unsorted = np.concatenate([np.arange(len(chosen_rows), dtype=np.int64),
+                                                 np.full(len(twin_rows), -1, dtype=np.int64)])
 
             order = np.argsort(all_rows)
             sorted_rows = all_rows[order]
@@ -449,8 +441,7 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
                 b_start = b_end
                 if pos >= n_sel:
                     break
-            df_sorted = (pa.Table.from_batches(batches).to_pandas()
-                         if batches else pd.DataFrame(columns=read_cols))
+            df_sorted = pa.Table.from_batches(batches).to_pandas()
             df_sorted["_sample_slot"] = sorted_slot
             df_labeled, _ = dataset.label_and_filter(df_sorted, keep_hom_twin_true=True)
             df_labeled = df_labeled.sort_values("_sample_slot", kind="mergesort").drop(

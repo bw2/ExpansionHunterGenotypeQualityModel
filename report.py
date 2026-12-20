@@ -26,6 +26,7 @@ Determinism: ``SEED``.
 
 import argparse
 import base64
+import glob
 import html
 import io
 import json
@@ -473,6 +474,11 @@ def evaluate_genotyping_regime(genotyping_regime, data_dir, folds, train_cap, ho
         # Recorded so a re-render from this cache describes the pool it came from, whatever --data-dir it is given.
         "pool": _pool_fingerprint(data_dir),
         "spiked_training_samples": dataset.holds_spiked_samples(data_dir),
+        # The truth releases of the real samples' parquets, whose rows are the ones the CV scores (spiked rows are
+        # only trained on).
+        TRUTH_RELEASES_KEY: _truth_releases(
+            [p for p in glob.glob(os.path.join(data_dir, dataset.SOURCE_SUBDIR, "*.parquet"))
+             if not dataset.is_spiked_sample(os.path.basename(p)[:-len(".parquet")])]),
         "q": metrics.q_metrics(oof["eh"], oof["true"], oof["true_pred"], oof["t"], oof["t_pred"],
                                oof["tol_repeats"]),
         "direction": metrics.direction_metrics(
@@ -544,6 +550,29 @@ def _pool_fingerprint(data_dir):
             stat = os.stat(parquet)
             fingerprint[src] = [pq.ParquetFile(parquet).metadata.num_rows, stat.st_size, stat.st_mtime_ns]
     return fingerprint
+
+
+def _truth_releases(parquets):
+    """Returns the sorted names of the truth-genotypes releases (folders like ``dataset.TRUTH_GENOTYPES_ROOT``'s) that
+    ``parquets`` were joined with, read from the record of sources next to each resolved parquet
+    (``dataset._sources_record_path``). A parquet whose record is missing or names no truth-genotypes TSV adds ""
+    (unrecorded), and so does an empty ``parquets``."""
+    releases = set()
+    for path in parquets:
+        record_path = dataset._sources_record_path(os.path.realpath(path))
+        remotes = []
+        if os.path.exists(record_path):
+            with open(record_path) as f:
+                remotes = [r for r in json.load(f).get("cloud_versions", {})
+                           if r.endswith(".tandem_repeat_genotypes.tsv.gz")]
+        # Each remote is <truth root>/<release>/<sample>/<sample>.tandem_repeat_genotypes.tsv.gz.
+        releases.update([r.split("/")[-3] for r in remotes] or [""])
+    return sorted(releases) or [""]
+
+
+def _truth_releases_html(releases):
+    """Names the truth ``releases`` (``_truth_releases``) in the report, "" as an unrecorded release."""
+    return " and ".join("<code>%s</code>" % html.escape(r) if r else "<b>an unrecorded release</b>" for r in releases)
 
 
 def _trained_on_spiked_samples(results):
@@ -1500,6 +1529,9 @@ def _holdout_table(holdout):
 # heldout.SAMPLES, since a partial build scores fewer samples.
 # The key under which report.py records, in each dataset's eval and stacked JSON, the input tree they were made from.
 EVAL_TREE_KEY = "eval_tree"
+# The key under which report.py records, in each dataset's eval and stacked JSON and in each regime's cross-validation
+# results, the truth releases (``_truth_releases``) of the parquets they scored.
+TRUTH_RELEASES_KEY = "truth_releases"
 DATASETS = [("heldout_hprc", "held-out HPRC"),
             ("hg002_genome", "HG002 genome (31x, a training sample)")]
 
@@ -1599,7 +1631,8 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
 
     The section's note names, by folder name only, the held-out evaluation tree (one per ExpansionHunter
     extraction and truth version) recorded in the held-out artifacts (``_heldout_eval_tree_note``);
-    ``heldout_eval_data_dir`` is only compared against it.
+    ``heldout_eval_data_dir`` is only compared against it. Another note names each dataset's truth releases as
+    recorded in its artifacts (``TRUTH_RELEASES_KEY``), and artifacts without that record as an unrecorded release.
 
     Every plot carries a <b>Dataset</b> pill (the held-out HPRC samples, counted from the loaded
     artifact, / HG002 genome 31x) and the <b>Homopolymers</b> pill; the accuracy-by-size stacked-bar additionally gets
@@ -1685,6 +1718,10 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
     if any(k == "heldout_hprc" for k, _ in present):
         parts.append(_heldout_eval_tree_note(
             [store["heldout_hprc"] for store in (evals, stacked) if "heldout_hprc" in store], heldout_eval_data_dir))
+    parts.append("<p class='note'><b>Truth set</b> of each dataset: %s.</p>" % "; ".join(
+        "<b>%s</b>, %s" % (html.escape(label), _truth_releases_html(sorted(
+            {t for store in (evals, stacked) if key in store for t in store[key].get(TRUTH_RELEASES_KEY, [""])})))
+        for key, label in present))
 
     # --- accuracy by true allele size (str-truth-set-v2 stacked-bar replica) ---
     abs_imgs = {}
@@ -1887,6 +1924,8 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
     ``spiked_training_samples`` says whether the training folder holds spiked samples
     (``dataset.holds_spiked_samples``), which the training-data description then covers; None
     (``_trained_on_spiked_samples``) warns instead that the cross-validation metrics may include spiked rows.
+    The truth-set note names the truth releases recorded in ``results`` (``TRUTH_RELEASES_KEY``), and a regime
+    without that record as an unrecorded release.
     """
     css = ("body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:40px;"
            "color:#222;max-width:1180px}h1{font-size:22px}h2{font-size:17px;margin-top:34px;"
@@ -1963,7 +2002,8 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "of cross-validation calibration and testing, so the cross-validation metrics below may include spiked "
         "rows. Re-run <code>python3 report.py</code> to recompute them.</p>"
         if spiked_training_samples is None else "",
-        "<p class='note'><b>Truth set:</b> <code>%s</code> (TRExplorer v2.1 catalog). Per-allele true "
+        "<p class='note'><b>Truth set</b> of the cross-validation: %s (TRExplorer v2.1 catalog; each dataset "
+        "evaluation below names its own). Per-allele true "
         "repeat counts (and repeat purity) are derived from haplotype-resolved long-read genome "
         "assemblies of the same samples (HG002, CHM1&ndash;CHM13 and the HPRC samples) aligned with "
         "DipCall, giving the true repeat number at each tandem-repeat locus; a repeat insertion that "
@@ -1975,7 +2015,8 @@ def render_html(results, mae_png, importance_png, ablation_png, model_path, out_
         "loci where the sample is homozygous for the reference allele are left out (a model trained with "
         "<code>train.py --training-population all_loci</code> also saw a sample of those). Truth repeat purity "
         "is not used as a training filter, but is available below as an opt-in <b>Repeat Purity "
-        "Filter</b> stratification pill.</p>" % html.escape(os.path.basename(dataset.TRUTH_GENOTYPES_ROOT)),
+        "Filter</b> stratification pill.</p>"
+        % _truth_releases_html(sorted({t for r in results for t in r.get(TRUTH_RELEASES_KEY, [""])})),
         "<p class='note'>Held-out accuracy is measured by 5-fold cross validation: "
         "each fold trains on 17-18 chromosomes with the fitting steps of <code>train.py</code>'s default "
         "recipe (variant-locus rows, the per-allele 3-class label with the fixed tolerance tiers, quota "
@@ -2173,13 +2214,18 @@ def _maybe_regenerate_dataset_artifacts(args):
         except RuntimeError as e:
             print("  WARNING: %s skipped -- %s" % (label, e), flush=True)
             continue
-        # Record which input tree the artifacts came from, so a later re-render names it
-        # (_heldout_eval_tree_note) rather than whatever tree that run is pointed at.
+        # Record which input tree the artifacts came from and the truth releases of the parquets they scored, so a
+        # later re-render names them (_heldout_eval_tree_note, build_dataset_sections) rather than whatever tree
+        # that run is pointed at.
         tree = os.path.realpath(args.heldout_eval_data_dir if key == "heldout_hprc" else args.data_dir)
+        truth_releases = _truth_releases(
+            p for p in gen_datasets.datasets(args.data_dir, args.heldout_eval_data_dir)[key]["parquets"]
+            if os.path.exists(p))
         for name in ("eval_%s.json" % key, "stacked_%s.json" % key):
             with open(os.path.join(args.out_dir, name)) as f:
                 artifact = json.load(f)
             artifact[EVAL_TREE_KEY] = tree
+            artifact[TRUTH_RELEASES_KEY] = truth_releases
             with open(os.path.join(args.out_dir, name), "w") as f:
                 json.dump(artifact, f)
 

@@ -534,7 +534,8 @@ def rebuild_command_for(path):
     (``_build_mark_and_assemble_commands``), assembling the training populations the folder already has; no
     ``--force``, since a plain run already rebuilds an off-contract per-source parquet (``_parquet_reusable``). A
     spiked sample's parquet (``is_spiked_sample``) comes from
-    ``simulated_expansions/spike_in_expansions.py tables`` in its work folder, and one built with the
+    ``simulated_expansions/spike_in_expansions.py tables`` in its work folder, with ``--analysis-mode seeking`` for one
+    in a ``tables_seeking/`` folder (where that mode's tables, named for it, are written), and one built with the
     homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) from
     ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (the plain builders would replace it
     with a plain e90307c table).
@@ -547,7 +548,8 @@ def rebuild_command_for(path):
     keep_hom_ref_loci = parquet_keeps_hom_ref_loci(path)
     if is_spiked_sample(sample):
         return ("python3 simulated_expansions/spike_in_expansions.py tables --work-dir <the work folder of its spiked "
-                "samples>, then train_model.sh (or simulated_expansions/add_to_training_tables.py)")
+                "samples>%s, then train_model.sh (or simulated_expansions/add_to_training_tables.py)"
+                % (" --analysis-mode seeking" if os.path.basename(subdir) == "tables_seeking" else ""))
     if built_with_homopolymer_handoff_fix(path):
         return ("python3 build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly %s %s <the other "
                 "output folder and the --current-*/--old-* folders it was built from> (after rebuilding the per-source "
@@ -891,6 +893,13 @@ HOM_REF_KEEP_RATE_BY_CALLED_SIZE_BIN = {
     eh_json.BRANCH_FULL: (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
 }
 
+# The hash that samples the hom-ref loci (``_locus_hash_fraction``), which ``extract_rows_and_join_truth`` records
+# under HOM_REF_LOCI_SAMPLING_ATTR in the ``attrs`` of a table built with ``keep_hom_ref_loci`` (pandas writes them
+# into the parquet's metadata). A parquet that records another hash, or none, holds other hom-ref loci than one built
+# now, so an all-loci build rebuilds it and the all-loci assembly refuses it (``lacks_current_all_loci_sample``).
+HOM_REF_LOCI_SAMPLING_ATTR = "hom_ref_loci_sampling"
+HOM_REF_LOCI_SAMPLING = "blake2b-48"
+
 
 def _locus_hash_fraction(locus_id, individual):
     """A number in [0, 1) fixed for each (individual, LocusId) pair.
@@ -901,6 +910,7 @@ def _locus_hash_fraction(locus_id, individual):
     digest of the whole key (exact in a float, so below 1), which makes different people's samples independent. A CRC
     would not: it is linear in the key's bits, so for names and LocusIds of equal lengths two people's values at a
     locus differ by the same XOR at every locus, and their samples overlap far more (or less) than by chance.
+    ``HOM_REF_LOCI_SAMPLING`` names this hash, and must change whenever it does.
     """
     return int.from_bytes(hashlib.blake2b(("all-loci|%s|%s" % (individual, locus_id)).encode(),
                                           digest_size=6).digest(), "big") / 2.0 ** 48
@@ -992,8 +1002,9 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     Raises if no JSON row falls on a variant truth locus, which would mean the two disagree on LocusIds,
     or if too many truth loci have no JSON record (``_assert_catalog_agreement``).
 
-    With ``keep_hom_ref_loci``, a sample of the hom-ref truth loci is kept too, and every row gets the
-    all-loci columns (see ``_kept_rows_of_locus``). Rows are grouped by locus as
+    With ``keep_hom_ref_loci``, a sample of the hom-ref truth loci is kept too, every row gets the
+    all-loci columns (see ``_kept_rows_of_locus``), and the table's ``attrs`` name the hash that sampled them
+    (``HOM_REF_LOCI_SAMPLING``), which a parquet written from it keeps. Rows are grouped by locus as
     they stream, so a locus is kept or dropped whole. With ``keep_all_hom_ref_loci`` (used for
     small targeted panels such as simulated-expansion matched controls), 100% of called hom-ref loci
     are kept rather than hash-thinned at 2%.
@@ -1076,10 +1087,13 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     if not variant_chunks:
         # Nothing to join truth onto: every locus of this sample is hom-ref. The hom-ref rows already carry the
         # columns the join adds ("true", "purity", "is_negative_locus"), so the table matches the other samples'.
-        return pd.concat(hom_ref_chunks, ignore_index=True) if hom_ref_chunks else pd.DataFrame()
-    merged = _join_truth(pd.concat(variant_chunks, ignore_index=True), truth_df)
-    if hom_ref_chunks:
-        merged = pd.concat([merged] + hom_ref_chunks, ignore_index=True)
+        merged = pd.concat(hom_ref_chunks, ignore_index=True) if hom_ref_chunks else pd.DataFrame()
+    else:
+        merged = _join_truth(pd.concat(variant_chunks, ignore_index=True), truth_df)
+        if hom_ref_chunks:
+            merged = pd.concat([merged] + hom_ref_chunks, ignore_index=True)
+    if keep_hom_ref_loci:
+        merged.attrs[HOM_REF_LOCI_SAMPLING_ATTR] = HOM_REF_LOCI_SAMPLING
     return merged
 
 
@@ -1090,6 +1104,18 @@ def lacks_all_loci_columns(parquet_path, keep_hom_ref_loci):
     holds every variant-locus row, and ``assemble_branch`` keeps only those for the variant-only recipe.
     """
     return keep_hom_ref_loci and os.path.exists(parquet_path) and not parquet_keeps_hom_ref_loci(parquet_path)
+
+
+def lacks_current_all_loci_sample(parquet_path, keep_hom_ref_loci):
+    """True when an all-loci build or assembly (``keep_hom_ref_loci``) finds an existing parquet without the hom-ref
+    loci the current hash samples: one built without hom-ref loci (``lacks_all_loci_columns``), or with them sampled by
+    a hash other than ``HOM_REF_LOCI_SAMPLING`` (what its metadata records; see ``extract_rows_and_join_truth``).
+
+    The variant-locus rows do not depend on the hash, so a variant-only build or assembly still uses such a parquet.
+    """
+    return lacks_all_loci_columns(parquet_path, keep_hom_ref_loci) or (
+        keep_hom_ref_loci and parquet_keeps_hom_ref_loci(parquet_path)
+        and pd.read_parquet(parquet_path, columns=[]).attrs.get(HOM_REF_LOCI_SAMPLING_ATTR) != HOM_REF_LOCI_SAMPLING)
 
 
 def parquet_keeps_hom_ref_loci(parquet_path):
@@ -1150,7 +1176,7 @@ def build_per_source_parquet(out_path, sample, sample_label, row_sample_id, sour
     # still detect that the inputs it would otherwise silently keep trusting have moved on. Deletes any
     # locally-stale (bucket-newer / content-changed) copy so _download re-fetches it below.
     _check_freshness(source_desc, sources)
-    if _parquet_reusable(out_path, sources, force or lacks_all_loci_columns(out_path, keep_hom_ref_loci)):
+    if _parquet_reusable(out_path, sources, force or lacks_current_all_loci_sample(out_path, keep_hom_ref_loci)):
         return None
 
     print("    %s: %d JSON file(s) + 1 truth TSV + 1 high-confidence BED" % (source_desc, len(json_remote)), flush=True)
@@ -1236,20 +1262,26 @@ def assert_parquets_were_checked_against_short_reads(paths, accepted_judging_rul
             command = check_truth_genotypes_against_short_reads_command("<its training data folder>", folder)
         else:
             command = check_truth_genotypes_against_short_reads_command(folder, heldout_data_dir_of(folder))
+        keep_every_truth_label = ("keep every truth label (dataset.py --keep-truth-labels-contradicted-by-short-reads; "
+                                  "for heldout.py, leave out --drop-truth-labels-contradicted-by-short-reads)")
+        # A folder with spiked samples is assembled by simulated_expansions/add_to_training_tables.py (dataset.py
+        # refuses it), which always leaves out the contradicted labels but can accept an earlier judging rule's marks.
+        spiked = holds_spiked_samples(folder)
         if stale and not unmarked:
             raise RuntimeError(
                 "%d per-source parquet(s) were marked with a judging rule other than the current one (%s): %s. Mark "
-                "them again with `%s`, or keep every truth label (dataset.py "
-                "--keep-truth-labels-contradicted-by-short-reads; for heldout.py, leave out "
-                "--drop-truth-labels-contradicted-by-short-reads)."
-                % (len(stale), rule, ", ".join(stale[:5]) + (" ..." if len(stale) > 5 else ""), command))
+                "them again with `%s`, or %s."
+                % (len(stale), rule, ", ".join(stale[:5]) + (" ..." if len(stale) > 5 else ""), command,
+                   "keep their marks (simulated_expansions/add_to_training_tables.py%s)"
+                   % "".join(" --accept-judging-rule %s" % r for r in sorted(
+                       {truth_check.parquet_check_record(p)["judging_rule"] for p in stale}))
+                   if spiked else keep_every_truth_label))
         raise RuntimeError(
             "%d per-source parquet(s) lack the %s column (never marked, or rebuilt since): %s. Mark them with "
-            "`%s` (first launch the measuring jobs without --mark if it reports people as not measured), or keep "
-            "every truth label (dataset.py --keep-truth-labels-contradicted-by-short-reads; for heldout.py, leave out "
-            "--drop-truth-labels-contradicted-by-short-reads)."
+            "`%s` (first launch the measuring jobs without --mark if it reports people as not measured)%s."
             % (len(unmarked), TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN,
-               ", ".join(unmarked[:5]) + (" ..." if len(unmarked) > 5 else ""), command))
+               ", ".join(unmarked[:5]) + (" ..." if len(unmarked) > 5 else ""), command,
+               "" if spiked else ", or " + keep_every_truth_label))
 
 
 def _relabel_hom_calls_from_dropped_twins(df, valid_before_own_filter, no_own_metrics, eh, true, motif,
@@ -1679,11 +1711,13 @@ def assemble_branch(data_dir, branch, subdir, training_population="variant_loci"
     if drop_truth_contradicted_by_short_reads:
         assert_parquets_were_checked_against_short_reads(parts, accepted_judging_rules)
     if training_population == "all_loci":
-        without_all_loci_columns = [p for p in parts if lacks_all_loci_columns(p, keep_hom_ref_loci=True)]
-        if without_all_loci_columns:
-            raise RuntimeError("%d per-source parquet(s) were built without hom-ref loci, so the all-loci "
-                               "population cannot be assembled; rebuild with --keep-hom-ref-loci: %s"
-                               % (len(without_all_loci_columns), ", ".join(without_all_loci_columns[:5])))
+        without_all_loci_sample = [p for p in parts if lacks_current_all_loci_sample(p, keep_hom_ref_loci=True)]
+        if without_all_loci_sample:
+            raise RuntimeError("%d per-source parquet(s) were built without hom-ref loci, or with them sampled by "
+                               "another hash than %s, so the all-loci population cannot be assembled; rebuild with "
+                               "--keep-hom-ref-loci: %s"
+                               % (len(without_all_loci_sample), HOM_REF_LOCI_SAMPLING,
+                                  ", ".join(without_all_loci_sample[:5])))
     import pyarrow.parquet as pq
     cap_rows = (_cap_all_loci_rows_per_genotyping_regime if training_population == "all_loci"
                 else _cap_rows_per_genotyping_regime)
@@ -1919,7 +1953,8 @@ def main():
     parser.add_argument("--force", action="store_true", help="rebuild even if parquets exist")
     parser.add_argument("--keep-hom-ref-loci", action="store_true",
                         help="also keep a sample of the loci where the truth equals the reference, with the "
-                             "all-loci columns; parquets built without them are rebuilt")
+                             "all-loci columns; parquets built without them, or with them sampled by another hash, "
+                             "are rebuilt")
     parser.add_argument("--training-population", choices=sorted(BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION),
                         action="append",
                         help="which branch parquets to assemble: variant_loci (today's recipe, data/parquet/) "

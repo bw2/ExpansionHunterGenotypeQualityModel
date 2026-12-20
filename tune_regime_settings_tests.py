@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -66,6 +67,17 @@ class IsSimulatedAlleleTest(unittest.TestCase):
         np.testing.assert_array_equal(self._is_simulated_allele(rows),
                                       [True, False, True, True, True, False, False, False, False, False])
 
+    def test_a_samples_tables_of_both_analysis_modes_take_its_manifest_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            manifest = os.path.join(d, "manifest.tsv")
+            pd.DataFrame([["P_spiked_1", "P", "FMR1", 1, 50, None, 29]], columns=self.MANIFEST_COLUMNS).to_csv(
+                manifest, sep="\t", index=False)
+            # P_spiked_1000001: the seeking-mode table of P_spiked_1 (spike_in_expansions.table_label)
+            rows = pd.DataFrame([("P_spiked_1", "FMR1", 50.0), ("P_spiked_1", "FMR1", 29.0),
+                                 ("P_spiked_1000001", "FMR1", 50.0), ("P_spiked_1000001", "FMR1", 29.0)],
+                                columns=["individual", "locus_id", "true"]).assign(is_spiked=True)
+            np.testing.assert_array_equal(tune.is_simulated_allele(rows, [manifest]), [True, False, True, False])
+
     def test_refuses_a_spiked_sample_that_no_manifest_lists(self):
         rows = pd.DataFrame([("Q_spiked_1", "FMR1", 50.0)], columns=["individual", "locus_id", "true"])
         with self.assertRaisesRegex(ValueError, "1 spiked samples are in no --manifest-tsv, such as Q_spiked_1"):
@@ -100,11 +112,39 @@ class ChooseTest(unittest.TestCase):
         metrics["weighted"]["F"] = 0.01
         self.assertEqual(tune.choose(metrics, self.CANDIDATES), "weighted")
 
+    def test_the_last_tie_break_counts_only_the_settings_that_differ_from_the_defaults(self):
+        candidates = {"two_changes": {"direction_calibration": "full_logit", "spiked_sample_direction_weight": 20},
+                      "one_change_and_two_defaults": {"hom_ref_importance_weight": "none",
+                                                      "quota_by_motif_size_category": False,
+                                                      "direction_calibration": "full_logit"}}
+        metrics = {n: {"M_nh": 6.0, "M_h": 0.6, "E": 0.03, "F": 0.02} for n in candidates}
+        self.assertEqual(tune.choose(metrics, candidates), "one_change_and_two_defaults")
+
     def test_refuses_to_choose_when_no_candidate_is_within_one_percent_of_both_best_maes(self):
         metrics = {"plain": {"M_nh": 1.00, "M_h": 1.02, "E": 0.1, "F": 0.02},
                    "weighted": {"M_nh": 1.02, "M_h": 1.00, "E": 0.1, "F": 0.02}}
         with self.assertRaisesRegex(ValueError, "no candidate is within 1% of both the best M_nh"):
             tune.choose(metrics, self.CANDIDATES)
+
+
+class MainTest(unittest.TestCase):
+    def test_checks_the_regimes_tables_before_reading_any_rows(self):
+        checked = []
+        with tempfile.TemporaryDirectory() as d:
+            candidates = os.path.join(d, "candidates.json")
+            with open(candidates, "w") as f:
+                json.dump({"full_spanning": {"plain": {}, "full_logit": {"direction_calibration": "full_logit"}}}, f)
+            with mock.patch("sys.argv", ["tune_regime_settings.py", "--data-dir", d, "--regime", "full_spanning",
+                                         "--candidates", candidates, "--manifest-tsv", "manifest.tsv",
+                                         "--out-dir", d]), \
+                 mock.patch.object(tune.dataset, "assert_parquets_up_to_date",
+                                   side_effect=lambda *args, **kwargs: checked.append((args, kwargs))), \
+                 mock.patch.object(tune, "test_rows", side_effect=RuntimeError("rows read")), \
+                 self.assertRaisesRegex(RuntimeError, "rows read"):
+                tune.main()
+        # The candidates' variant-locus table, and the all-loci table the folds are scored on, of the regime's branch
+        self.assertEqual(checked, [((d,), {"branches": ("full",), "parquet_subdir": subdir})
+                                   for subdir in ("parquet", "parquet_all_loci")])
 
 
 if __name__ == "__main__":

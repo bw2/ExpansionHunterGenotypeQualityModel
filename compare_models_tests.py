@@ -1,5 +1,7 @@
 """Tests for compare_models' per-sample paired comparison helpers."""
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -114,6 +116,17 @@ class MotifSizeCategoryComparisonTest(unittest.TestCase):
         new, _ = self._result({"3": 1.0}, raw=2.5)
         with self.assertRaisesRegex(ValueError, "quick, motif size 3"):
             compare_models.paired_gated_mae_by_motif_size_category(prev, new, samples)
+
+    def test_a_zero_prev_mae_prints_its_change_as_not_applicable(self):
+        prev, samples = self._result({"1": 0.0, "3": 0.0, "4": 2.0})
+        new, _ = self._result({"1": 0.0, "3": 0.5, "4": 1.0})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            compare_models.print_motif_size_category_comparison(
+                compare_models.paired_gated_mae_by_motif_size_category(prev, new, samples))
+        lines = [line.split() for line in out.getvalue().splitlines() if line.split()[:1] == ["quick"]]
+        self.assertEqual([(line[1], line[5], line[6]) for line in lines],
+                         [("1", "N/A", "+0.0000"), ("3", "N/A", "+0.5000"), ("4", "-50.0%", "-1.0000")])
 
 
 class StaleShortReadMarksTest(unittest.TestCase):

@@ -8,7 +8,9 @@
 #   1. assemble -- simulated_expansions/add_to_training_tables.py links BASE_DATA_DIR's per-source parquets and the
 #                  spiked samples' parquets of every SPIKED_TABLES_DIRS folder into DATA_DIR, then assembles its
 #                  variant-locus and all-loci training tables.
-#   2. train    -- one train.py --recipe RECIPE run, drawing up to TRAIN_CAP training rows per regime, writes MODEL_OUT.
+#   2. train    -- one train.py --recipe RECIPE run, writes MODEL_OUT. Each head of a regime trains on up to TRAIN_CAP
+#                  rows; where RECIPE sets hom_ref_locus_direction_training_rows, the direction head also trains on up
+#                  to that many rows at loci where the truth equals the reference, beyond TRAIN_CAP.
 #   3. report   -- report.py: 5-fold chromosome-clean cross-validation and the HTML report. The cross-validation fits
 #                  train.py's default recipe, not RECIPE; the report's held-out HPRC section (HELDOUT_DATA_DIR's
 #                  samples) and HG002 genome section (a training sample) score MODEL_OUT itself.

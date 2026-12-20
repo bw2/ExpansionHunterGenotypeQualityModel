@@ -121,8 +121,9 @@ class OutOfFoldGateOnAnotherTableTest(unittest.TestCase):
         with mock.patch.object(train.features, "build_matrix", side_effect=lambda df, branch, names=None: (df, names)), \
              mock.patch.object(train.M, "train_direction", side_effect=fake_train_direction), \
              mock.patch.object(train, "_predict_p_ok_and_raw_in_chunks", side_effect=fake_p_ok_and_raw):
-            fires, oof_raw = train._out_of_fold_gate_fires(fit_df, fit_pool, fit_groups, "quick", None, None, None,
-                                                           scored=(score_df, score_pool, score_groups))
+            fires, oof_raw = train._out_of_fold_gate_fires(fit_df, fit_pool, fit_groups, "quick", fit_pool[:0], None,
+                                                           scored=(score_df, score_pool, score_groups),
+                                                           direction_head_options={"train_cap": None})
         self.assertEqual(fires.size, len(score_df))
         self.assertTrue(fires.all())
         np.testing.assert_array_equal(oof_raw[:, 1], score_pool)   # each row's out-of-fold probabilities, in place
@@ -478,11 +479,26 @@ class RecipeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires hom_ref_locus_direction_training_rows"):
             train.regime_settings_from_recipe({"quick": {"hom_ref_importance_weight": "ratio"}})
 
+    def test_refuses_balancing_with_a_logit_calibration_which_would_ignore_the_calibration_weights(self):
+        balanced = {"full_nonspanning_balance_too_long_and_too_short_by_called_size": True}
+        for calibration in ("logit", "full_logit"):
+            with self.assertRaisesRegex(ValueError, "weights only the isotonic calibration"):
+                train.regime_settings_from_recipe(
+                    {"full_nonspanning": dict(balanced, direction_calibration=calibration)})
+            with mock.patch("sys.argv", ["train.py", "--full-nonspanning-balance-too-long-and-too-short-by-called-size",
+                                         "--direction-calibration", calibration]), \
+                 mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                train.main()
+        for calibration in ("isotonic", None):
+            settings = train.regime_settings_from_recipe(
+                {"full_nonspanning": dict(balanced, direction_calibration=calibration)})["full_nonspanning"]
+            self.assertEqual(settings["direction_calibration"], calibration)
+
     def test_fit_genotyping_regime_gets_each_setting_and_balances_only_full_nonspanning(self):
         settings = dict(self.DEFAULTS, training_population="all_loci", length_head_training_population="variant_loci",
                         hom_ref_locus_direction_training_rows=500, quota_by_motif_size_category=True,
                         full_nonspanning_balance_too_long_and_too_short_by_called_size=True,
-                        hom_ref_importance_weight="sqrt_ratio", direction_calibration="full_logit",
+                        hom_ref_importance_weight="sqrt_ratio", direction_calibration="isotonic",
                         spiked_sample_direction_weight=20.0)
         population = train.dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION
         for regime in features.GENOTYPING_REGIMES:
@@ -493,7 +509,7 @@ class RecipeTest(unittest.TestCase):
                 length_head_parquet_subdir=population["variant_loci"], hom_ref_locus_direction_training_rows=500,
                 quota_by_motif_size_category=True,
                 balance_too_long_and_too_short_by_called_size=regime == features.GENOTYPING_REGIME_FULL_NONSPANNING,
-                hom_ref_importance_weight="sqrt_ratio", direction_calibration="full_logit", spiked_sample_weight=20.0,
+                hom_ref_importance_weight="sqrt_ratio", direction_calibration="isotonic", spiked_sample_weight=20.0,
                 exclude_chroms={"1"})
 
 

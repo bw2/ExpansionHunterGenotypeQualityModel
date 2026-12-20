@@ -230,6 +230,20 @@ class BuildDatasetSectionsTest(unittest.TestCase):
         self.assertIn("Accuracy by dataset", html)
         self.assertNotIn("Accuracy table", html)
 
+    def test_names_the_truth_release_each_dataset_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            stacked = StackedHasEveryPillOptionTest._stacked([k for k, _, _ in ABS.POK_VARIANTS])
+            with open(os.path.join(d, "stacked_hg002_genome.json"), "w") as f:
+                json.dump(dict(stacked, **{R.TRUTH_RELEASES_KEY: ["release_a"]}), f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                html = R.build_dataset_sections(d, regenerate=False)
+            self.assertIn("<b>Truth set</b> of each dataset: <b>HG002 genome", html)
+            self.assertIn("<code>release_a</code>", html)
+            with open(os.path.join(d, "stacked_hg002_genome.json"), "w") as f:
+                json.dump(stacked, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIn("an unrecorded release", R.build_dataset_sections(d, regenerate=False))
+
 
 class ImgToggleTest(unittest.TestCase):
     def test_both_missing_is_empty(self):
@@ -439,6 +453,60 @@ class HeldoutEvalTreeNoteTest(unittest.TestCase):
         self.assertIn("provenance is unknown", note)
 
 
+def _write_parquet_with_truth_record(path, release):
+    """Writes a stand-in parquet and its record of sources naming ``release``'s truth-genotypes TSV."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").close()
+    with open(R.dataset._sources_record_path(path), "w") as f:
+        json.dump({"cloud_versions": {
+            "gs://b/tool_genotype_quality/%s/S/S.tandem_repeat_genotypes.tsv.gz" % release: [None, 1.0],
+            "gs://b/S/S.dip.bed.gz": ["x", 1.0]}}, f)
+
+
+class TruthReleasesTest(unittest.TestCase):
+    def test_reads_the_record_next_to_each_resolved_parquet(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write_parquet_with_truth_record(os.path.join(d, "a", "real_quick", "S1.parquet"), "release_a")
+            _write_parquet_with_truth_record(os.path.join(d, "b", "real_43", "S2.parquet"), "release_b")
+            os.symlink(os.path.join(d, "b", "real_43", "S2.parquet"), os.path.join(d, "a", "real_quick", "S2.parquet"))
+            open(os.path.join(d, "a", "real_quick", "S3.parquet"), "w").close()  # no record
+            self.assertEqual(R._truth_releases([os.path.join(d, "a", "real_quick", "S1.parquet"),
+                                                os.path.join(d, "a", "real_quick", "S2.parquet")]),
+                             ["release_a", "release_b"])
+            self.assertEqual(R._truth_releases([os.path.join(d, "a", "real_quick", "S1.parquet"),
+                                                os.path.join(d, "a", "real_quick", "S3.parquet")]),
+                             ["", "release_a"])
+        self.assertEqual(R._truth_releases([]), [""])
+
+    def test_html_names_an_unrecorded_release_explicitly(self):
+        self.assertEqual(R._truth_releases_html(["release_a"]), "<code>release_a</code>")
+        self.assertIn("an unrecorded release", R._truth_releases_html(["", "release_a"]))
+
+    def test_regenerated_dataset_artifacts_record_the_truth_releases_of_their_parquets(self):
+        import argparse
+        from unittest import mock
+        import gen_datasets
+
+        def fake_generate(key, model_path, out_dir, **kwargs):
+            if key != "hg002_genome":
+                return 0
+            for name in ("eval_%s.json" % key, "stacked_%s.json" % key):
+                with open(os.path.join(out_dir, name), "w") as f:
+                    json.dump({}, f)
+            return 1
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = os.path.join(d, "data")
+            _write_parquet_with_truth_record(os.path.join(data_dir, "real_quick", "HG002_31x.parquet"), "release_a")
+            args = argparse.Namespace(skip_heldout_samples=False, render_text_only=False, model="m.json.gz",
+                                      out_dir=d, data_dir=data_dir, heldout_eval_data_dir=os.path.join(d, "heldout"))
+            with mock.patch.object(gen_datasets, "generate", fake_generate), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                R._maybe_regenerate_dataset_artifacts(args)
+            for name in ("eval_hg002_genome.json", "stacked_hg002_genome.json"):
+                with open(os.path.join(d, name)) as f:
+                    self.assertEqual(json.load(f)[R.TRUTH_RELEASES_KEY], ["release_a"])
+
+
 class DirAblationTest(unittest.TestCase):
     """The direction-head ablation's pure pieces (the fitting loop itself needs a real pool)."""
 
@@ -631,6 +699,21 @@ class RenderHtmlTest(unittest.TestCase):
                 self.assertEqual("Simulated expansions:" in html, spiked is not False)
                 self.assertEqual("come from real samples only" in html, spiked is True)
                 self.assertEqual("may include spiked rows" in html, spiked is None)
+
+    def test_truth_set_is_the_one_the_cached_cross_validation_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            png = os.path.join(d, "p.png")
+            _write_png(png)
+            out_html = os.path.join(d, "report.html")
+            results = [dict(r, **{R.TRUTH_RELEASES_KEY: ["release_a"]}) for r in _fake_results()]
+            R.render_html(results, png, png, png, "m.json.gz", out_html)
+            with open(out_html) as f:
+                html = f.read()
+            self.assertIn("<b>Truth set</b> of the cross-validation: <code>release_a</code>", html)
+            self.assertNotIn(os.path.basename(R.dataset.TRUTH_GENOTYPES_ROOT), html)
+            R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html)
+            with open(out_html) as f:
+                self.assertIn("of the cross-validation: <b>an unrecorded release</b>", f.read())
 
 
 class SpikedSampleExclusionAndAblationCapTest(unittest.TestCase):

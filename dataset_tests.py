@@ -6,6 +6,7 @@ exercised by mocking ``subprocess.run`` / ``os.path`` rather than hitting GCS or
 
 import glob
 import gzip
+import io
 import itertools
 import json
 import os
@@ -601,6 +602,7 @@ class KeepHomRefLociTest(unittest.TestCase):
         self.assertEqual(list(merged["all_loci_keep_probability"]), [0.5, 0.5, 0.02, 0.02])
         self.assertEqual(list(merged["in_all_loci_pool"]), [False, False, True, True])
         self.assertEqual(list(merged["all_loci_representative"]), [False, False, True, True])
+        self.assertEqual(merged.attrs, {dataset.HOM_REF_LOCI_SAMPLING_ATTR: dataset.HOM_REF_LOCI_SAMPLING})
 
     def test_default_extraction_is_unchanged(self):
         rows = [self._row("chr1-1-2-A", 0, 10.0), self._row("chr1-1-2-A", 1, 20.0),
@@ -608,6 +610,7 @@ class KeepHomRefLociTest(unittest.TestCase):
         merged = self._run(rows, {}, keep_hom_ref_loci=False)
         self.assertEqual(list(merged["locus_id"]), ["1-1-2-A", "1-1-2-A"])
         self.assertNotIn("variant_locus", merged.columns)
+        self.assertEqual(merged.attrs, {})
 
     def test_keep_rates_follow_the_called_size_and_the_branch(self):
         rates = dataset._locus_keep_and_representative_rates
@@ -720,6 +723,44 @@ class KeepHomRefLociTest(unittest.TestCase):
             self.assertFalse(dataset.lacks_all_loci_columns(without_columns, keep_hom_ref_loci=False))
             self.assertFalse(dataset.lacks_all_loci_columns(os.path.join(d, "missing.parquet"), True))
 
+    def test_an_all_loci_build_or_assembly_needs_the_hom_ref_loci_of_the_current_hash(self):
+        df = pd.DataFrame({"locus_id": ["1-1-2-A", "1-3-4-A"], "variant_locus": [True, False], "sample_id": ["S", "S"]})
+        with tempfile.TemporaryDirectory() as d:
+            current, unrecorded, other_hash, without_columns = (
+                os.path.join(d, "%s.parquet" % name) for name in ("current", "unrecorded", "other_hash",
+                                                                  "without_columns"))
+            df.to_parquet(unrecorded, index=False)
+            df.drop(columns=["variant_locus"]).to_parquet(without_columns, index=False)
+            df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = "crc32"
+            df.to_parquet(other_hash, index=False)
+            # Written as the builders write a table from extract_rows_and_join_truth: after dropping sample_id.
+            df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = dataset.HOM_REF_LOCI_SAMPLING
+            df.drop(columns=["sample_id"]).to_parquet(current, index=False)
+            self.assertFalse(dataset.lacks_current_all_loci_sample(current, keep_hom_ref_loci=True))
+            # Marking rewrites the parquet and keeps what it records.
+            check_truth_genotypes_against_short_reads.write_truth_contradicted_column(
+                current, {"1-1-2-A"}, {"judging_rule": "r"})
+            self.assertFalse(dataset.lacks_current_all_loci_sample(current, keep_hom_ref_loci=True))
+            for path in (unrecorded, other_hash, without_columns):
+                self.assertTrue(dataset.lacks_current_all_loci_sample(path, keep_hom_ref_loci=True), path)
+                # A variant-only build keeps using it.
+                self.assertFalse(dataset.lacks_current_all_loci_sample(path, keep_hom_ref_loci=False), path)
+            self.assertFalse(dataset.lacks_current_all_loci_sample(os.path.join(d, "missing.parquet"), True))
+
+    def test_an_all_loci_build_rebuilds_a_parquet_sampled_by_another_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_path = os.path.join(d, "HG002_10x.parquet")
+            pd.DataFrame({"eh": [1.0], "variant_locus": [False]}).to_parquet(out_path, index=False)
+            with mock.patch.object(dataset, "_list_json_inputs", return_value=[]), \
+                 mock.patch.object(dataset, "_truth_sources", return_value=[]), \
+                 mock.patch.object(dataset, "_check_freshness"), \
+                 mock.patch.object(dataset, "_parquet_reusable", return_value=True) as reusable:
+                for keep_hom_ref_loci in (True, False):
+                    dataset.build_per_source_parquet(out_path, "HG002", "HG002_10x", "HG002_10x", "HG002 10x", d, d,
+                                                     False, keep_hom_ref_loci)
+            # The force argument: only the all-loci build must rebuild it.
+            self.assertEqual([c.args[2] for c in reusable.call_args_list], [True, False])
+
 
 class LocalMd5Test(unittest.TestCase):
     def test_matches_hashlib_base64(self):
@@ -758,8 +799,11 @@ class GcsStatTest(unittest.TestCase):
         # (None, None) reads as "unchanged" downstream, which is the right default (an unreachable
         # bucket must not delete local data) but silent -- so the failure has to be announced.
         failed = SimpleNamespace(stdout="", returncode=1, stderr="AccessDeniedException: 403\n")
-        with mock.patch.object(dataset.subprocess, "run", return_value=failed):
+        with mock.patch.object(dataset.subprocess, "run", return_value=failed), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(dataset._gcs_stat("gs://x/y"), (None, None))
+        self.assertIn("WARNING: `gsutil stat gs://x/y` failed", out.getvalue())
+        self.assertIn("AccessDeniedException: 403", out.getvalue())
 
     def test_missing_lines_return_none(self):
         with mock.patch.object(dataset.subprocess, "run", return_value=SimpleNamespace(stdout="nope\n", returncode=0, stderr="")):
@@ -1103,9 +1147,9 @@ class AssembleBranchTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(d, "parquet", "quick.parquet")))
 
     @staticmethod
-    def _all_loci_part(path):
+    def _all_loci_part(path, hom_ref_loci_sampling=dataset.HOM_REF_LOCI_SAMPLING):
         """An all-loci source: 2 representative hom-ref loci, 1 pool-only hom-ref locus, 1 variant locus in the
-        pool and 1 variant locus outside it."""
+        pool and 1 variant locus outside it, sampled by the hash ``hom_ref_loci_sampling``."""
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
         base.update({"has_own_quality_metrics": True, "is_negative_locus": False, "true": 10.0, "eh": 10.0,
                      "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
@@ -1117,7 +1161,9 @@ class AssembleBranchTest(unittest.TestCase):
                      true=12.0),
                 dict(base, locus_id="1-9-10-A", variant_locus=True, in_all_loci_pool=False,
                      all_loci_representative=False, true=12.0)]
-        pd.DataFrame(rows).to_parquet(path)
+        df = pd.DataFrame(rows)
+        df.attrs[dataset.HOM_REF_LOCI_SAMPLING_ATTR] = hom_ref_loci_sampling
+        df.to_parquet(path)
 
     def test_all_loci_population_uses_the_representative_rows_and_the_pool(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1152,6 +1198,14 @@ class AssembleBranchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "without hom-ref loci"):
                 dataset.assemble_branch(d, "quick", "src", training_population="all_loci",
                                         drop_truth_contradicted_by_short_reads=False)
+
+    def test_all_loci_population_refuses_parts_sampled_by_another_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src"))
+            self._all_loci_part(os.path.join(d, "src", "a.parquet"), hom_ref_loci_sampling="crc32")
+            with self.assertRaisesRegex(RuntimeError, "sampled by another hash than %s" % dataset.HOM_REF_LOCI_SAMPLING):
+                dataset.assemble_branch(d, "quick", "src", training_population="all_loci")
+            dataset.assemble_branch(d, "quick", "src")  # the variant-only recipe does not depend on the hash
 
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
         base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
@@ -1198,6 +1252,31 @@ class AssembleBranchTest(unittest.TestCase):
                                     "judging_rule": check_truth_genotypes_against_short_reads.judging_rule_fingerprint()})
             dataset.assemble_branch(d, "quick", "src")  # must not raise
 
+    def test_a_folder_with_spiked_samples_is_offered_only_what_add_to_training_tables_supports(self):
+        # dataset.py refuses such a folder, so its --keep-truth-labels-contradicted-by-short-reads is no way out.
+        with tempfile.TemporaryDirectory() as d:
+            subdir = os.path.join(d, dataset.SOURCE_SUBDIR)
+            os.makedirs(subdir)
+            base, spiked = os.path.join(subdir, "HG002_10x.parquet"), os.path.join(subdir, "HG002_spiked_0.parquet")
+            self._part_with_one_contradicted_locus(base, with_the_column=False)
+            self._part_with_one_contradicted_locus(spiked)
+            with self.assertRaises(RuntimeError) as raised:
+                dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR)
+            self.assertIn("check_truth_genotypes_against_short_reads.py --mark --data-dir %s " % d, str(raised.exception))
+            self.assertNotIn("keep-truth-labels-contradicted-by-short-reads", str(raised.exception))
+            check_truth_genotypes_against_short_reads.write_truth_contradicted_column(
+                base, {"1-1-2-A"}, {"measurements": "a.tsv.gz", "judging_rule": "an-earlier-rule"})
+            with self.assertRaises(RuntimeError) as raised:
+                dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR)
+            self.assertIn("simulated_expansions/add_to_training_tables.py --accept-judging-rule an-earlier-rule",
+                          str(raised.exception))
+            self.assertNotIn("keep-truth-labels-contradicted-by-short-reads", str(raised.exception))
+            dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR, accepted_judging_rules=("an-earlier-rule",))
+            # Without the spiked samples, dataset.py assembles the folder and its option to keep every label is offered.
+            os.remove(spiked)
+            with self.assertRaisesRegex(RuntimeError, "dataset.py --keep-truth-labels-contradicted-by-short-reads"):
+                dataset.assemble_branch(d, "quick", dataset.SOURCE_SUBDIR)
+
 
 class RebuildCommandForTest(unittest.TestCase):
     def test_names_the_data_folder_that_owns_the_parquet(self):
@@ -1230,6 +1309,24 @@ class RebuildCommandForTest(unittest.TestCase):
             for path in (sample, link):
                 self.assertEqual(dataset.rebuild_command_for(path),
                                  "python3 heldout.py --build-only --force --data-dir %s --samples HG00438" % heldout_dir)
+
+    def test_a_seeking_mode_spiked_table_is_rebuilt_in_that_mode(self):
+        # spike_in_expansions.py writes each mode's tables, under that mode's names, to its own folder of the work
+        # folder; the training dir links to them.
+        with tempfile.TemporaryDirectory() as d:
+            work, train_dir = os.path.join(d, "work"), os.path.join(d, "train")
+            seeking = os.path.join(work, "tables_seeking", "HG02129_spiked_1400013.parquet")
+            training_mode = os.path.join(work, "tables", "HG02129_spiked_400013.parquet")
+            for path in (seeking, training_mode):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                write_contract_parquet(path)
+                os.makedirs(os.path.join(train_dir, dataset.SOURCE_SUBDIR), exist_ok=True)
+                os.symlink(path, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(path)))
+            for path in (seeking, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(seeking))):
+                self.assertIn("spike_in_expansions.py tables --work-dir <the work folder of its spiked samples> "
+                              "--analysis-mode seeking,", dataset.rebuild_command_for(path))
+            for path in (training_mode, os.path.join(train_dir, dataset.SOURCE_SUBDIR, os.path.basename(training_mode))):
+                self.assertNotIn("--analysis-mode", dataset.rebuild_command_for(path))
 
     def test_names_the_handoff_builder_for_its_parquets(self):
         with tempfile.TemporaryDirectory() as d:
