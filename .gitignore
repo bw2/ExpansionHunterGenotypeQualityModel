@@ -6,6 +6,7 @@ multisample_qc_stats_*/
 results/
 model/
 report/
+report_*/
 plots/
 _downloads/
 simulated_expansions/work/
