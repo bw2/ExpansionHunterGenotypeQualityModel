@@ -111,7 +111,7 @@ def real_expansions(known_findings_tsv, jsons_dir, run, disease_loci_tsv=DISEASE
 
 def scores(df, model_path):
     """``(pOk, pTooLong, pTooShort)`` arrays of ``model_path`` for rows with model inputs."""
-    proba = M.predict_proba_by_genotyping_regime(df, M.load(model_path), model_path)
+    proba = M.predict_proba_of_compiled(df, M.load_compiled(model_path))
     return proba[:, features.OK], proba[:, features.TOO_LONG], proba[:, features.TOO_SHORT]
 
 

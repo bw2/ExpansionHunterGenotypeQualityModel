@@ -931,9 +931,3 @@ def predict_proba_of_compiled(df, compiled):
             X, _ = features.build_matrix(df[mask], branch, names)
             proba[mask] = round_like_emitted(predict_proba_json(comp, X))
     return proba
-
-
-def predict_proba_by_genotyping_regime(df, model, model_path):
-    """``predict_proba_of_compiled`` of a serialized model (``load``), ``model_path`` being its path, for
-    ``feature_names_of``'s messages."""
-    return predict_proba_of_compiled(df, compile_model(model, model_path))

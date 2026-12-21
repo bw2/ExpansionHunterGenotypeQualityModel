@@ -1894,15 +1894,18 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
 
 def report_html_name(model_path):
     """Returns the report's file name, suffixed with the model it describes so that one model's report
-    never overwrites another's: the model's date, then whatever its name has between ``CHM1_CHM13`` and the
-    date, which is where ``train._default_out`` puts a non-default training population or other training choice:
+    never overwrites another's: the model's date, then whatever its name has between the standard
+    ``genotype_quality_model_from_HG002_and_CHM1_CHM13`` prefix of ``train._default_out`` and the date, which is
+    where ``train._default_out`` puts a non-default training population or other training choice:
 
     - ``..._CHM1_CHM13.20261024.json.gz`` -> ``model_report.2026-10-24_model.html``
     - ``..._CHM1_CHM13_all_loci.20261024.json.gz`` -> ``model_report.2026-10-24_all_loci_model.html``
     - ``..._CHM1_CHM13_plus50.20261017.json.gz`` -> ``model_report.2026-10-17_plus50_model.html``
 
-    A model file name that does not end in an 8-digit date (e.g. ``....20261006.quick500.json.gz``) is
-    used whole, minus ``.json.gz``, as the suffix. Without a model the name is ``model_report.html``.
+    A dated model name without the standard prefix keeps its whole name before the date
+    (``my_model.20261024.json.gz`` -> ``model_report.2026-10-24_my_model_model.html``). A model file name that
+    does not end in an 8-digit date (e.g. ``....20261006.quick500.json.gz``) is used whole, minus ``.json.gz``, as
+    the suffix. Without a model the name is ``model_report.html``.
     """
     if not model_path:
         return "model_report.html"
@@ -1912,7 +1915,8 @@ def report_html_name(model_path):
             stem = stem[:-len(extension)]
     name, _, date = stem.rpartition(".")
     if len(date) == 8 and date.isdigit():
-        variant = name.partition("CHM1_CHM13")[2].strip("_")
+        standard_prefix = "genotype_quality_model_from_HG002_and_CHM1_CHM13"
+        variant = name[len(standard_prefix):].strip("_") if name.startswith(standard_prefix) else name
         return "model_report.%s-%s-%s%s_model.html" % (date[:4], date[4:6], date[6:],
                                                        "_" + variant if variant else "")
     return "model_report.%s_model.html" % stem
@@ -2277,7 +2281,6 @@ def main():
                         help="exported model .json.gz: names the report, regenerates the per-dataset artifacts with "
                              "it, and drops artifacts made by any other model (without it, cached dataset artifacts "
                              "are shown unchecked)")
-    parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--cv-train-cap", type=int, default=400_000,
                         help="max train rows per fold fit (test sets never capped)")
     parser.add_argument("--render-only", action="store_true",
@@ -2308,7 +2311,7 @@ def main():
     results_json = os.path.join(args.out_dir, "results.json")
     if args.homopolymer_cv or not (args.render_only or args.ablation_only):
         suffix = "_homopolymer" if args.homopolymer_cv else ""
-        folds = make_folds(n_folds=args.folds)
+        folds = make_folds()
         evals, ckpts = _evaluate_all_regimes_checkpointed(
             args.data_dir, folds, args.cv_train_cap or None, args.out_dir, homopolymers_only=args.homopolymer_cv)
         results = [e[0] for e in evals]
@@ -2330,7 +2333,7 @@ def main():
                 raise SystemExit("ERROR: the cached CV of %s in %s did not read the data pool of --data-dir %s (or "
                                  "predates the pool record); pass the --data-dir the CV used, or re-run report.py "
                                  "without --ablation-only" % (", ".join(stale), results_json, args.data_dir))
-            folds = make_folds(n_folds=args.folds)
+            folds = make_folds()
             for r in results:
                 regime = r["genotyping_regime"]
                 df, branch = _load_genotyping_regime_df(regime, args.data_dir)

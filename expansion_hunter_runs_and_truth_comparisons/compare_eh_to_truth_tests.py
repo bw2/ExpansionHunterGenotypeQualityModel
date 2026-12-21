@@ -143,6 +143,13 @@ class CompareEhToTruthTests(unittest.TestCase):
         self.assertEqual(row_numbers[compare_eh_to_truth.locus_id_without_chr(locus_id(CATALOG_ROWS[4]))], 4)
         self.assertEqual(len(row_numbers), len(CATALOG_ROWS))
 
+    def test_a_four_column_catalog_gives_the_same_locus_ids(self):
+        four_column_bed = self.dir / "catalog.4_columns.bed"
+        four_column_bed.write_text(
+            "".join(f"{chrom}\t{start}\t{end}\t{motif}\n" for chrom, start, end, motif in CATALOG_ROWS))
+        self.assertEqual(compare_eh_to_truth.catalog_row_numbers(four_column_bed),
+                         compare_eh_to_truth.catalog_row_numbers(self.catalog_bed))
+
     def test_eh_locus_ids_without_chr_match_a_catalog_and_truth_with_chr(self):
         # The TRExplorer v2.1 ExpansionHunter catalog writes "1-1000-1030-CAG" where the catalog BED
         # and the truth table write "chr1-1000-1030-CAG".

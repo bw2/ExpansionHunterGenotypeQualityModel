@@ -293,10 +293,12 @@ def direction_settings_at_train_cap(df, pool, seed, train_cap, full_train_cap, h
     Each fit takes the pool's variant-locus rows up to its cap and its other rows up to its ``hom_ref_locus_rows``
     (``direction_training_rows``), so ``hom_ref_locus_rows`` becomes the full-size fit's hom-ref-locus rows times the
     ratio of the two fits' variant-locus rows, and both fits have the same ratio of hom-ref-locus to variant-locus
-    rows. The spiked samples' rows are rare quota cells that ``dataset.quota_sample`` keeps almost whole at any cap, so
-    they make up a larger share of the smaller fit's rows; ``spiked_sample_weight`` (1 when None) is scaled so that
-    they carry the same share of the head's total training weight (``direction_head_sample_weights`` with
-    ``weight_options``) in both fits. It is kept when the smaller fit has no spiked rows.
+    rows. ``dataset.quota_sample`` samples the spiked samples' rows in the same cells (motif size x called size) as the
+    other rows, so the share of a fit's rows they make up changes with its cap; ``spiked_sample_weight`` (1 when None)
+    is scaled by the ratio of the spiked rows' total training weight to the other rows'
+    (``direction_head_sample_weights`` with ``weight_options``), measured on each fit's sampled rows, so that they
+    carry the same share of the head's total training weight in both fits. It is kept when the smaller fit has no
+    spiked rows.
     """
     scaled_hom_ref_locus_rows = None
     if hom_ref_locus_rows is not None:
@@ -837,8 +839,9 @@ def main():
                              "or not x called size bin, where homopolymers take up to about 40 percent of the rows)"
                              % ", ".join(features.MOTIF_SIZE_CATEGORY_LABELS))
     parser.add_argument("--full-nonspanning-balance-too-long-and-too-short-by-called-size", action="store_true",
-                        help="in the full_nonspanning regime (full-genotyper alleles without spanning reads, which "
-                             "includes every allele longer than a read), give the direction head's too-long and "
+                        help="in the full_nonspanning regime (full-genotyper alleles with no spanning reads "
+                             "supporting the called size, which includes every full-genotyper allele longer than a "
+                             "read), give the direction head's too-long and "
                              "too-short rows equal weight within each called-size bin starting at %s bp, in training "
                              "and in the pTooLong and pTooShort calibration, so a long call's size alone no longer "
                              "makes it likely too long; pOk's own calibrator stays unweighted, but the reported pOk and "

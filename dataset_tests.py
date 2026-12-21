@@ -1101,6 +1101,14 @@ class SourcesRecordTest(unittest.TestCase):
             self.assertTrue(os.path.exists(local))
             self.assertFalse(os.path.exists(dataset._sources_record_path(out_path)))
 
+    def test_unknown_cloud_version_on_a_rebuild_removes_the_earlier_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_path, local, sources = self._built_parquet_without_downloads(d)
+            open(local, "w").close()
+            dataset._record_sources_and_remove_downloads(out_path, sources, {"gs://x/a.json.gz": [None, None]})
+            self.assertTrue(os.path.exists(local))
+            self.assertFalse(os.path.exists(dataset._sources_record_path(out_path)))
+
     def test_reused_while_cloud_versions_match(self):
         with tempfile.TemporaryDirectory() as d:
             out_path, _, sources = self._built_parquet_without_downloads(d)

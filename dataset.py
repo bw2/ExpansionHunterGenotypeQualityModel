@@ -706,12 +706,15 @@ def _record_sources_and_remove_downloads(out_path, sources, cloud_versions):
     the one the parquet was built from), and the EH build stamp of every JSON shard, which
     ``_parquet_reusable`` re-checks against ExpansionHunter-bw2 HEAD once the JSONs are gone.
 
-    If any cloud version is unknown (``[None, None]``, a failed ``gsutil stat``), nothing is recorded
-    and the downloads are kept, so the parquet's reuse is judged from the local copies instead.
+    If any cloud version is unknown (``[None, None]``, a failed ``gsutil stat``), nothing is recorded,
+    any record left by an earlier build of ``out_path`` is deleted (it describes a parquet that was just
+    replaced) and the downloads are kept, so the parquet's reuse is judged from the local copies instead.
     """
     if [None, None] in cloud_versions.values():
         print("    WARNING: could not stat every source in the cloud; keeping the downloads for %s"
               % os.path.basename(out_path), flush=True)
+        if os.path.exists(_sources_record_path(out_path)):
+            os.remove(_sources_record_path(out_path))
         return
     record = {"cloud_versions": cloud_versions,
               "eh_build_by_json": {remote: _json_eh_version(local) for label, remote, local in sources

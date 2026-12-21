@@ -5,9 +5,10 @@ Each candidate (a ``train.py`` recipe entry: ``{setting: value}``) is trained on
 rows, each direction head (exported and gating) keeping the proportions of a fit of its own pool at
 ``--full-train-cap`` (``train.direction_settings_at_train_cap``): ``hom_ref_locus_direction_training_rows`` is scaled
 so the hom-ref-locus rows keep their ratio to the variant-locus rows, and ``spiked_sample_direction_weight`` (1 when
-unset) so the spiked samples' rows, which quota sampling keeps almost whole at any cap, carry the same share of the
-head's training weight as at ``--full-train-cap``. The fold's model then scores the test chromosomes' rows of the
-regime's tables (``test_rows``):
+unset) so the spiked samples' rows, whose share of the sampled rows changes with the cap (quota sampling cells do not
+tell them from the other rows), carry the same share of the head's training weight as at ``--full-train-cap``, judged
+from the spiked-to-other weight ratios measured at both caps. The fold's model then scores the test chromosomes' rows
+of the regime's tables (``test_rows``):
 
 - E: the spiked samples' simulated expanded alleles called correctly (``correctly_called_simulated_expansions``),
   share doubted (pTooLong >= 0.5), of the variant-locus table, which keeps all of them (the all-loci table keeps a

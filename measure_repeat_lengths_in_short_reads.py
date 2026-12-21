@@ -54,6 +54,10 @@ MIN_PURE_END_BP = 8
 # in the impure part is measured to its end, but its motif run stops near the locus, so it doesn't show an allele too
 # long to be spanned.
 MIN_ONE_SIDED_RUN_BP_PER_MISMATCH = 16
+# The read bases each IUPAC ambiguity code in a catalog motif matches (e.g. the N of the polyalanine motif GCN). Any
+# other motif base matches only itself, so an N in a read is a mismatch against every motif base.
+MOTIF_BASE_MATCHES = {"R": "AG", "Y": "CT", "S": "CG", "W": "AT", "K": "GT", "M": "AC",
+                      "B": "CGT", "D": "AGT", "H": "ACT", "V": "ACG", "N": "ACGT"}
 OUTPUT_COLUMNS = ("locus_id", "has_unique_flanks_next_to_locus", "n_reads_overlapping", "n_reads_mapq_below_20",
                   "measured_reads")
 _CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -183,9 +187,10 @@ def motif_rotations(motif):
 
 
 def motif_mismatches(sequence, motif):
-    """Returns the fewest mismatches between ``sequence`` and consecutive motif copies in any phase."""
+    """Returns the fewest mismatches between ``sequence`` and consecutive motif copies in any phase, a motif base
+    matching the read bases ``MOTIF_BASE_MATCHES`` gives for it."""
     reps = len(sequence) // len(motif) + 1
-    return min(sum(a != b for a, b in zip(sequence, (rotation * reps)[:len(sequence)]))
+    return min(sum(a not in MOTIF_BASE_MATCHES.get(b, b) for a, b in zip(sequence, (rotation * reps)[:len(sequence)]))
                for rotation in motif_rotations(motif))
 
 
@@ -198,7 +203,8 @@ def is_motif_run(sequence, motif):
 
 def motif_run_prefix_length(sequence, motif, reference_mismatch_rate=0.0):
     """Returns how far ``sequence`` stays motif copies in one phase: up to the first base where its mismatches exceed
-    max(1, length so far // ``MIN_ONE_SIDED_RUN_BP_PER_MISMATCH``, ceil(length so far * ``reference_mismatch_rate``)).
+    max(1, length so far // ``MIN_ONE_SIDED_RUN_BP_PER_MISMATCH``, ceil(length so far * ``reference_mismatch_rate``)),
+    counting mismatches the way ``motif_mismatches`` does.
 
     ``reference_mismatch_rate`` is the locus's own reference mismatches per base, so a repeat whose reference has
     interruptions isn't cut short at the same interruptions in a read.
@@ -208,7 +214,7 @@ def motif_run_prefix_length(sequence, motif, reference_mismatch_rate=0.0):
     for rotation in motif_rotations(motif):
         mismatches = 0
         for length, (a, b) in enumerate(zip(sequence, rotation * reps), 1):
-            mismatches += a != b
+            mismatches += a not in MOTIF_BASE_MATCHES.get(b, b)
             if mismatches > max(1, length // MIN_ONE_SIDED_RUN_BP_PER_MISMATCH,
                                 math.ceil(length * reference_mismatch_rate)):
                 break

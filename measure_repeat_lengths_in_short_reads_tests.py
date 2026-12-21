@@ -76,6 +76,22 @@ class MeasureReadTest(unittest.TestCase):
                                                 RIGHT_FLANK, "CAG", reference_mismatch_rate=1 / 9)
         self.assertEqual((kind, end - start, run), ("l", 78, 78))
 
+    def test_a_degenerate_motif_base_matches_any_read_base(self):
+        repeat = "GCTGCCGCAGCG" * 5  # GCN copies whose third base varies, as in a polyalanine repeat
+        for motif in ("GCN", "NGC"):
+            kind, start, end, run = measure.measure_read(LEFT_CONTEXT[-40:] + repeat, LEFT_FLANK, RIGHT_FLANK, motif)
+            self.assertEqual((kind, end - start, run), ("l", 60, 60))
+            kind, start, end, run = measure.measure_read(repeat[1:] + RIGHT_CONTEXT[:40], LEFT_FLANK, RIGHT_FLANK, motif)
+            self.assertEqual((kind, end - start, run), ("r", 59, 59))
+        # A concrete motif base still matches only itself.
+        self.assertIsNone(measure.measure_read(LEFT_CONTEXT[-40:] + repeat, LEFT_FLANK, RIGHT_FLANK, "GCG"))
+
+    def test_motif_mismatches_count_a_read_n_against_every_motif_base(self):
+        self.assertEqual(measure.motif_mismatches("GCTGCCGC", "GCN"), 0)
+        self.assertEqual(measure.motif_mismatches("GCAGCNGCT", "GCN"), 1)
+        self.assertEqual(measure.motif_mismatches("CAGCAGCAN", "CAG"), 1)
+        self.assertEqual(measure.motif_mismatches("CAGCATCAG", "CAG"), 1)
+
     def test_a_flank_found_twice_makes_the_read_unmeasurable(self):
         read = LEFT_FLANK + "CAG" * 3 + LEFT_FLANK + "CAG" * 3 + RIGHT_FLANK
         self.assertIsNone(measure.measure_read(read, LEFT_FLANK, RIGHT_FLANK, "CAG"))

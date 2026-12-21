@@ -134,7 +134,7 @@ def catalog_row_numbers(catalog_bed_path):
     row_number_by_locus_id = {}
     with open_maybe_gzipped(catalog_bed_path) as f:
         for row_number, line in enumerate(f):
-            chrom, start, end, motif = line.split("\t")[:4]
+            chrom, start, end, motif = line.rstrip("\r\n").split("\t")[:4]
             row_number_by_locus_id[locus_id_without_chr(f"{chrom}-{start}-{end}-{motif}")] = row_number
     return row_number_by_locus_id
 

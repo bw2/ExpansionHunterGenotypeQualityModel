@@ -201,6 +201,12 @@ class ReportHtmlNameTest(unittest.TestCase):
         self.assertEqual(R.report_html_name(R.train._default_out("all_loci")),
                          "model_report.%s_all_loci_model.html" % datetime.date.today().isoformat())
 
+    def test_same_day_models_without_the_standard_prefix_keep_their_whole_names(self):
+        self.assertEqual(R.report_html_name("/m/genotype_quality_model.20261216.json.gz"),
+                         "model_report.2026-12-16_genotype_quality_model_model.html")
+        self.assertEqual(R.report_html_name("/m/genotype_quality_model_x.20261216.json.gz"),
+                         "model_report.2026-12-16_genotype_quality_model_x_model.html")
+
     def test_model_name_not_ending_in_a_date_is_used_whole(self):
         self.assertEqual(R.report_html_name("model/q_plus50.20261006.quick500.json.gz"),
                          "model_report.q_plus50.20261006.quick500_model.html")

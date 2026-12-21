@@ -176,9 +176,8 @@ def _aqm_for_allele(aqm_alleles, aqm_by_number, rank, eh):
     the size match. Falls back to ``{}`` when nothing aligns.
     """
     aqm = aqm_by_number.get(rank + 1)
-    if aqm is None or (aqm.get("AlleleSize") not in (None, eh) and len(aqm_alleles) > rank):
-        match = [a for a in aqm_alleles if a.get("AlleleSize") == eh]
-        aqm = match[0] if match else (aqm or {})
+    if aqm is None or aqm.get("AlleleSize") not in (None, eh):
+        aqm = next((a for a in aqm_alleles if a.get("AlleleSize") == eh), aqm)
     return aqm or {}
 
 
