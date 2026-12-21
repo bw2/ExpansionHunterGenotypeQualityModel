@@ -309,8 +309,8 @@ def assert_parquets_carry_contract(paths):
     complaints = {p: c for p, c in ((p, dataset.parquet_contract_complaint(p)) for p in paths) if c}
     if complaints:
         raise RuntimeError(
-            "%d parquet(s) no longer match the current feature contract: %s."
-            % (len(complaints), _rebuild_instructions(complaints)))
+            "%d parquet(s) no longer match the current feature contract:%s"
+            % (len(complaints), dataset.rebuild_instructions_by_complaint(complaints)))
 
 
 def assert_parquets_supply_features(paths, names, requested_by):
@@ -324,20 +324,9 @@ def assert_parquets_supply_features(paths, names, requested_by):
     stale = features.missing_feature_columns(paths, names)
     if stale:
         raise RuntimeError(
-            "%d parquet(s) are missing feature column(s) required by %s: %s."
+            "%d parquet(s) are missing feature column(s) required by %s:%s"
             % (len(stale), requested_by,
-               _rebuild_instructions({p: "missing %s" % m for p, m in stale.items()})))
-
-
-def _rebuild_instructions(complaints):
-    """Renders ``{path: complaint}`` as ``<path> <complaint> -- rebuild with: <command>`` lines.
-
-    The rebuild command is chosen PER PATH (``dataset.rebuild_command_for``): ``heldout.py`` cannot
-    rebuild a training-combo parquet under ``data/real_quick/`` and ``dataset.py`` cannot rebuild a
-    held-out sample's, so naming one command for every path sends the reader to a no-op.
-    """
-    return "; ".join("%s %s -- rebuild with: %s" % (p, c, dataset.rebuild_command_for(p))
-                     for p, c in sorted(complaints.items()))
+               dataset.rebuild_instructions_by_complaint({p: "missing %s" % m for p, m in stale.items()})))
 
 
 EARLY_WARNING_FLAG_RATES = (0.01, 0.02, 0.05, 0.10)
@@ -436,18 +425,11 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
             chosen_loci_parts.append(elig_loci[sel])
 
         if any_capped:
-            chosen_rows = np.concatenate(chosen_parts)
             # Also gather any homozygous rank-1 twin rows so dataset.label_and_filter folds their truth
             # into the kept rank-0 rows identically to full-load.
             twin_rows = np.asarray([twin_pos_by_locus[loc] for loc in np.concatenate(chosen_loci_parts)
                                     if loc in twin_pos_by_locus], dtype=np.int64)
-            all_rows = np.concatenate([chosen_rows, twin_rows])
-            orig_slot_unsorted = np.concatenate([np.arange(len(chosen_rows), dtype=np.int64),
-                                                 np.full(len(twin_rows), -1, dtype=np.int64)])
-
-            order = np.argsort(all_rows)
-            sorted_rows = all_rows[order]
-            sorted_slot = orig_slot_unsorted[order]
+            sorted_rows = np.sort(np.concatenate([np.concatenate(chosen_parts), twin_rows]))
             batches = []
             b_start = 0
             pos = 0
@@ -462,12 +444,7 @@ def _load_sampled_for_eval(parquet_path, needed_cols, cap):
                 b_start = b_end
                 if pos >= n_sel:
                     break
-            df_sorted = pa.Table.from_batches(batches).to_pandas()
-            df_sorted["_sample_slot"] = sorted_slot
-            df_labeled, _ = dataset.label_and_filter(df_sorted, keep_hom_twin_true=True)
-            df_labeled = df_labeled.sort_values("_sample_slot", kind="mergesort").drop(
-                columns=["_sample_slot"]).reset_index(drop=True)
-            return df_labeled
+            return dataset.label_and_filter(pa.Table.from_batches(batches).to_pandas(), keep_hom_twin_true=True)[0]
 
     return dataset.label_and_filter(
         dataset.variant_locus_rows(pd.read_parquet(parquet_path, columns=read_cols)),

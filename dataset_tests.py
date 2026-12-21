@@ -1453,6 +1453,39 @@ class RebuildCommandForTest(unittest.TestCase):
             self.assertIn("build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly "
                           "--out-heldout-data-dir %s " % d, dataset.rebuild_command_for(sample))
 
+    def test_another_eh_runs_parquet_or_a_refused_eh_build_is_rebuilt_on_hail_batch(self):
+        # The local builders read only EH_RESULTS_ROOT's JSONs and refuse an EH build that no longer counts as current.
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            os.makedirs(os.path.join(d, dataset.SOURCE_SUBDIR))
+            os.makedirs(os.path.join(d, "real_43"))
+            combo = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_31x.parquet")
+            sample = os.path.join(d, "real_43", "HG00438.parquet")
+            other_run = "gs://bucket/expansion_hunter_v2.1"
+            for path, root, sample_label in ((combo, other_run, "HG002"), (sample, dataset.EH_RESULTS_ROOT, "HG00438")):
+                write_contract_parquet(path)
+                with open(dataset._sources_record_path(path), "w") as f:
+                    json.dump({"cloud_versions": {},
+                               "eh_build_by_json": {"%s/%s/json/a.json.gz" % (root, sample_label): "b1fbc23"}}, f)
+            then = ", then the homopolymer hand-off steps of README.md's Building the training tables"
+            with mock.patch.object(dataset, "_bw2_head_sha", return_value="b1fbc23"):
+                self.assertEqual(dataset.rebuild_command_for(combo),
+                                 "`python3 build_per_source_parquets_on_hail_batch.py --no-wait --force-build-step "
+                                 "--eh-results-root {r}`, then (after its jobs) `python3 "
+                                 "build_per_source_parquets_on_hail_batch.py --download --eh-results-root {r} "
+                                 "--data-dir {d} --heldout-data-dir <its held-out data folder>`{then}"
+                                 .format(r=other_run, d=d, then=then))
+                self.assertIn("heldout.py --build-only", dataset.rebuild_command_for(sample))
+            with mock.patch.object(dataset, "_bw2_head_sha", return_value="c0ffee1"), \
+                 mock.patch.object(dataset, "_eh_build_is_current", return_value=False):
+                self.assertEqual(dataset.rebuild_command_for(sample),
+                                 "`python3 build_per_source_parquets_on_hail_batch.py --no-wait --force-build-step`, "
+                                 "then (after its jobs) `python3 build_per_source_parquets_on_hail_batch.py --download "
+                                 "--data-dir <its training data folder> --heldout-data-dir %s`%s" % (d, then))
+            # Without the ExpansionHunter-bw2 checkout the local builders judge no EH build, so neither is it here.
+            with mock.patch.object(dataset, "_bw2_head_sha", return_value=None):
+                self.assertIn("heldout.py --build-only", dataset.rebuild_command_for(sample))
+
 
 class LinkPromotedHeldoutSamplesTest(unittest.TestCase):
     def test_symlinks_each_promoted_sample_once(self):
@@ -1595,6 +1628,21 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
             self.assertIn("build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly --out-data-dir %s"
                           % d, command)
             self.assertNotIn("dataset.py --data-dir", command)
+
+    def test_a_folder_of_another_eh_runs_parquets_is_rebuilt_on_hail_batch_not_dataset_py(self):
+        with tempfile.TemporaryDirectory() as d:
+            part = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_10x.parquet")
+            os.makedirs(os.path.dirname(part))
+            write_contract_parquet(part)
+            with open(dataset._sources_record_path(part), "w") as f:
+                json.dump({"cloud_versions": {},
+                           "eh_build_by_json": {"gs://bucket/other_run/HG002_10x/json/a.json.gz": "b1fbc23"}}, f)
+            with mock.patch.object(dataset, "_bw2_head_sha", return_value=None):
+                command = dataset.command_that_builds_branch_parquets(d, "parquet")
+            self.assertIn("`python3 build_per_source_parquets_on_hail_batch.py --download --eh-results-root "
+                          "gs://bucket/other_run --data-dir %s --heldout-data-dir <its held-out data folder>`" % d,
+                          command)
+            self.assertNotIn("dataset.py", command)
 
     def test_a_folder_with_spiked_samples_is_rebuilt_by_add_to_training_tables_not_dataset_py(self):
         # Its per-source parquets are links into another data folder, which a dataset.py rebuild would overwrite.
@@ -2018,6 +2066,24 @@ class AssertPartsShareFeatureContractTest(unittest.TestCase):
             self.assertIn("old.parquet", str(ctx.exception))
             self.assertIn("coverage", str(ctx.exception))
             self.assertNotIn("new.parquet", str(ctx.exception))
+
+    def test_names_each_complaint_and_its_rebuild_command_once(self):
+        # Every spiked part of a work folder shares one complaint and one rebuild command.
+        cols = [c for c in features.raw_columns_needed(features.FULL_FEATURES) if c != "coverage"]
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "tables"))
+            stale = [os.path.join(d, "tables", "HG01106_spiked_%d.parquet" % i) for i in range(5)]
+            for path in stale:
+                self._write(path, cols)
+            with self.assertRaises(RuntimeError) as ctx:
+                dataset._assert_parts_share_feature_contract(stale)
+            message = str(ctx.exception)
+            self.assertIn("5 per-combo parquet(s)", message)
+            self.assertEqual(message.count("missing feature column(s)"), 1)
+            self.assertEqual(message.count("rebuild with:"), 1)
+            self.assertIn("5 parquet(s) (e.g. %s) -- rebuild with: python3 simulated_expansions/spike_in_expansions.py "
+                          "tables" % ", ".join(stale[:3]), message)
+            self.assertNotIn(stale[3], message)
 
 
 class AllLociPopulationNeedsHomRefLociTest(unittest.TestCase):

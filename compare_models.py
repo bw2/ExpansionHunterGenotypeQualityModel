@@ -212,12 +212,18 @@ def _paired_metric_statistics(prev_vals, new_vals, higher_is_better):
     }
 
 
+def _per_sample_results_and_common_samples(prev, new, samples):
+    """Returns ``(prev_ps, new_ps, common)``: the per-sample results of two all-loci results and the samples of
+    ``samples`` that both have, none when either result is None (no parquet with hom-ref loci was scored)."""
+    if prev is None or new is None:
+        return {}, {}, []
+    prev_ps, new_ps = prev.get("per_sample", {}), new.get("per_sample", {})
+    return prev_ps, new_ps, [s for s in samples if s in prev_ps and s in new_ps]
+
+
 def paired_early_warning_comparison(ew_prev, ew_new, samples):
     """Per-sample paired verdict checks for ``heldout.all_loci_early_warning_multi``."""
-    if ew_prev is None or ew_new is None:
-        return []
-    prev_ps, new_ps = ew_prev.get("per_sample", {}), ew_new.get("per_sample", {})
-    common = [s for s in samples if s in prev_ps and s in new_ps]
+    prev_ps, new_ps, common = _per_sample_results_and_common_samples(ew_prev, ew_new, samples)
     if not common:
         return []
     rows = []
@@ -237,10 +243,7 @@ def paired_early_warning_comparison(ew_prev, ew_new, samples):
 
 def paired_full_spanning_all_loci_comparison(fs_prev, fs_new, samples):
     """Per-sample paired verdict checks for ``heldout.all_loci_full_spanning_multi``."""
-    if fs_prev is None or fs_new is None:
-        return []
-    prev_ps, new_ps = fs_prev.get("per_sample", {}), fs_new.get("per_sample", {})
-    common = [s for s in samples if s in prev_ps and s in new_ps]
+    prev_ps, new_ps, common = _per_sample_results_and_common_samples(fs_prev, fs_new, samples)
     if not common:
         return []
     rows = []
@@ -592,10 +595,7 @@ def print_early_warning_comparison(prev, new, paired_rows=None):
             print("     %-44s prev %-9.3f new %-9.3f"
                   % ("misses in the lowest %d%% of pOk (%s)" % (round(100 * rate), subset_name),
                      prev["recall"][subset_name][rate], new["recall"][subset_name][rate]))
-    for r in paired_rows or ():
-        print("     [verdict] %-34s prev %-8.4f new %-8.4f delta %+.4f [%+.4f, %+.4f] -> %s"
-              % (r["label"], r["prev_mean"], r["new_mean"], r["deltas"].mean(),
-                 r["interval"][0], r["interval"][1], r["winner"]))
+    _print_verdict_rows(paired_rows)
 
 
 def print_full_spanning_all_loci_comparison(prev, new, paired_rows=None):
@@ -619,6 +619,12 @@ def print_full_spanning_all_loci_comparison(prev, new, paired_rows=None):
               % (label, ps["n"], ps["mean_pok_mean"], ns["mean_pok_mean"],
                  ps["share_below_half_mean"], ns["share_below_half_mean"], auc_str,
                  ps["nll_mean"], ns["nll_mean"]))
+    _print_verdict_rows(paired_rows)
+
+
+def _print_verdict_rows(paired_rows):
+    """Prints the paired verdict rows of an all-loci check (``paired_early_warning_comparison``,
+    ``paired_full_spanning_all_loci_comparison``)."""
     for r in paired_rows or ():
         print("     [verdict] %-34s prev %-8.4f new %-8.4f delta %+.4f [%+.4f, %+.4f] -> %s"
               % (r["label"], r["prev_mean"], r["new_mean"], r["deltas"].mean(),

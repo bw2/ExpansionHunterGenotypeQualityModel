@@ -634,7 +634,7 @@ def plot_mae(results, out_png, title_tag=""):
     ``title_tag`` (the dataset and loci set) is added as a second title line, so charts of different
     datasets cannot be mistaken for one another.
     """
-    labels = [features.GENOTYPING_REGIME_DISPLAY[r["genotyping_regime"]] for r in results]
+    labels = [r["genotyping_regime"] for r in results]
     raw = [r["gated"]["mae_raw"] for r in results]
     gat = [r["gated"]["mae_gated"] for r in results]
     x = np.arange(len(labels))
@@ -761,7 +761,7 @@ def plot_importance_panel(results, out_png, top_n=TOP_N, loci_label="non-homopol
         ax.set_yticks(pos)
         ax.set_yticklabels(["%s (#%d)" % (f, rank.get(f, 0)) for f, _, _ in ranked])
         ax.set_xlabel("relative importance\n(%s, divided by the bucket's largest)" % score_label)
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[reg])
+        ax.set_title(reg)
         ax.grid(True, axis="x", alpha=0.3)
     fig.suptitle("Relative feature importance (%s, calibration chromosomes; %s) — rank # set by "
                  "full_nonspanning" % (head_label, loci_label), fontsize=14, weight="bold")
@@ -787,8 +787,7 @@ def plot_ablation(results, out_png):
         if xs[0] != 0:  # old cached curve w/o a k=0 row: fall back to the full-pool raw-EH baseline
             xs = [0] + xs
             ys = [r["q"]["mae_eh"]] + ys
-        series.append((features.GENOTYPING_REGIME_DISPLAY[r["genotyping_regime"]],
-                       REGIME_COLORS.get(r["genotyping_regime"]), xs, ys))
+        series.append((r["genotyping_regime"], REGIME_COLORS.get(r["genotyping_regime"]), xs, ys))
     return _plot_ablation_series(
         series, out_png,
         title="Add-one-feature ablation (LCF prediction)",
@@ -813,8 +812,7 @@ def plot_dir_ablation(results, out_png, title_tag=""):
         curve = r.get("dir_ablation") or []
         if not curve:
             continue
-        series.append((features.GENOTYPING_REGIME_DISPLAY[r["genotyping_regime"]],
-                       REGIME_COLORS.get(r["genotyping_regime"]),
+        series.append((r["genotyping_regime"], REGIME_COLORS.get(r["genotyping_regime"]),
                        [d["k"] for d in curve], [d["log_loss"] for d in curve]))
     if not series:
         return False
@@ -920,7 +918,7 @@ def plot_pr(oof, out_png, title_tag="non-homopolymer"):
             return
         prec, rec, _ = precision_recall_curve(y, p)
         ax.plot(rec, prec, color=REGIME_COLORS[r], lw=1.6, label="%s (AP=%.3f, base=%.3f)"
-                % (features.GENOTYPING_REGIME_DISPLAY[r], average_precision_score(y, p), y.mean()))
+                % (r, average_precision_score(y, p), y.mean()))
         ax.axhline(y.mean(), color=REGIME_COLORS[r], lw=0.9, ls=":", alpha=0.6)
     _plot_one_vs_rest(oof, out_png, "PR-ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
                       % title_tag, "recall", "precision", "upper right", draw_curve)
@@ -942,7 +940,7 @@ def plot_roc(oof, out_png, title_tag="non-homopolymer"):
             return
         fpr, tpr, _ = roc_curve(y, p)
         ax.plot(fpr, tpr, color=REGIME_COLORS[r], lw=1.6, label="%s (AUC=%.3f)"
-                % (features.GENOTYPING_REGIME_DISPLAY[r], roc_auc_score(y, p)))
+                % (r, roc_auc_score(y, p)))
     _plot_one_vs_rest(oof, out_png, "ROC: detecting TOO_LONG / TOO_SHORT calls — %s (5-fold held-out)"
                       % title_tag, "false positive rate", "true positive rate", "lower right", draw_curve,
                       chance_diagonal=True)
@@ -1004,8 +1002,7 @@ def plot_prob_violins(oof, out_png, title_tag="non-homopolymer"):
             ax.set_ylim(-0.02, 1.02); ax.grid(axis="y", alpha=0.3)
             if ri == 0:
                 _violin_counts(ax, counts, header=(ci == 0))
-                ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r], fontsize=11, weight="bold",
-                             pad=_VIOLIN_COUNT_PAD)
+                ax.set_title(r, fontsize=11, weight="bold", pad=_VIOLIN_COUNT_PAD)
             if ci == 0:
                 ax.set_ylabel("%s\n(predicted probability)" % pname, fontsize=10)
             ax.set_xticks(np.arange(1, nb + 1))
@@ -1045,7 +1042,7 @@ def plot_confusion(results, out_png, title_tag="non-homopolymer"):
         ax.set_xticks(range(3)); ax.set_xticklabels(features.DIR_CLASS_NAMES, fontsize=8, rotation=20, ha="right")
         ax.set_yticks(range(3)); ax.set_yticklabels(features.DIR_CLASS_NAMES, fontsize=8)
         ax.set_xlabel("predicted (argmax)"); ax.set_ylabel("true")
-        ax.set_title(features.GENOTYPING_REGIME_DISPLAY[r["genotyping_regime"]])
+        ax.set_title(r["genotyping_regime"])
     fig.colorbar(im, ax=axes[0].tolist(), fraction=0.025, pad=0.02, label="row-normalized (recall)")
     fig.suptitle("Direction-predictor confusion (argmax prediction, row-normalized) — %s (5-fold held-out)"
                  % title_tag, fontsize=13, weight="bold")
@@ -1065,7 +1062,6 @@ def plot_helped_hurt(holdout, out_png, homopolymer=False, title_tag="non-homopol
     def _c(r):
         return gr[r].get("homopolymer", {}) if homopolymer else gr[r]
     regs = [r for r in features.GENOTYPING_REGIMES if _c(r).get("helped_lt") is not None]
-    labels = [features.GENOTYPING_REGIME_DISPLAY[r] for r in regs]
     x = np.arange(len(regs))
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharey=False)
     for ax, (tag, title) in zip(axes, (("lt", "pOk < 0.5"),
@@ -1076,7 +1072,7 @@ def plot_helped_hurt(holdout, out_png, homopolymer=False, title_tag="non-homopol
         ax.bar(x + 0.2, hurt, 0.4, label="hurt (corrected further)", color="#d62728")
         for xi, v in list(zip(x - 0.2, helped)) + list(zip(x + 0.2, hurt)):
             ax.text(xi, v, "{:,}".format(v), ha="center", va="bottom", fontsize=8)
-        ax.set_xticks(x); ax.set_xticklabels(labels)
+        ax.set_xticks(x); ax.set_xticklabels(regs)
         ax.set_ylabel("number of alleles")
         ax.set_ylim(top=ax.get_ylim()[1] * 1.25)  # headroom so legend clears tall bars
         ax.set_title(title); ax.grid(axis="y", alpha=0.3); ax.legend()
@@ -1170,7 +1166,7 @@ def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fonts
     ax.set_xticks(np.arange(1, len(data) + 1))
     ax.set_xticklabels(labels, fontsize=label_fontsize, rotation=label_rotation)
     _violin_counts(ax, [int(d.size) for d in data], header=header)
-    ax.set_title(features.GENOTYPING_REGIME_DISPLAY[regime], pad=_VIOLIN_COUNT_PAD)
+    ax.set_title(regime, pad=_VIOLIN_COUNT_PAD)
     ax.set_ylabel(_REDUCTION_LABEL)
     ax.grid(axis="y", alpha=0.3)
 
@@ -1517,7 +1513,7 @@ def _holdout_table(holdout):
             continue
         rows.append("<tr><td>%s</td><td>%d</td><td>%.3f</td><td>%.3f</td><td>%+.1f%%</td>"
                     "<td>%.3f &rarr; %.3f</td><td>%.3f &rarr; %.3f</td><td>%.3f</td></tr>" % (
-                        features.GENOTYPING_REGIME_DISPLAY[r], m["n"], m["mae_raw"], m["mae_gated"],
+                        r, m["n"], m["mae_raw"], m["mae_gated"],
                         100 * m["dist_reduction"], m["median_raw"], m["median_gated"],
                         m["exact_eh"], m["exact_gated"], m["p_ok_accuracy"]))
     return "<table>%s</table>" % "".join(rows)
@@ -1622,11 +1618,16 @@ def _heldout_eval_tree_note(artifacts, heldout_eval_data_dir=""):
             % " and ".join("<code>%s</code>" % html.escape(os.path.basename(t)) for t in trees))
 
 
-def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval_data_dir=""):
+def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval_data_dir="",
+                           failed_regenerations=()):
     """Renders the per-dataset evaluation + accuracy-by-size plots and returns the report HTML.
 
     When ``regenerate`` is False (``report.py --render-text-only``) the PNGs are not re-plotted; the
     existing on-disk PNGs are embedded as-is and any that are missing are skipped.
+
+    The cached artifacts of each dataset key in ``failed_regenerations`` (the keys
+    ``_maybe_regenerate_dataset_artifacts`` could not regenerate) were not made from the current inputs, so
+    they are skipped even when they record this report's model, and the HTML names that dataset as skipped.
 
     The section's note names, by folder name only, the held-out evaluation tree (one per ExpansionHunter
     extraction and truth version) recorded in the held-out artifacts (``_heldout_eval_tree_note``);
@@ -1653,6 +1654,10 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
     # Drop any that came from a different model than the one this report describes, rather than
     # showing an older model's numbers under this model's name.
     stale = []
+    for key in failed_regenerations:
+        for store in (evals, violins, stacked):
+            store.pop(key, None)
+        stale.append("%s (its regeneration failed; see the report.py log)" % key)
     if model_path:
         # The content fingerprint (model.fingerprint), not the file name: names are dated by day, so a
         # same-day retrain reuses the name.
@@ -1671,13 +1676,16 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
         stacked.pop(key)
     for s in sorted(set(stale)):
         print("  WARNING: skipping out-of-date dataset artifact: %s" % s, flush=True)
+    skipped_note = "" if not stale else " Skipped because they are out of date: %s." % html.escape(
+        ", ".join(sorted(set(stale))))
 
     def label_of(key, label):
         n = (evals.get(key) or {}).get("n_samples")
         return "%d %s" % (n, label) if key == "heldout_hprc" and n else label
     present = [(k, label_of(k, l)) for k, l in DATASETS if k in evals or k in stacked]
     if not present:
-        return ""
+        return "" if not stale else ("<h2>Accuracy by dataset</h2><p class='note'>No dataset to show.%s</p>"
+                                     % skipped_note)
     homo_dim = ("homo", "Homopolymers", [("nh", "Non-homopolymer"), ("ho", "Homopolymer")])
 
     def P(name):
@@ -1713,8 +1721,7 @@ def build_dataset_sections(out_dir, model_path="", regenerate=True, heldout_eval
                 "and their allele counts are not comparable."
                 % (" / ".join(format(c, ",") for c in eval_caps), format(heldout.VIOLIN_PER_SAMPLE, ","),
                    format(gen_datasets.CORRECTED_CAP_DEFAULT, ",")),
-                "" if not stale else " Skipped because they are out of date: %s."
-                % html.escape(", ".join(sorted(set(stale)))))]
+                skipped_note)]
     if any(k == "heldout_hprc" for k, _ in present):
         parts.append(_heldout_eval_tree_note(
             [store["heldout_hprc"] for store in (evals, stacked) if "heldout_hprc" in store], heldout_eval_data_dir))
@@ -2193,21 +2200,26 @@ def _maybe_regenerate_dataset_artifacts(args):
     was given (the apply needs one). Downloads nothing -- ``gen_datasets.generate`` is a no-op for a
     dataset whose parquets haven't been built locally (build the held-out ones with
     ``heldout.py --build-only``, or pass ``--heldout-eval-data-dir`` to read another held-out tree).
+
+    Returns:
+        The keys of the datasets whose regeneration failed (empty when regeneration was skipped), for
+        ``build_dataset_sections``' ``failed_regenerations``.
     """
     if args.skip_heldout_samples or args.render_text_only:
-        return
+        return []
     if not args.model:
         print("datasets: no --model given, skipping regeneration (pass --skip-heldout-samples to "
               "silence)", flush=True)
-        return
+        return []
     import gen_datasets
+    failed = []
     for key, label in DATASETS:
         print("\n==== regenerate %s artifacts (default; --skip-heldout-samples to skip) ====" % label,
               flush=True)
         # This runs after the hours-long CV, so a dataset whose parquets fail the feature-contract
         # check (heldout.assert_parquets_carry_contract, e.g. held-out parquets not rebuilt after a
-        # features.py change) is skipped with a warning instead of aborting the report. Its old
-        # artifacts then carry a different model and are dropped by build_dataset_sections.
+        # features.py change) is skipped with a warning instead of aborting the report. Its cached
+        # artifacts stay on disk but are left out of this report (build_dataset_sections' failed_regenerations).
         try:
             if gen_datasets.generate(key, args.model, args.out_dir, data_dir=args.data_dir,
                                      heldout_eval_data_dir=args.heldout_eval_data_dir) == 0:
@@ -2215,6 +2227,7 @@ def _maybe_regenerate_dataset_artifacts(args):
                 continue
         except RuntimeError as e:
             print("  WARNING: %s skipped -- %s" % (label, e), flush=True)
+            failed.append(key)
             continue
         # Record which input tree the artifacts came from and the truth releases of the parquets they scored, so a
         # later re-render names them (_heldout_eval_tree_note, build_dataset_sections) rather than whatever tree
@@ -2230,6 +2243,7 @@ def _maybe_regenerate_dataset_artifacts(args):
             artifact[TRUTH_RELEASES_KEY] = truth_releases
             with open(os.path.join(args.out_dir, name), "w") as f:
                 json.dump(artifact, f)
+    return failed
 
 
 def _regenerated_png(out_dir, name, plot_fn, regenerate, drawn):
@@ -2410,14 +2424,14 @@ def main():
     # By default, regenerate every dataset's eval/stacked artifacts from the locally-built parquets so
     # the sections reflect the current model (no download; --skip-heldout-samples opts out,
     # --render-text-only never regenerates data).
-    _maybe_regenerate_dataset_artifacts(args)
-
+    #
     # Per-dataset sections (Dataset / Homopolymers / LCF pills). Rendered from the eval_<key>.json +
-    # eval_<key>_violin.npz + stacked_<key>.json artifacts (gen_datasets.py); absent datasets, and
-    # artifacts recorded for a different model than --model, are skipped.
+    # eval_<key>_violin.npz + stacked_<key>.json artifacts (gen_datasets.py); absent datasets, artifacts
+    # recorded for a different model than --model, and datasets whose regeneration failed are skipped.
     dataset_sections_html = build_dataset_sections(args.out_dir, args.model,
                                                    regenerate=not args.render_text_only,
-                                                   heldout_eval_data_dir=args.heldout_eval_data_dir)
+                                                   heldout_eval_data_dir=args.heldout_eval_data_dir,
+                                                   failed_regenerations=_maybe_regenerate_dataset_artifacts(args))
 
     render_html(results, model_path=args.model or "(model not specified)",
                 out_html=os.path.join(args.out_dir, report_html_name(args.model)), **cv_pngs,

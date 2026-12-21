@@ -952,7 +952,11 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
           sample_number_offset=0):
     """Simulates, aligns and merges the reads of every planned spiked sample of ``people`` (see ``SIZES_BP``), with
     the in-repeat read errors of ``repeat_read_errors_tsv`` (``expanded_allele_reads.load_repeat_read_errors``) and
-    the published allele structures of ``pathogenic_allele_structures_tsv`` (``load_pathogenic_allele_structures``)."""
+    the published allele structures of ``pathogenic_allele_structures_tsv`` (``load_pathogenic_allele_structures``).
+
+    Raises:
+        ValueError: if none of ``people`` gets a spiked sample; the manifest of an earlier run then stays as it is.
+    """
     loci_table = pd.read_csv(disease_loci_tsv, sep="\t")
     repeat_errors = sim.load_repeat_read_errors(repeat_read_errors_tsv)
     allele_structures = load_pathogenic_allele_structures(pathogenic_allele_structures_tsv)
@@ -977,6 +981,9 @@ def spike(people, work_dir, reference_fasta, bwa, bwa_index_prefix, training_tab
                                                    allele_structures, fastq1, fastq2)
             manifest += rows
             dropped.update(person_dropped)
+    if not manifest:
+        raise ValueError("no spiked samples are planned for %s (see the counts above), so there is nothing to spike"
+                         % ", ".join(people))
     manifest = pd.DataFrame(manifest)
     write_samples_with_simulated_reads(
         fastq1_path, fastq2_path, bwa, bwa_index_prefix, os.path.join(out_dir, "simulated.bam"), reference_fasta,
@@ -1035,7 +1042,8 @@ def downsample_spiked_samples(source_work_dir, work_dir, reference_fasta, covera
     sample's number k), so they differ only by the simulated alleles. The copy of ``<person>_spiked_<k>`` is named
     with k + ``DOWNSAMPLED_COPY_NUMBER_OFFSET`` and its control with k + ``MATCHED_CONTROL_NUMBER_OFFSET``; their
     manifest rows are the source sample's, with ``source_label``, ``downsampled_coverage``, ``downsample_fraction``
-    and ``matched_control``, and a control's ``simulated_alleles`` 0 and simulated allele columns empty. The person's
+    and ``matched_control``, and a control's ``simulated_alleles``, ``simulated_fragments_before_loss`` and
+    ``dropped_real_pairs`` 0 and its simulated allele columns and ``fragment_keep_exponent`` empty. The person's
     reads (minicram) and truth are those of ``source_work_dir``, the ones its spiked samples were made from.
     """
     source = pd.read_csv(os.path.join(source_work_dir, "spiked", "manifest.tsv"), sep="\t")
@@ -1073,6 +1081,8 @@ def downsample_spiked_samples(source_work_dir, work_dir, reference_fasta, covera
         downsampled = rows.assign(source_label=label, downsampled_coverage=target, downsample_fraction=fraction)
         manifest.append(downsampled.assign(label=copy_label, matched_control=False))
         manifest.append(downsampled.assign(label=control_label, matched_control=True, simulated_alleles=0,
+                                           simulated_fragments_before_loss=0, dropped_real_pairs=0,
+                                           fragment_keep_exponent=None,
                                            **{c: None for c in simulated_allele_columns}))
         print("%s: %.1fx to %.1fx (%.3f of the read pairs), as %s and its control %s"
               % (label, coverage[person], target, fraction, copy_label, control_label))

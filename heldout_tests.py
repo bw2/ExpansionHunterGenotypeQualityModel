@@ -37,6 +37,20 @@ def _raw_feature_row(**overrides):
     return row
 
 
+def _run_eval_with_stub_model(parquet_path, out_json, predict, max_alleles=0, feature_names=None):
+    """Runs ``heldout.run_eval`` on ``parquet_path`` with a stub model that declares ``feature_names`` (default: the
+    current contract) and compiles each genotyping regime to its name, so ``predict(regime, X)`` stands in for
+    ``model.predict_lcf_and_proba_json``."""
+    fake_model = {"feature_names": feature_names or {b: features.feature_names(b)
+                                                     for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
+                  "genotyping_regimes": {r: r for r in features.GENOTYPING_REGIMES}}
+    with mock.patch.object(M, "load", return_value=fake_model), \
+         mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
+         mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
+         mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=predict):
+        return heldout.run_eval([parquet_path], "fake_model.json.gz", out_json, max_alleles=max_alleles)
+
+
 class NewAccTest(unittest.TestCase):
     def test_zero_defaults(self):
         acc = heldout._new_acc()
@@ -275,7 +289,7 @@ class AssertParquetsCarryContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fresh, stale = self._pair(d, "no_extraction_version")
             heldout.assert_parquets_carry_contract([fresh])  # must not raise
-            with self.assertRaisesRegex(RuntimeError, "OLD.parquet its metadata records extraction version None"):
+            with self.assertRaisesRegex(RuntimeError, "its metadata records extraction version None.*OLD.parquet"):
                 heldout.assert_parquets_carry_contract([stale])
 
     def test_error_names_the_command_that_can_actually_rebuild_the_path(self):
@@ -331,15 +345,8 @@ class RunEvalTest(unittest.TestCase):
             # A model declaring the current contract. (run_eval builds each matrix from the MODEL's
             # declared feature_names, so a model exported under an older contract is applied too; see
             # the older-contract block below.)
-            fake_model = {"feature_names": {b: features.feature_names(b)
-                                            for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
-                          "genotyping_regimes": {r: {} for r in features.GENOTYPING_REGIMES}}
-            with mock.patch.object(M, "load", return_value=fake_model), \
-                 mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
-                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda comp, X: (
-                     np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1)))):
-                out = heldout.run_eval([parquet_path], "fake_model.json.gz", out_json, max_alleles=0)
+            out = _run_eval_with_stub_model(parquet_path, out_json, lambda regime, X: (
+                np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1))))
 
             self.assertEqual(out["n_samples"], 1)
             regimes = out["genotyping_regimes"]
@@ -362,12 +369,9 @@ class RunEvalTest(unittest.TestCase):
             older = {b: list(reversed(features.feature_names(b)))[:5]
                      for b in (features.BRANCH_QUICK, features.BRANCH_FULL)}
             seen = []
-            with mock.patch.object(M, "load", return_value=dict(fake_model, feature_names=older)), \
-                 mock.patch.object(M, "fingerprint", return_value="older_model.json.gz@0"), \
-                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda comp, X: (
-                     seen.append(list(X.columns)) or np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1)))):
-                heldout.run_eval([parquet_path], "older_model.json.gz", out_json, max_alleles=0)
+            _run_eval_with_stub_model(parquet_path, out_json, lambda regime, X: (
+                seen.append(list(X.columns)) or np.ones(len(X)), np.tile([0.9, 0.05, 0.05], (len(X), 1))),
+                feature_names=older)
             self.assertEqual(sorted(map(tuple, seen)),
                              sorted([tuple(older["quick"]), tuple(older["full"]), tuple(older["full"])]))
 
@@ -393,9 +397,6 @@ class DiploidPairingTest(unittest.TestCase):
         # scored against its own row's truth allele, so neither regime is scored on the other's correction.
         rows = [_raw_feature_row(eh=10.0, true=7.0, motif_size=3, spanning_at_called=5),
                 _raw_feature_row(eh=18.0, true=10.0, motif_size=3, spanning_at_called=0, allele_rank=1)]
-        fake_model = {"feature_names": {b: features.feature_names(b)
-                                        for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
-                      "genotyping_regimes": {r: r for r in features.GENOTYPING_REGIMES}}
 
         def predict(regime, X):
             lcf, p_ok = (3.0, 0.1) if regime == features.GENOTYPING_REGIME_FULL_NONSPANNING else (1.0, 0.9)
@@ -404,12 +405,8 @@ class DiploidPairingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             parquet_path = os.path.join(d, "S.parquet")
             dataset_tests.with_extraction_version(pd.DataFrame(rows)).to_parquet(parquet_path)
-            with mock.patch.object(M, "load", return_value=fake_model), \
-                 mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
-                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=predict):
-                regimes = heldout.run_eval([parquet_path], "fake_model.json.gz", os.path.join(d, "eval.json"),
-                                           max_alleles=0)["genotyping_regimes"]
+            regimes = _run_eval_with_stub_model(parquet_path, os.path.join(d, "eval.json"),
+                                                predict)["genotyping_regimes"]
         spanning = regimes[features.GENOTYPING_REGIME_FULL_SPANNING]
         nonspanning = regimes[features.GENOTYPING_REGIME_FULL_NONSPANNING]
         self.assertEqual((spanning["mae_gated"], spanning["diploid_mae_gated"]), (3.0, 3.0))
@@ -570,22 +567,24 @@ class ShortReadTruthCheckTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "truth_contradicted_by_short_reads"):
                     score()
 
-    def test_all_loci_full_spanning_multi_scores_variant_and_hom_ref_slices(self):
-        rows = [
-            _raw_feature_row(eh=10.0, true=10.0, num_repeats_in_reference=10, variant_locus=False,
-                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.9,
-                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
-            _raw_feature_row(eh=12.0, true=10.0, num_repeats_in_reference=10, variant_locus=False,
-                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.2,
-                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
-            _raw_feature_row(eh=15.0, true=15.0, num_repeats_in_reference=10, variant_locus=True,
-                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.8,
-                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
-            _raw_feature_row(eh=10.0, true=15.0, num_repeats_in_reference=10, variant_locus=True,
-                             genotyping_branch=features.BRANCH_FULL, spanning_total=12, depth=0.1,
-                             all_loci_representative=True, in_all_loci_pool=True, all_loci_keep_probability=1.0),
-        ]
-        slices = _full_spanning_all_loci_slices(rows)
+
+class AllLociFullSpanningLabelsTest(unittest.TestCase):
+    """``all_loci_full_spanning_multi`` scores its variant and hom-ref slices, and selects and labels rows the way
+    ``dataset.label_and_filter`` does."""
+
+    @staticmethod
+    def _row(locus_id, **overrides):
+        return _raw_feature_row(**{"locus_id": locus_id, "motif_size": 1, "num_repeats_in_reference": 10,
+                                   "variant_locus": True, "genotyping_branch": features.BRANCH_FULL,
+                                   "spanning_total": 12, "depth": 0.9, "all_loci_representative": True,
+                                   "in_all_loci_pool": True, "all_loci_keep_probability": 1.0, **overrides})
+
+    def test_scores_variant_and_hom_ref_slices(self):
+        slices = _full_spanning_all_loci_slices([
+            self._row("1-1-2-AAA", eh=10.0, true=10.0, variant_locus=False, depth=0.9),
+            self._row("1-1-2-AAA", eh=12.0, true=10.0, variant_locus=False, depth=0.2),
+            self._row("1-1-2-AAA", eh=15.0, true=15.0, variant_locus=True, depth=0.8),
+            self._row("1-1-2-AAA", eh=10.0, true=15.0, variant_locus=True, depth=0.1)])
         self.assertEqual(slices["all"]["n"], 4)
         self.assertEqual(slices["variant"]["n"], 2)
         self.assertEqual(slices["hom_ref"]["n"], 2)
@@ -594,17 +593,6 @@ class ShortReadTruthCheckTest(unittest.TestCase):
         self.assertAlmostEqual(slices["hom_ref_exact"]["share_below_half_mean"], 0.0, places=3)
         self.assertAlmostEqual(slices["hom_ref"]["auc_err_mean"], 1.0, places=3)
         self.assertAlmostEqual(slices["variant"]["auc_err_mean"], 1.0, places=3)
-
-
-class AllLociFullSpanningLabelsTest(unittest.TestCase):
-    """``all_loci_full_spanning_multi`` selects and labels rows the way ``dataset.label_and_filter`` does."""
-
-    @staticmethod
-    def _row(locus_id, **overrides):
-        return _raw_feature_row(**{"locus_id": locus_id, "motif_size": 1, "num_repeats_in_reference": 10,
-                                   "variant_locus": True, "genotyping_branch": features.BRANCH_FULL,
-                                   "spanning_total": 12, "depth": 0.9, "all_loci_representative": True,
-                                   "in_all_loci_pool": True, "all_loci_keep_probability": 1.0, **overrides})
 
     def test_rows_without_spanning_reads_at_the_called_size_are_full_nonspanning(self):
         slices = _full_spanning_all_loci_slices([self._row("1-1-2-A", eh=10.0, true=10.0),
@@ -664,42 +652,20 @@ class LoadSampledForEvalTest(unittest.TestCase):
                                       genotyping_branch="quick"),
                      _raw_feature_row(locus_id=locus, eh=6.0, true=7.0, motif_size=3, depth=1.0, allele_rank=1,
                                       genotyping_branch="quick")]
-        fake_model = {"feature_names": {b: features.feature_names(b)
-                                        for b in (features.BRANCH_QUICK, features.BRANCH_FULL)},
-                      "genotyping_regimes": {r: r for r in features.GENOTYPING_REGIMES}}
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "S.parquet")
             dataset_tests.with_extraction_version(pd.DataFrame(rows)).to_parquet(path)
             capped = heldout._load_sampled_for_eval(path, set(rows[0]), 25)
-            with mock.patch.object(M, "load", return_value=fake_model), \
-                 mock.patch.object(M, "fingerprint", return_value="fake_model.json.gz@0"), \
-                 mock.patch.object(M, "compile_genotyping_regime", side_effect=lambda regime_json: regime_json), \
-                 mock.patch.object(M, "predict_lcf_and_proba_json", side_effect=lambda regime, X: (
-                     X["depth"].to_numpy(), np.tile([0.1, 0.45, 0.45], (len(X), 1)))):
-                quick = heldout.run_eval([path], "fake_model.json.gz", os.path.join(d, "eval.json"),
-                                         max_alleles=25)["genotyping_regimes"][features.GENOTYPING_REGIME_QUICK]
+            quick = _run_eval_with_stub_model(path, os.path.join(d, "eval.json"), lambda regime, X: (
+                X["depth"].to_numpy(), np.tile([0.1, 0.45, 0.45], (len(X), 1))),
+                max_alleles=25)["genotyping_regimes"][features.GENOTYPING_REGIME_QUICK]
         self.assertEqual(capped.groupby("locus_id").size().tolist(), [2] * 12)  # 12 whole loci fit in 25 rows
         self.assertEqual((quick["n"], quick["mae_gated"], quick["diploid_mae_gated"]), (24, 1.0, 0.0))
 
-    def test_per_regime_cap_does_not_starve_full_nonspanning_behind_quick(self):
-        rows = []
-        for i in range(30):
-            rows.append(_raw_feature_row(locus_id="1-%d-%d-AAA" % (100 + 10 * i, 105 + 10 * i),
-                                         eh=10.0, true=12.0, motif_size=3,
-                                         genotyping_branch="quick", spanning_at_called=10.0))
-        for i in range(6):
-            rows.append(_raw_feature_row(locus_id="2-%d-%d-CAG" % (100 + 10 * i, 105 + 10 * i),
-                                         eh=60.0, true=80.0, motif_size=3,
-                                         genotyping_branch="full", spanning_at_called=0.0))
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "S.parquet")
-            pd.DataFrame(rows).to_parquet(path)
-            capped = heldout._load_sampled_for_eval(path, set(rows[0].keys()), 10)
-        counts = capped["genotyping_regime"].value_counts().to_dict()
-        self.assertEqual(counts["quick"], 10)
-        self.assertEqual(counts["full_nonspanning"], 6)
-
-    def test_a_parquet_whose_regimes_all_fit_under_the_cap_is_read_whole(self):
+    @staticmethod
+    def _capped_and_whole_quick_and_full_nonspanning_loci(cap):
+        """Writes 30 quick loci and 6 full_nonspanning loci to a parquet and returns ``(its rows sampled with cap,
+        its rows read whole)``, both labeled."""
         rows = ([_raw_feature_row(locus_id="1-%d-%d-AAA" % (100 + 10 * i, 105 + 10 * i), eh=10.0, true=12.0,
                                   motif_size=3, genotyping_branch="quick", spanning_at_called=10.0)
                  for i in range(30)]
@@ -709,9 +675,18 @@ class LoadSampledForEvalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "S.parquet")
             pd.DataFrame(rows).to_parquet(path)
-            # 36 rows, more than the cap, but no regime has more than 30.
-            capped = heldout._load_sampled_for_eval(path, set(rows[0].keys()), 30)
-            whole, _ = dataset.label_and_filter(pd.read_parquet(path), keep_hom_twin_true=True)
+            return (heldout._load_sampled_for_eval(path, set(rows[0]), cap),
+                    dataset.label_and_filter(pd.read_parquet(path), keep_hom_twin_true=True)[0])
+
+    def test_per_regime_cap_does_not_starve_full_nonspanning_behind_quick(self):
+        capped, _ = self._capped_and_whole_quick_and_full_nonspanning_loci(10)
+        counts = capped["genotyping_regime"].value_counts().to_dict()
+        self.assertEqual(counts["quick"], 10)
+        self.assertEqual(counts["full_nonspanning"], 6)
+
+    def test_a_parquet_whose_regimes_all_fit_under_the_cap_is_read_whole(self):
+        # 36 rows, more than the cap, but no regime has more than 30.
+        capped, whole = self._capped_and_whole_quick_and_full_nonspanning_loci(30)
         pd.testing.assert_frame_equal(capped, whole[capped.columns])
 
     def test_diploid_companion_mae_accounts_for_both_alleles_of_hom_call(self):

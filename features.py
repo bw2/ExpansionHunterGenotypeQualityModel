@@ -156,11 +156,6 @@ GENOTYPING_REGIMES = (GENOTYPING_REGIME_QUICK, GENOTYPING_REGIME_FULL_SPANNING, 
 GENOTYPING_REGIME_BRANCH = {GENOTYPING_REGIME_QUICK: BRANCH_QUICK, GENOTYPING_REGIME_FULL_SPANNING: BRANCH_FULL,
                  GENOTYPING_REGIME_FULL_NONSPANNING: BRANCH_FULL}
 
-# Display labels for the report's genotyping_regime axis (the genotyping_regime names are already the
-# display names; kept as an explicit map so the report never hardcodes them).
-GENOTYPING_REGIME_DISPLAY = {GENOTYPING_REGIME_QUICK: "quick", GENOTYPING_REGIME_FULL_SPANNING: "full_spanning",
-                  GENOTYPING_REGIME_FULL_NONSPANNING: "full_nonspanning"}
-
 # Motif-size categories (repeat-unit length in bp): the lower edge of each and its label. Used to spread the training
 # sample evenly over motif sizes (``dataset.quota_sample`` with ``by_motif_size_category``) and to report errors per
 # category (``heldout.run_eval``'s ``by_motif_size_category``).
@@ -357,6 +352,17 @@ def direction_codes(eh, true, tol):
     return np.where(dr > tol, TOO_LONG, np.where(dr < -tol, TOO_SHORT, OK)).astype(int)
 
 
+def direction_codes_against_truth(eh, true, motif_size):
+    """Returns ``direction_codes`` of calls ``eh`` against truth alleles ``true`` (in repeats) of motif size
+    ``motif_size``, with the tolerance of each truth allele's size in bp (``tol_repeats(motif_size * round(true))``).
+
+    The rule that decides whether a call is right, shared by the training labels (``add_labels``) and every other
+    judge of a call against a truth allele.
+    """
+    true = np.asarray(true, dtype=float)
+    return direction_codes(eh, true, tol_repeats(np.asarray(motif_size, dtype=float) * np.round(true)))
+
+
 def genotyping_regime_of(genotyping_branch, spanning_at_called):
     """Maps each allele to its genotyping_regime.
 
@@ -385,9 +391,8 @@ def add_labels(df):
     motif = pd.to_numeric(df["motif_size"], errors="coerce").to_numpy(dtype=float)
     df["t"] = np.log(eh) - np.log(true)
     df["allele_bp"] = (motif * np.round(true)).astype("float32")
-    tol = tol_repeats(df["allele_bp"].to_numpy())
-    df["tol_repeats"] = tol.astype("int16")
-    df["dir_code"] = direction_codes(eh, true, tol)
+    df["tol_repeats"] = tol_repeats(df["allele_bp"].to_numpy()).astype("int16")
+    df["dir_code"] = direction_codes_against_truth(eh, true, motif)
     df["direction"] = pd.Series(df["dir_code"], index=df.index).map(
         dict(enumerate(DIR_CLASS_NAMES)))
     # ANALYSIS_OK[imputation]: NaN -> 0 is genotyping_regime_of's documented default.

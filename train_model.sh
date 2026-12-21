@@ -28,8 +28,14 @@
 # ACCEPT_JUDGING_RULES (space-separated, default none) names earlier truth-check judging rules
 # (check_truth_genotypes_against_short_reads.judging_rule_fingerprint) whose marks on BASE_DATA_DIR's per-source parquets
 # step 1 accepts (add_to_training_tables.py --accept-judging-rule). Without it, step 1 stops on parquets marked with any
-# rule but the current one. The default BASE_DATA_DIR's parquets are marked with rule 11088651889f, so
-# ACCEPT_JUDGING_RULES=11088651889f trains on the shipped model's truth labels.
+# rule but the current one. It accepts only those marks: before checking them, step 1 stops on every input parquet
+# (BASE_DATA_DIR's and the spiked samples') that is off the current feature contract (dataset.parquet_contract_complaint),
+# e.g. one that records no extraction version or another than dataset.EXTRACTION_VERSION, and names the commands that
+# rebuild it (README.md, "Building the training tables"; for the default SPIKED_TABLES_DIRS,
+# simulated_expansions/make_spiked_samples.sh tables tables-lower-coverage). The default inputs record no extraction
+# version, so they have to be rebuilt. A rebuilt per-source parquet loses its marks and is marked again with the
+# current rule, so training on rebuilt inputs uses the current rule's truth labels, not the shipped model's (rule
+# 11088651889f, which marks the default BASE_DATA_DIR's parquets).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

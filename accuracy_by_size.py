@@ -483,21 +483,14 @@ def plot_accuracy_by_size(data, out_png, tool_label, coverage_label, motif_desc,
     stack_order = list(reversed(CATEGORIES))  # bottom -> top
 
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(20, 9), gridspec_kw={"wspace": 0.18})
-    # Left: stacked counts.
-    bottom = np.zeros(nb)
-    for c in stack_order:
-        ax_l.bar(x, counts[c], 0.9, bottom=bottom, color=CATEGORY_COLORS[c],
-                 edgecolor="black", linewidth=0.2)
-        bottom += counts[c]
-    ax_l.set_ylabel("Number of Alleles", fontsize=12)
-    # Right: stacked fractions.
+    # Left: stacked counts. Right: stacked fractions.
     frac = {c: np.divide(counts[c], col_tot, out=np.zeros(nb), where=col_tot > 0) for c in CATEGORIES}
-    bottom = np.zeros(nb)
-    for c in stack_order:
-        ax_r.bar(x, frac[c], 0.9, bottom=bottom, color=CATEGORY_COLORS[c],
-                 edgecolor="black", linewidth=0.2)
-        bottom += frac[c]
-    ax_r.set_ylabel("Fraction of Alleles", fontsize=12)
+    for ax, heights, ylabel in ((ax_l, counts, "Number of Alleles"), (ax_r, frac, "Fraction of Alleles")):
+        bottom = np.zeros(nb)
+        for c in stack_order:
+            ax.bar(x, heights[c], 0.9, bottom=bottom, color=CATEGORY_COLORS[c], edgecolor="black", linewidth=0.2)
+            bottom += heights[c]
+        ax.set_ylabel(ylabel, fontsize=12)
     ax_r.set_ylim(0, 1.0)
     ax_r.text(0.0, 1.15, "Alleles Per Bin", transform=ax_r.transAxes, fontsize=10, color="#777777")
     for xi, n in zip(x, data["alleles_per_bin"]):

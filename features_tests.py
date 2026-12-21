@@ -47,6 +47,13 @@ class DirectionCodesTest(unittest.TestCase):
         self.assertEqual(list(features.direction_codes(eh, true, tol)),
                          [features.OK, features.TOO_LONG, features.TOO_SHORT, features.TOO_LONG])
 
+    def test_against_truth_uses_the_tolerance_of_the_rounded_truth_allele_size(self):
+        # 3 x round(16.6) = 51 bp -> 1 repeat of tolerance (16.6 x 3 = 49.8 bp would give none); 6 x 11 = 66 bp -> 1.
+        # A motif-size Series is used by position, whatever its index.
+        codes = features.direction_codes_against_truth(np.array([18.0, 12.0, 13.0]), np.array([16.6, 11.0, 11.0]),
+                                                        pd.Series([3, 6, 6], index=[7, 8, 9]))
+        self.assertEqual(list(codes), [features.OK, features.OK, features.TOO_LONG])
+
 
 class GenotypingRegimeOfTest(unittest.TestCase):
     def test_routing(self):

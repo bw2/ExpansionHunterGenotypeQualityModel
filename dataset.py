@@ -521,6 +521,45 @@ def _check_freshness(desc, sources):
     return len(redownload)
 
 
+def _eh_run_only_hail_batch_rebuilds(path):
+    """Returns the results root of the EH run that the per-source parquet ``path`` (after resolving symlinks) was
+    extracted from, when its record of sources (``_record_sources_and_remove_downloads``) rules out the local builders,
+    else None.
+
+    The local builders (``dataset.py``, ``heldout.py``) read only ``EH_RESULTS_ROOT``'s JSONs and refuse an EH build
+    that no longer counts as current against ExpansionHunter-bw2 HEAD (``assert_eh_build_matches``; not judged when
+    that checkout is absent), so a record naming another run's JSONs or such a build leaves only
+    ``build_per_source_parquets_on_hail_batch.py``. Every JSON shard of a source is in its run's
+    ``<root>/<sample label>/json/`` folder, so the record names one root.
+    """
+    record_path = _sources_record_path(os.path.realpath(path))
+    if not os.path.exists(record_path):
+        return None
+    with open(record_path) as f:
+        eh_build_by_json = json.load(f).get("eh_build_by_json", {})
+    roots = {remote.rsplit("/", 3)[0] for remote in eh_build_by_json}
+    head = _bw2_head_sha()
+    if roots - {EH_RESULTS_ROOT} or (head and not all(_eh_build_is_current(version, head)
+                                                      for version in set(eh_build_by_json.values()))):
+        return roots.pop()
+    return None
+
+
+def _hail_batch_rebuild_commands(eh_results_root, data_dir, heldout_data_dir):
+    """Returns the commands, each in backquotes, that rebuild the per-source parquets of the EH run under
+    ``eh_results_root`` on Hail Batch and download them into ``data_dir`` and ``heldout_data_dir``, followed by the
+    homopolymer hand-off steps that build the training tables from them (README.md's Building the training tables).
+
+    The build passes ``--force-build-step``, since its jobs skip every source whose parquet is already in the run's
+    cloud folder.
+    """
+    option = "" if eh_results_root == EH_RESULTS_ROOT else " --eh-results-root %s" % eh_results_root
+    return ("`python3 build_per_source_parquets_on_hail_batch.py --no-wait --force-build-step%s`, then (after its jobs) "
+            "`python3 build_per_source_parquets_on_hail_batch.py --download%s --data-dir %s --heldout-data-dir %s`, "
+            "then the homopolymer hand-off steps of README.md's Building the training tables"
+            % (option, option, data_dir, heldout_data_dir))
+
+
 def rebuild_command_for(path, keep_hom_ref_loci=False):
     """Returns the command that actually rebuilds ``path``.
 
@@ -542,7 +581,9 @@ def rebuild_command_for(path, keep_hom_ref_loci=False):
     written), and one built with the
     homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) from
     ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (the plain builders would replace it
-    with a plain e90307c table).
+    with a plain e90307c table). One whose record of sources names another EH run's JSONs, or an EH build the local
+    builders refuse (``_eh_run_only_hail_batch_rebuilds``), is rebuilt from its run on Hail Batch, downloaded into the
+    folder that owns it and handed to the homopolymer hand-off steps (``_hail_batch_rebuild_commands``).
     """
     real_path = os.path.realpath(path)
     subdir = os.path.dirname(real_path)
@@ -561,6 +602,10 @@ def rebuild_command_for(path, keep_hom_ref_loci=False):
                 "output folder and the --current-*/--old-* folders it was built from> (after rebuilding the per-source "
                 "parquets it reads), as in README.md's Building the training tables"
                 % ("--out-heldout-data-dir" if heldout_tree else "--out-data-dir", data_dir))
+    eh_results_root = _eh_run_only_hail_batch_rebuilds(real_path)
+    if eh_results_root:
+        return _hail_batch_rebuild_commands(eh_results_root, *(("<its training data folder>", data_dir) if heldout_tree
+                                                               else (data_dir, "<its held-out data folder>")))
     if heldout_tree:
         return ("python3 heldout.py --build-only --force --data-dir %s%s --samples %s"
                 % (data_dir, " --keep-hom-ref-loci" if keep_hom_ref_loci else "", sample))
@@ -579,6 +624,17 @@ def rebuild_commands_by_builder(paths, keep_hom_ref_loci=False):
     return "; ".join("%d parquet(s) (e.g. %s) -- rebuild with: %s"
                      % (len(command_paths), ", ".join(command_paths[:3]), command)
                      for command, command_paths in paths_by_command.items())
+
+
+def rebuild_instructions_by_complaint(complaints):
+    """Renders ``{path: complaint}`` as one ``\\n  - <complaint>: <its paths' rebuild_commands_by_builder>`` line per
+    distinct complaint, so a complaint and command that many parquets share (e.g. every per-source parquet after an
+    ``EXTRACTION_VERSION`` change) are named once."""
+    paths_by_complaint = {}
+    for path, complaint in sorted(complaints.items()):
+        paths_by_complaint.setdefault(complaint, []).append(path)
+    return "".join("\n  - %s: %s" % (complaint, rebuild_commands_by_builder(paths))
+                   for complaint, paths in paths_by_complaint.items())
 
 
 # The version of the rows and values the extraction (``extract_rows_and_join_truth``, with ``eh_json.extract_rows``)
@@ -1388,8 +1444,8 @@ def _relabel_hom_calls_from_dropped_twins(df, valid_before_own_filter, no_own_me
     t1 = paired["_true1"].to_numpy(dtype=float)
     m0 = paired["_motif0"].to_numpy(dtype=float)
 
-    d0 = features.direction_codes(eh0, t0, features.tol_repeats(m0 * np.round(t0)))
-    d1 = features.direction_codes(eh0, t1, features.tol_repeats(m0 * np.round(t1)))
+    d0 = features.direction_codes_against_truth(eh0, t0, m0)
+    d1 = features.direction_codes_against_truth(eh0, t1, m0)
     err0 = np.abs(np.log(eh0) - np.log(t0))
     err1 = np.abs(np.log(eh0) - np.log(t1))
 
@@ -1514,15 +1570,15 @@ def _assert_parts_share_feature_contract(parts):
     Uses the same ``parquet_contract_complaint`` as ``_parquet_reusable`` and the eval path, so all
     three agree on what "off-contract" means: a missing feature column, a missing
     ``has_own_quality_metrics``, float32 feature storage, or another ``EXTRACTION_VERSION``. The rebuild command is
-    chosen per path, since ``dataset.py`` and ``heldout.py`` each write only their own tree.
+    chosen per path, since ``dataset.py`` and ``heldout.py`` each write only their own tree, and named once per
+    complaint and command (``rebuild_instructions_by_complaint``).
     """
     stale = {p: c for p, c in ((p, parquet_contract_complaint(p)) for p in parts) if c}
     if stale:
         raise RuntimeError(
             "%d per-combo parquet(s) no longer match the current feature contract and would "
-            "contribute all-NaN, quantized or differently extracted rows if concatenated: %s."
-            % (len(stale), "; ".join("%s %s -- rebuild with: %s" % (p, c, rebuild_command_for(p))
-                                     for p, c in sorted(stale.items()))))
+            "contribute all-NaN, quantized or differently extracted rows if concatenated:%s"
+            % (len(stale), rebuild_instructions_by_complaint(stale)))
 
 
 # Called allele size bins (bp) for the training-row quotas.
@@ -1912,7 +1968,9 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
     rebuilt by ``simulated_expansions/add_to_training_tables.py``, and one whose per-source parquets were built with the
     homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) by
     ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (a ``dataset.py`` run would replace them with plain
-    e90307c tables).
+    e90307c tables). One with a per-source parquet whose record of sources names another EH run's JSONs, or an EH build
+    ``dataset.py`` refuses (``_eh_run_only_hail_batch_rebuilds``), is rebuilt from that run on Hail Batch and through
+    the homopolymer hand-off steps (``_hail_batch_rebuild_commands``).
     """
     population = {s: p for p, s in BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.items()}[parquet_subdir]
     if holds_spiked_samples(data_dir):
@@ -1922,16 +1980,18 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
         if population != "variant_loci":
             command += " --training-population %s" % population
         return "`%s`" % command
-    if any(built_with_homopolymer_handoff_fix(p) for p in glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet"))):
+    parts = sorted(glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet")))
+    if any(built_with_homopolymer_handoff_fix(p) for p in parts):
         return ("`python3 build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly --out-data-dir %s "
                 "--out-heldout-data-dir <its held-out folder> <the --current-*/--old-* folders it was built from>` "
                 "(after rebuilding the per-source parquets it reads), then check_truth_genotypes_against_short_reads.py "
                 "(its jobs, then --mark) on both output folders, then the same command without --skip-assembly, as in "
                 "README.md's Building the training tables" % data_dir)
+    eh_results_root = next((root for root in map(_eh_run_only_hail_batch_rebuilds, parts) if root), None)
+    if eh_results_root:
+        return _hail_batch_rebuild_commands(eh_results_root, data_dir, "<its held-out data folder>")
     return _build_mark_and_assemble_commands(
-        data_dir, population != "variant_loci" or any(
-            parquet_keeps_hom_ref_loci(p) for p in glob.glob(os.path.join(data_dir, SOURCE_SUBDIR, "*.parquet"))),
-        [population])
+        data_dir, population != "variant_loci" or any(parquet_keeps_hom_ref_loci(p) for p in parts), [population])
 
 
 def _build_mark_and_assemble_commands(data_dir, keep_hom_ref_loci, training_populations):

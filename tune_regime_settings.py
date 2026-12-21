@@ -89,9 +89,8 @@ def correctly_called_simulated_expansions(rows, manifest_tsvs):
 
     def called_right(simulated):
         """Whether each row's ``simulated`` allele is above the reference and within tolerance of the row's call."""
-        return (simulated > rows["truth_reference_repeats"].to_numpy(float)) & (features.direction_codes(
-            rows["eh"], simulated, features.tol_repeats(rows["motif_size"].to_numpy(float) * np.round(simulated)))
-            == features.OK)
+        return (simulated > rows["truth_reference_repeats"].to_numpy(float)) & (
+            features.direction_codes_against_truth(rows["eh"], simulated, rows["motif_size"]) == features.OK)
     # Rows labeled TOO_LONG or TOO_SHORT count no allele: a homozygous call that misses its other truth allele
     # should be doubted.
     return np.where(rows["dir_code"].to_numpy() == features.OK,

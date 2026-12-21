@@ -247,6 +247,31 @@ class BuildDatasetSectionsTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertIn("an unrecorded release", R.build_dataset_sections(d, regenerate=False))
 
+    def test_cached_artifacts_of_a_dataset_whose_regeneration_failed_are_skipped_and_named(self):
+        import argparse
+        from unittest import mock
+        import gen_datasets
+
+        def fake_generate(key, model_path, out_dir, **kwargs):
+            if key in failing:
+                raise RuntimeError("parquet no longer matches the current feature contract")
+            return 0  # no local parquets: the cached artifacts are kept
+        for failing in (["heldout_hprc"], ["heldout_hprc", "hg002_genome"]):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as d:
+                for key, _ in R.DATASETS:
+                    with open(os.path.join(d, "stacked_%s.json" % key), "w") as f:
+                        json.dump(StackedHasEveryPillOptionTest._stacked([k for k, _, _ in ABS.POK_VARIANTS]), f)
+                args = argparse.Namespace(skip_heldout_samples=False, render_text_only=False, model="m.json.gz",
+                                          out_dir=d, data_dir=d, heldout_eval_data_dir=d)
+                with mock.patch.object(gen_datasets, "generate", fake_generate), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    html = R.build_dataset_sections(d, regenerate=False,
+                                                    failed_regenerations=R._maybe_regenerate_dataset_artifacts(args))
+                self.assertNotIn("<b>held-out HPRC</b>", html)
+                for key in failing:
+                    self.assertIn("%s (its regeneration failed; see the report.py log)" % key, html)
+                self.assertEqual("<b>HG002 genome" in html, "hg002_genome" not in failing)
+
 
 class ImgToggleTest(unittest.TestCase):
     def test_both_missing_is_empty(self):
@@ -710,63 +735,46 @@ class ImportancePanelTest(unittest.TestCase):
             self.assertTrue(os.path.exists(out_png))
 
 
+def _rendered_html(results, model_path="m.json.gz", png_kwargs=(), **kwargs):
+    """Returns the HTML ``R.render_html`` writes for ``results``, with one tiny PNG as every required plot and as
+    each optional plot named in ``png_kwargs``; ``kwargs`` are passed to ``render_html`` as-is."""
+    with tempfile.TemporaryDirectory() as d:
+        png = os.path.join(d, "p.png")
+        _write_png(png)
+        out_html = os.path.join(d, "report.html")
+        R.render_html(results, png, png, png, model_path, out_html, **{k: png for k in png_kwargs}, **kwargs)
+        with open(out_html) as f:
+            return f.read()
+
+
 class RenderHtmlTest(unittest.TestCase):
     def test_writes_html_and_skips_missing_optional_sections(self):
-        with tempfile.TemporaryDirectory() as d:
-            png = os.path.join(d, "p.png")
-            _write_png(png)
-            out_html = os.path.join(d, "report.html")
-            R.render_html(_fake_results(), png, png, png, "some_model.20260707.json.gz", out_html,
-                          confusion_png=png)  # pr/roc/prob_violins left as None (optional)
-            with open(out_html) as f:
-                html = f.read()
-            self.assertTrue(html.startswith("<!doctype html>"))
-            self.assertIn("some_model.20260707.json.gz", html)
-            self.assertIn("Feature definitions", html)
-            self.assertNotIn("PR-ROC curves", html)               # pr_png=None -> section skipped
-            # the direction-head panels are optional too
-            self.assertNotIn("Add-one-feature ablation (direction prediction)", html)
+        # pr/roc/prob_violins left as None (optional)
+        html = _rendered_html(_fake_results(), "some_model.20260707.json.gz", png_kwargs=["confusion_png"])
+        self.assertTrue(html.startswith("<!doctype html>"))
+        self.assertIn("some_model.20260707.json.gz", html)
+        self.assertIn("Feature definitions", html)
+        self.assertNotIn("PR-ROC curves", html)               # pr_png=None -> section skipped
+        # the direction-head panels are optional too
+        self.assertNotIn("Add-one-feature ablation (direction prediction)", html)
 
     def test_direction_ablation_sections_render_when_their_pngs_are_supplied(self):
-        with tempfile.TemporaryDirectory() as d:
-            png = os.path.join(d, "p.png")
-            _write_png(png)
-            out_html = os.path.join(d, "report.html")
-            R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html,
-                          dir_importance_png=png, dir_ablation_png=png)
-            with open(out_html) as f:
-                html = f.read()
-            self.assertIn("Add-one-feature ablation (direction prediction)", html)
-            self.assertIn("Relative feature importance (per allele size bucket, direction prediction)",
-                          html)
+        html = _rendered_html(_fake_results(), png_kwargs=["dir_importance_png", "dir_ablation_png"])
+        self.assertIn("Add-one-feature ablation (direction prediction)", html)
+        self.assertIn("Relative feature importance (per allele size bucket, direction prediction)", html)
 
     def test_simulated_expansions_are_described_only_when_training_holds_spiked_samples(self):
-        with tempfile.TemporaryDirectory() as d:
-            png = os.path.join(d, "p.png")
-            _write_png(png)
-            out_html = os.path.join(d, "report.html")
-            for spiked in (False, True, None):
-                R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html, spiked_training_samples=spiked)
-                with open(out_html) as f:
-                    html = f.read()
-                self.assertEqual("Simulated expansions:" in html, spiked is not False)
-                self.assertEqual("come from real samples only" in html, spiked is True)
-                self.assertEqual("may include spiked rows" in html, spiked is None)
+        for spiked in (False, True, None):
+            html = _rendered_html(_fake_results(), spiked_training_samples=spiked)
+            self.assertEqual("Simulated expansions:" in html, spiked is not False)
+            self.assertEqual("come from real samples only" in html, spiked is True)
+            self.assertEqual("may include spiked rows" in html, spiked is None)
 
     def test_truth_set_is_the_one_the_cached_cross_validation_recorded(self):
-        with tempfile.TemporaryDirectory() as d:
-            png = os.path.join(d, "p.png")
-            _write_png(png)
-            out_html = os.path.join(d, "report.html")
-            results = [dict(r, **{R.TRUTH_RELEASES_KEY: ["release_a"]}) for r in _fake_results()]
-            R.render_html(results, png, png, png, "m.json.gz", out_html)
-            with open(out_html) as f:
-                html = f.read()
-            self.assertIn("<b>Truth set</b> of the cross-validation: <code>release_a</code>", html)
-            self.assertNotIn(os.path.basename(R.dataset.TRUTH_GENOTYPES_ROOT), html)
-            R.render_html(_fake_results(), png, png, png, "m.json.gz", out_html)
-            with open(out_html) as f:
-                self.assertIn("of the cross-validation: <b>an unrecorded release</b>", f.read())
+        html = _rendered_html([dict(r, **{R.TRUTH_RELEASES_KEY: ["release_a"]}) for r in _fake_results()])
+        self.assertIn("<b>Truth set</b> of the cross-validation: <code>release_a</code>", html)
+        self.assertNotIn(os.path.basename(R.dataset.TRUTH_GENOTYPES_ROOT), html)
+        self.assertIn("of the cross-validation: <b>an unrecorded release</b>", _rendered_html(_fake_results()))
 
 
 class SpikedSampleExclusionAndAblationCapTest(unittest.TestCase):

@@ -791,7 +791,8 @@ class DownsampleSpikedSamplesTest(unittest.TestCase):
             # 0.1 fragment starts per bp of 100 bp reads: 20x.
             pd.DataFrame([{"label": "P_spiked_3", "person": "P", "sex": "female", "locus_id": "L",
                            "simulated_alleles": 1, "copies": 100, "size_bp": 300, "simulated_allele_structure": "pure",
-                           "hemizygous": False, "fragment_starts_per_bp": 0.1}]).to_csv(
+                           "hemizygous": False, "fragment_starts_per_bp": 0.1, "fragment_keep_exponent": 1.7,
+                           "simulated_fragments_before_loss": 218, "dropped_real_pairs": 174}]).to_csv(
                 os.path.join(source, "spiked", "manifest.tsv"), sep="\t", index=False)
             truth = truth_table([["L", "chr1", 100, 130, "CAG", 10, 10, 12, 1.0, 1.0, True]])
             with mock.patch.object(spike, "person_truth_at_loci", return_value=truth) as person_truth_at_loci:
@@ -809,7 +810,12 @@ class DownsampleSpikedSamplesTest(unittest.TestCase):
         self.assertEqual(manifest[["label", "matched_control", "simulated_alleles", "source_label"]].values.tolist(),
                          [["P_spiked_100003", False, 1, "P_spiked_3"], ["P_spiked_200003", True, 0, "P_spiked_3"]])
         self.assertEqual(manifest["downsample_fraction"].tolist(), [0.5, 0.5])
-        self.assertTrue(manifest.loc[1, ["copies", "size_bp", "simulated_allele_structure"]].isna().all())
+        self.assertTrue(manifest.loc[1, ["copies", "size_bp", "simulated_allele_structure",
+                                         "fragment_keep_exponent"]].isna().all())
+        # The control is the person's own reads: no simulated fragments, and none of the person's pairs dropped for
+        # them, while the copy keeps its source sample's.
+        self.assertEqual(manifest[["simulated_fragments_before_loss", "dropped_real_pairs"]].values.tolist(),
+                         [[218, 174], [0, 0]])
         # About half of each kind of pair is kept, and the same person's pairs in both.
         self.assertAlmostEqual(len(names["control"]) / len(real), 0.5, delta=0.1)
         self.assertEqual({n for n in names["copy"] if n.startswith("real")}, {n for n in names["control"]
@@ -924,6 +930,16 @@ class SpikeManifestTest(unittest.TestCase):
             manifest = pd.read_csv(os.path.join(d, "spiked", "manifest.tsv"), sep="\t")
         self.assertEqual([call.args[0] for call in simulate_person.call_args_list], ["B"])
         self.assertEqual(manifest["label"].tolist(), ["B_spiked_0"])
+
+    def test_people_without_any_spikeable_loci_raise_and_leave_the_earlier_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "spiked"))
+            path = os.path.join(d, "spiked", "manifest.tsv")
+            pd.DataFrame([{"label": "A_spiked_0", "person": "A"}, {"label": "B_spiked_0", "person": "B"}]).to_csv(
+                path, sep="\t", index=False)
+            with self.assertRaisesRegex(ValueError, "no spiked samples are planned for B"):
+                self.spike_with_mocks(d, ["B"], [pd.DataFrame([])])
+            self.assertEqual(pd.read_csv(path, sep="\t")["label"].tolist(), ["A_spiked_0", "B_spiked_0"])
 
     def test_failed_alignment_leaves_manifest_unwritten(self):
         with tempfile.TemporaryDirectory() as d:

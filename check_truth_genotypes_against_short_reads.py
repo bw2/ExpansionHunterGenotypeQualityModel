@@ -46,7 +46,6 @@ import shlex
 import subprocess
 import sys
 
-import numpy as np
 import pandas as pd
 
 import dataset
@@ -242,9 +241,7 @@ def disagreeing_loci_and_truth_of_source(parquet_path):
         truth_short=("true", "min"), truth_long=("true", "max"), motif_size=("motif_size", "first"))
     truth[["truth_short", "truth_long", "motif_size"]] = truth[["truth_short", "truth_long", "motif_size"]].round().astype(int)
     called = with_truth[with_truth["eh"].notna()]
-    true = called["true"].to_numpy(float)
-    codes = features.direction_codes(called["eh"].to_numpy(float), true,
-                                     features.tol_repeats(called["motif_size"].to_numpy(float) * np.round(true)))
+    codes = features.direction_codes_against_truth(called["eh"].to_numpy(float), called["true"], called["motif_size"])
     return set(called.loc[codes != features.OK, "locus_id"]), truth
 
 
