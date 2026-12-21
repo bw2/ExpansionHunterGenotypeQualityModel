@@ -14,7 +14,7 @@ row -- ensures no locus leaks between train and test.
 
 The report (a single standalone ``.html`` with embedded plots) shows:
   - the raw-EH vs gated-LCF MAE chart (apply the LCF only where ``pOk < 0.5``),
-    per genotyping_regime, on a broken linear axis;
+    per genotyping_regime, on a linear axis, broken when one bar dwarfs the rest;
   - direction-head confusion matrices, ROC / precision-recall curves and probability violins;
   - per-genotyping_regime permutation feature importance (relative), for the q head
     and for the direction head separately;
@@ -322,8 +322,8 @@ def _stale_contract_warning(results, homo_results=None):
     features", and the importance note says the bars were measured on the CALIBRATION chromosomes.
 
     Both caches are checked. The homopolymer panels come from ``results_homopolymer.json``, whose
-    only other guard is a per-regime row count -- which passes unchanged when the code, not the data,
-    is what moved on.
+    other guard (``_stale_homopolymer_regimes``) compares data pools (row counts for older caches) --
+    which pass unchanged when the code, not the data, is what moved on.
 
     ``importance_direction`` doubles as the provenance marker for the second claim: it was added by
     the same change that moved importance off the test chromosomes, so a ranking without it was
@@ -495,7 +495,11 @@ def _evaluate_all_regimes_checkpointed(data_dir, folds, train_cap, out_dir, homo
     If a long CV run is interrupted after finishing one or two regimes, restarting with the same
     ``folds``, ``train_cap`` and data pool (``_pool_fingerprint``) resumes from the per-regime checkpoint
     files instead of recomputing completed regimes; a checkpoint written for anything else (or before
-    the pool was recorded) is stale and recomputed. Checkpoint files are removed once all regimes finish.
+    the pool was recorded) is stale and recomputed. The checkpoint files are left on disk; the caller
+    removes them (``_cleanup_checkpoints``) once it has written the results.
+
+    Returns:
+        ``(evals, ckpt_paths)``: per regime ``(result, oof)``, and every regime's checkpoint file paths.
     """
     tag = "homopolymer" if homopolymers_only else "main"
     meta_expected = {"folds": folds, "train_cap": train_cap, "homopolymers_only": bool(homopolymers_only),
@@ -629,7 +633,8 @@ def _save_dir_oof(evals, path):
 # --- plots ----------------------------------------------------------------
 
 def plot_mae(results, out_png, title_tag=""):
-    """Draws the raw-EH vs gated-LCF MAE bar chart (broken linear axis), per genotyping_regime.
+    """Draws the raw-EH vs gated-LCF MAE bar chart (linear axis, broken when one bar dwarfs the rest), per
+    genotyping_regime.
 
     ``title_tag`` (the dataset and loci set) is added as a second title line, so charts of different
     datasets cannot be mistaken for one another.

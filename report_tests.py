@@ -656,13 +656,12 @@ class DirImportanceTest(unittest.TestCase):
         return dmodel, X.iloc[half:].reset_index(drop=True), y[half:]
 
     def test_a_shuffled_column_is_restored_before_the_next_feature_is_measured(self):
-        # depth and coverage BOTH carry signal and noise none. A column that is shuffled and not restored
-        # would corrupt every feature measured after it, so the later informative feature would score near
-        # zero. One informative feature cannot show that; two, with the noise column last, can.
+        # depth and coverage BOTH carry signal and noise none. Every rise is measured against one log-loss of
+        # the unshuffled rows, so a column that is shuffled and not restored adds its loss rise to every feature
+        # measured after it: the noise column, measured last, would carry the informative columns' rises.
         dmodel, X, y = self._fitted(["depth", "coverage", "noise"], ["depth", "coverage"], 0.7, 1)
         ranked = dict((f, m) for f, m, _ in R._dir_importance(dmodel, X, y, list(X.columns)))
-        # Both informative features must score well above the noise one. If the shuffle of an
-        # earlier column leaked, whichever informative column came after it would collapse.
+        # Both informative features must score well above the noise one, which a leaked shuffle would inflate.
         self.assertGreater(ranked["depth"], 10 * abs(ranked["noise"]) + 0.01)
         self.assertGreater(ranked["coverage"], 10 * abs(ranked["noise"]) + 0.01)
 

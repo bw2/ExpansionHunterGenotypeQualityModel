@@ -1255,9 +1255,19 @@ def build_per_source_parquet(out_path, sample, sample_label, row_sample_id, sour
     BED into ``truth_dl_dir``. ``row_sample_id``, ``source_desc`` and ``keep_hom_ref_loci`` are passed to
     ``write_per_source_parquet``.
 
+    Exits nonzero, before listing or downloading anything, when the parquet at ``out_path`` was built with the
+    homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) or from another EH run's JSONs
+    (``_eh_run_only_hail_batch_rebuilds``), which a build here would replace with a plain extraction of
+    ``EH_RESULTS_ROOT``'s JSONs, naming the command that rebuilds it (``rebuild_command_for``).
+
     Returns:
         The written rows, or None when the cached parquet was reused.
     """
+    if os.path.exists(out_path) and (built_with_homopolymer_handoff_fix(out_path)
+                                     or _eh_run_only_hail_batch_rebuilds(out_path) not in (None, EH_RESULTS_ROOT)):
+        sys.exit("ERROR: %s was built with the homopolymer hand-off fix or from another EH run's JSONs, which a build "
+                 "here would replace with a plain extraction of %s's JSONs; rebuild it with %s"
+                 % (out_path, EH_RESULTS_ROOT, rebuild_command_for(out_path)))
     json_remote = _list_json_inputs(sample_label)
     truth_sources = _truth_sources(sample, truth_dl_dir)
     sources = [("json shard %d" % i, r, os.path.join(json_dl_dir, os.path.basename(r)))
@@ -1968,9 +1978,11 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
     rebuilt by ``simulated_expansions/add_to_training_tables.py``, and one whose per-source parquets were built with the
     homopolymer hand-off fix (``built_with_homopolymer_handoff_fix``) by
     ``build_per_source_parquets_with_homopolymer_handoff_fix.py`` (a ``dataset.py`` run would replace them with plain
-    e90307c tables). One with a per-source parquet whose record of sources names another EH run's JSONs, or an EH build
-    ``dataset.py`` refuses (``_eh_run_only_hail_batch_rebuilds``), is rebuilt from that run on Hail Batch and through
-    the homopolymer hand-off steps (``_hail_batch_rebuild_commands``).
+    e90307c tables). ``dataset.py`` refuses a per-source parquet whose record of sources names another EH run's JSONs,
+    or an EH build it no longer counts as current (``_eh_run_only_hail_batch_rebuilds``), so it cannot assemble a folder
+    holding one: its per-source parquets are rebuilt from that run on Hail Batch (``_hail_batch_rebuild_commands``),
+    and the training tables are assembled by the homopolymer hand-off builder in its own ``--out-data-dir``, the folder
+    to pass as ``--data-dir`` instead.
     """
     population = {s: p for p, s in BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION.items()}[parquet_subdir]
     if holds_spiked_samples(data_dir):
@@ -1989,7 +2001,10 @@ def command_that_builds_branch_parquets(data_dir, parquet_subdir):
                 "README.md's Building the training tables" % data_dir)
     eh_results_root = next((root for root in map(_eh_run_only_hail_batch_rebuilds, parts) if root), None)
     if eh_results_root:
-        return _hail_batch_rebuild_commands(eh_results_root, data_dir, "<its held-out data folder>")
+        return ("%s, then (after the marking of its output folders) the same hand-off command without --skip-assembly "
+                "(which assembles the training tables in its --out-data-dir, not in %s, whose per-source parquets "
+                "dataset.py refuses: pass that folder as --data-dir instead)"
+                % (_hail_batch_rebuild_commands(eh_results_root, data_dir, "<its held-out data folder>"), data_dir))
     return _build_mark_and_assemble_commands(
         data_dir, population != "variant_loci" or any(parquet_keeps_hom_ref_loci(p) for p in parts), [population])
 

@@ -307,6 +307,25 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
         np.testing.assert_array_equal(length_pool, variant_pool)
         self.assertIs(length_groups, captured["fold_groups"])
 
+    def test_with_a_full_train_cap_the_direction_heads_get_the_settings_scaled_to_the_train_cap(self):
+        captured = {}
+
+        def fake_fit_heads(*args, **kwargs):
+            captured.update(kwargs)
+            raise StopIteration
+
+        with tempfile.TemporaryDirectory() as d:
+            for subdir, table in (("parquet_all_loci", _training_table(0.0, (True, False, False))),
+                                  ("parquet", _training_table(9.0, (True,)))):
+                os.makedirs(os.path.join(d, subdir))
+                table.to_parquet(os.path.join(d, subdir, "quick.parquet"))
+            with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), self.assertRaises(StopIteration):
+                train.fit_genotyping_regime("quick", d, 1000, parquet_subdir="parquet_all_loci",
+                                            length_head_parquet_subdir="parquet", hom_ref_locus_direction_training_rows=8,
+                                            spiked_sample_weight=20, full_train_cap=4000)
+        # No spiked rows here, so the weight stays; DirectionSettingsAtTrainCapTest scales it.
+        self.assertEqual((captured["hom_ref_locus_direction_training_rows"], captured["spiked_sample_weight"]), (2, 20))
+
     def test_variant_locus_rows_keep_their_own_cap_and_hom_ref_rows_get_theirs_in_every_direction_head(self):
         people = ["P%02d" % i for i in range(8)]
         df = pd.DataFrame({"person": np.repeat(people, 4), "motif_size": 3.0, "eh": 10.0, "dir_code": features.OK,
@@ -475,6 +494,33 @@ class SpikedSampleDirectionWeightTest(unittest.TestCase):
         self.assertIsNone(train.direction_head_sample_weights(df, np.array([0])))
 
 
+class DirectionSettingsAtTrainCapTest(unittest.TestCase):
+    # 1000 real variant-locus rows called 30 bp, 20 spiked rows called 300 bp (another quota cell), 600 hom-ref-locus
+    # rows. At 2000 + 600 rows every row trains; at 220 + 66 the quota sample keeps the 20 spiked rows and 200 others.
+    DF = pd.DataFrame({"individual": ["HG002"] * 1000 + ["HG002_spiked_7"] * 20 + ["HG002"] * 600,
+                       "motif_size": 3.0, "eh": [10.0] * 1000 + [100.0] * 20 + [10.0] * 600,
+                       "dir_code": features.OK, "variant_locus": [True] * 1020 + [False] * 600})
+
+    def _settings(self, df, hom_ref_locus_rows, spiked_sample_weight):
+        return train.direction_settings_at_train_cap(df, np.arange(len(df)), 220, 2000, hom_ref_locus_rows,
+                                                     spiked_sample_weight)
+
+    def test_spiked_rows_keep_their_share_of_the_training_weight_and_hom_ref_rows_scale_with_the_cap(self):
+        hom_ref_locus_rows, weight = self._settings(self.DF, 600, 20)
+        self.assertEqual(hom_ref_locus_rows, 66)
+        self.assertAlmostEqual(20 * 20 / (20 * 20 + 1600), weight * 20 / (weight * 20 + 200 + 66))
+
+    def test_without_hom_ref_locus_rows_the_whole_pool_is_one_quota_sample(self):
+        hom_ref_locus_rows, weight = self._settings(self.DF[:1020].drop(columns="variant_locus"), None, 20)
+        self.assertIsNone(hom_ref_locus_rows)
+        self.assertAlmostEqual(weight, 20 * (20 / 1000) / (20 / 200))
+
+    def test_keeps_the_weight_without_spiked_rows_and_leaves_none_unset(self):
+        no_spiked = self.DF.assign(individual="HG002")
+        self.assertEqual(self._settings(no_spiked, 600, 20), (66, 20))
+        self.assertEqual(self._settings(self.DF, 600, None), (66, None))
+
+
 class RecipeTest(unittest.TestCase):
     DEFAULTS = {"training_population": "variant_loci", "length_head_training_population": None,
                 "hom_ref_locus_direction_training_rows": None, "quota_by_motif_size_category": False,
@@ -524,14 +570,15 @@ class RecipeTest(unittest.TestCase):
         population = train.dataset.BRANCH_PARQUET_SUBDIR_BY_TRAINING_POPULATION
         for regime in features.GENOTYPING_REGIMES:
             with mock.patch.object(train, "fit_genotyping_regime") as fit:
-                train.fit_genotyping_regime_from_settings(regime, "data", 1000, settings, exclude_chroms={"1"})
+                train.fit_genotyping_regime_from_settings(regime, "data", 1000, settings, exclude_chroms={"1"},
+                                                          full_train_cap=3000)
             fit.assert_called_once_with(
                 regime, "data", 1000, parquet_subdir=population["all_loci"],
                 length_head_parquet_subdir=population["variant_loci"], hom_ref_locus_direction_training_rows=500,
                 quota_by_motif_size_category=True,
                 balance_too_long_and_too_short_by_called_size=regime == features.GENOTYPING_REGIME_FULL_NONSPANNING,
                 hom_ref_importance_weight="sqrt_ratio", direction_calibration="isotonic", spiked_sample_weight=20.0,
-                exclude_chroms={"1"})
+                exclude_chroms={"1"}, full_train_cap=3000)
 
 
 class TrainingProvenanceTest(unittest.TestCase):

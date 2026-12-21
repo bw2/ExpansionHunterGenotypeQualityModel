@@ -83,8 +83,9 @@ def gen_stacked(spec, model_path, out_json, corrected_cap, compiled_model):
     ``category__<key>`` column) crossed with each ``A.PURITY_VARIANTS`` key (``off`` = all alleles, the
     filtered key keeps only alleles above its truth-purity threshold) crossed with each
     ``A.POK_VARIANTS`` key (``all`` = every allele, every other key keeps only the alleles below, or at
-    or above, its threshold on the model's own predicted ``pok``, regardless of which correction variant
-    is selected; the "below" strata are nested, not disjoint).
+    or above, its threshold on the model's own predicted pOk: the ``pok`` column for ``raw``, and every gated
+    variant's own ``pok__<key>`` column, in which the pOk follows its call when the corrected calls are re-paired
+    with the truth alleles by size; the "below" strata are nested, not disjoint).
     """
     variants = [v[0] for v in A.CORRECTION_VARIANTS]
     purities = [v[0] for v in A.PURITY_VARIANTS]

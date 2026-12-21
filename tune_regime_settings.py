@@ -2,9 +2,11 @@
 
 Each candidate (a ``train.py`` recipe entry: ``{setting: value}``) is trained once per fold by
 ``train.fit_genotyping_regime`` with the fold's test chromosomes left out (``report.make_folds``), at ``--train-cap``
-rows; ``hom_ref_locus_direction_training_rows`` is scaled by ``--train-cap / --full-train-cap`` so the hom-ref and
-variant rows keep the full-size recipe's proportions. The fold's model then scores the test chromosomes' rows of the
-regime's tables (``test_rows``):
+rows, keeping the full-size recipe's direction-head proportions (``train.direction_settings_at_train_cap``):
+``hom_ref_locus_direction_training_rows`` is scaled by ``--train-cap / --full-train-cap`` so the hom-ref and variant
+rows keep their proportions, and ``spiked_sample_direction_weight`` so the spiked samples' rows, which quota sampling
+keeps almost whole at any cap, carry the same share of the head's training weight as at ``--full-train-cap``. The
+fold's model then scores the test chromosomes' rows of the regime's tables (``test_rows``):
 
 - E: the spiked samples' simulated expanded alleles called correctly (``correctly_called_simulated_expansions``),
   share doubted (pTooLong >= 0.5), of the variant-locus table, which keeps all of them (the all-loci table keeps a
@@ -211,12 +213,9 @@ def main():
         test = rows[rows["chrom"].astype(str).isin(fold["test"])]
         for name, s in settings.items():
             print("==== %s fold %d (test %s): %s ====" % (args.regime, i, ",".join(fold["test"]), name), flush=True)
-            hom_ref_rows = s["hom_ref_locus_direction_training_rows"]
-            if hom_ref_rows is not None:
-                hom_ref_rows = max(1, round(hom_ref_rows * args.train_cap / args.full_train_cap))
             qreg, dmodel, branch, names, _ = train.fit_genotyping_regime_from_settings(
-                args.regime, args.data_dir, args.train_cap, dict(s, hom_ref_locus_direction_training_rows=hom_ref_rows),
-                exclude_chroms=set(fold["test"]))
+                args.regime, args.data_dir, args.train_cap, s, exclude_chroms=set(fold["test"]),
+                full_train_cap=args.full_train_cap)
             p_ok, p_too_long, gated = score_fold(test, qreg, dmodel, branch, names)
             fold_rows = test[["is_spiked", "correctly_called_simulated_expansions", "representative", "variant_locus",
                               "motif_size", "dir_code", "true"]].assign(

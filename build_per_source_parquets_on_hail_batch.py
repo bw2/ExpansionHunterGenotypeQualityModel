@@ -6,7 +6,10 @@ and ~95 GB of downloads. Each job here runs the same code on one source
 (``dataset.write_per_source_parquet``, shipped into the job with the modules it imports) and writes the source's
 parquet and the record of the cloud versions it was built from (``<name>.parquet.sources.json``) to --output-dir.
 Every parquet keeps a sample of the loci where the truth equals the reference (``keep_hom_ref_loci``), so it serves
-both training populations: today's recipe keeps only its variant-locus rows (``dataset.variant_locus_rows``).
+both training populations: the variant-locus rows (``dataset.variant_locus_rows``) and the all-loci rows, whose sampled
+hom-ref rows the shipped recipe (``genotype_quality_model_recipe.json``) adds to the variant-locus rows to train the
+``quick`` and ``full_spanning`` direction heads (their length heads and the ``full_nonspanning`` regime train on the
+variant-locus rows only).
 
 ``--download`` then copies each parquet and its record to the path the local builders write: ``data/real_quick/`` for
 the 4 training combos (``dataset.build_combo``), ``data_eval_43/real_43/`` for the 50 promoted and 81 held-out samples

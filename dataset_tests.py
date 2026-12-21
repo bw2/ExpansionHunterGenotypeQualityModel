@@ -1029,6 +1029,37 @@ class BuildComboTest(unittest.TestCase):
             row = merged[(merged["locus_id"] == "1-1-2-A") & (merged["allele_rank"] == 1)].iloc[0]
             self.assertEqual(row["true"], 21.0)
 
+    def test_refuses_to_replace_a_parquet_built_with_the_handoff_fix_or_from_another_eh_run(self):
+        # A build here extracts EH_RESULTS_ROOT's JSONs, so it would replace such a parquet (and its truth marks).
+        other_run_json = "gs://bucket/other_run/HG002_10x/json/a.json.gz"
+        current_run_json = "%s/HG002_10x/json/a.json.gz" % dataset.EH_RESULTS_ROOT
+        with tempfile.TemporaryDirectory() as d:
+            out_path = os.path.join(d, dataset.SOURCE_SUBDIR, "HG002_10x.parquet")
+            os.makedirs(os.path.dirname(out_path))
+            write_contract_parquet(out_path)
+            for record, head, expected_command in (
+                    ({"eh_build_by_json": {current_run_json: "e90307c"}, "homopolymer_handoff_fix": {}}, None,
+                     "build_per_source_parquets_with_homopolymer_handoff_fix.py --skip-assembly"),
+                    ({"eh_build_by_json": {other_run_json: "b1fbc23"}}, None,
+                     "--eh-results-root gs://bucket/other_run"),
+                    # EH_RESULTS_ROOT's JSONs, with or without a build that no longer counts as current: built here.
+                    ({"eh_build_by_json": {current_run_json: "e90307c"}}, None, None),
+                    ({"eh_build_by_json": {current_run_json: "e90307c"}}, "c0ffee1", None)):
+                with open(dataset._sources_record_path(out_path), "w") as f:
+                    json.dump(dict(record, cloud_versions={}), f)
+                # A build here starts by listing the sources, which the refusal comes before.
+                with self.subTest(record=record, head=head), \
+                        mock.patch.object(dataset, "_bw2_head_sha", return_value=head), \
+                        mock.patch.object(dataset, "_eh_build_is_current", return_value=False), \
+                        mock.patch.object(dataset, "_list_json_inputs",
+                                          side_effect=AssertionError("listed the sources")), \
+                        self.assertRaises(SystemExit if expected_command else AssertionError) as raised:
+                    dataset.build_per_source_parquet(out_path, "HG002", "HG002_10x", "HG002_10x", "HG002 10x", d, d,
+                                                     True, False)
+                if expected_command:
+                    self.assertIn(expected_command, str(raised.exception))
+            self.assertEqual(len(pd.read_parquet(out_path)), 1)
+
 
 class SourcesRecordTest(unittest.TestCase):
     """A parquet whose downloads were deleted after the build is reused only while the cloud sources
@@ -1642,7 +1673,11 @@ class AssertParquetsUpToDateTest(unittest.TestCase):
             self.assertIn("`python3 build_per_source_parquets_on_hail_batch.py --download --eh-results-root "
                           "gs://bucket/other_run --data-dir %s --heldout-data-dir <its held-out data folder>`" % d,
                           command)
-            self.assertNotIn("dataset.py", command)
+            self.assertNotIn("python3 dataset.py", command)
+            # The hand-off builder assembles the training tables in its own folder, so the retry has to name it.
+            self.assertIn("the same hand-off command without --skip-assembly (which assembles the training tables in "
+                          "its --out-data-dir, not in %s, whose per-source parquets dataset.py refuses: pass that "
+                          "folder as --data-dir instead)" % d, command)
 
     def test_a_folder_with_spiked_samples_is_rebuilt_by_add_to_training_tables_not_dataset_py(self):
         # Its per-source parquets are links into another data folder, which a dataset.py rebuild would overwrite.

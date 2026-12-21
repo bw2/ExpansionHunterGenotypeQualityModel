@@ -43,8 +43,8 @@ Each output parquet also gets the record dataset.py and heldout.py keep next to 
 ``homopolymer_handoff_fix``, the record of the b1fbc23 extraction its replaced loci come from.
 
 These folders are inputs for ``train.py --data-dir`` and the evaluation scripts. Don't run dataset.py or heldout.py
-builds on them: those would rebuild their parquets as plain e90307c tables (today they stop first, because the
-e90307c build no longer counts as current against ExpansionHunter-bw2 HEAD).
+builds on them: those would rebuild their parquets as plain e90307c tables, so they stop at the first parquet built
+here (``dataset.build_per_source_parquet``).
 
 Usage (the assembly leaves out the truth labels each person's own short reads contradict, so the outputs are marked
 before it, as for dataset.py):

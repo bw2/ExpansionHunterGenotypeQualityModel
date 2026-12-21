@@ -94,14 +94,13 @@ def _new_acc():
     # sum_* feed the MAE; err_* hold the per-allele |error| (float32) for an exact pooled median;
     # helped_*/hurt_*/n_* count, per pOk stratum, how many alleles the LCF would move closer to
     # (helped) / further from (hurt) the truth than raw EH -- evaluated on EVERY allele, so the
-    # pOk>=0.5 stratum shows what the gate avoids by keeping raw EH there. Homopolymer (1 bp motif)
-    # loci are EXCLUDED from every scalar metric and from the red/pok/lcf violin sample (they are
-    # summarized on their own in the by-motif-size violins); only the mred/mpok/motif sample keeps
-    # them. red/pok/lcf_all = capped per-allele (signed error reduction, pOk, predicted LCF) over the
-    # full pOk range (non-homopolymer); mred/mpok/motif_all = the same reduction + pOk + motif size in
-    # bp over ALL loci, for the by-motif-size violins.
-    # h_* are the homopolymer-only (1 bp motif) counterparts of n/sum_db/sum_da/err, for the separate
-    # homopolymer MAE bar chart (everything else above is non-homopolymer).
+    # pOk>=0.5 stratum shows what the gate avoids by keeping raw EH there. The unprefixed scalar
+    # metrics and red/pok/lcf/pdiff violin samples leave out homopolymer (1 bp motif) loci; the h_*
+    # keys hold the same metrics and samples for the homopolymer loci alone (all but ex_eh/ex_gated,
+    # which are non-homopolymer only), for the separate homopolymer charts; the mred/mpok/motif sample
+    # combines both. red/pok/lcf_all = capped per-allele (signed error reduction, pOk, predicted LCF)
+    # over the full pOk range; mred/mpok/motif_all = the same reduction + pOk + motif size in bp over
+    # ALL loci, for the by-motif-size violins.
     # pdiff_all / h_pdiff_all = per-allele direction-head lean (pTooLong - pTooShort), sampled +
     # per-sample capped exactly like red/pok/lcf, for the by-lean error-reduction violins.
     # pok_correct = 3-class argmax accuracy over OK / TOO_LONG / TOO_SHORT; gate_correct = accuracy of
@@ -120,7 +119,7 @@ def _new_acc():
                 h_pok_correct=0, h_gate_correct=0,
                 h_n_lt=0, h_helped_lt=0, h_hurt_lt=0, h_n_ge=0, h_helped_ge=0, h_hurt_ge=0,
                 h_red_all=[], h_pok_all=[], h_lcf_all=[], h_pdiff_all=[], per_sample={},
-                per_sample_diploid={}, per_sample_by_motif_size_category={})
+                per_sample_by_motif_size_category={})
 
 
 def _violin_rows(n):
@@ -184,11 +183,6 @@ def _accumulate_predictions(acc, sub, lcf, proba, sample_name):
     totals[1] += float(d_gated[~homo].sum())
     totals[2] += int(homo.sum())
     totals[3] += float(d_gated[homo].sum())
-    dip_totals = acc["per_sample_diploid"].setdefault(sample_name, [0, 0.0, 0, 0.0])
-    dip_totals[0] += int(n_dip_row[~homo].sum())
-    dip_totals[1] += float(d_gated_dip_row[~homo].sum())
-    dip_totals[2] += int(n_dip_row[homo].sum())
-    dip_totals[3] += float(d_gated_dip_row[homo].sum())
     by_category = acc["per_sample_by_motif_size_category"].setdefault(
         sample_name, np.zeros((len(features.MOTIF_SIZE_CATEGORY_LABELS), 3)))
     category = features.motif_size_category(motif)
@@ -275,12 +269,8 @@ def _by_motif_size_category(acc):
 
 def _finalize(acc, n_samples):
     n = acc["n"]
-    per_sample = {}
-    for s, totals in sorted(acc["per_sample"].items()):
-        entry = dict(zip(("n", "sum_gated_abs_error", "homopolymer_n", "homopolymer_sum_gated_abs_error"), totals))
-        entry.update(zip(("diploid_n", "diploid_sum_gated_abs_error", "homopolymer_diploid_n",
-                          "homopolymer_diploid_sum_gated_abs_error"), acc["per_sample_diploid"][s]))
-        per_sample[s] = entry
+    per_sample = {s: dict(zip(("n", "sum_gated_abs_error", "homopolymer_n", "homopolymer_sum_gated_abs_error"), totals))
+                  for s, totals in sorted(acc["per_sample"].items())}
     homopolymer, by_motif_size_category = _stratum_summary(acc, "h_"), _by_motif_size_category(acc)
     if n == 0:
         return {"n": 0, "homopolymer": homopolymer, "per_sample": per_sample,

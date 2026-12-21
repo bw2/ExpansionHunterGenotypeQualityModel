@@ -274,10 +274,42 @@ def direction_head_sample_weights(df, rows, balance_too_long_and_too_short_by_ca
         bal = too_long_too_short_balancing_weights(called_bp_of(df.iloc[rows]), df["dir_code"].to_numpy(int)[rows])
         weights = bal if weights is None else weights * bal
     if spiked_sample_weight is not None:
-        spiked = np.fromiter((dataset.is_spiked_sample(i) for i in df["individual"].to_numpy()[rows]), bool, len(rows))
-        spiked_weights = np.where(spiked, float(spiked_sample_weight), 1.0)
+        spiked_weights = np.where(_spiked_rows(df, rows), float(spiked_sample_weight), 1.0)
         weights = spiked_weights if weights is None else weights * spiked_weights
     return weights
+
+
+def _spiked_rows(df, rows):
+    """Whether each of ``df``'s ``rows`` is a spiked sample's (``dataset.is_spiked_sample``)."""
+    return np.fromiter((dataset.is_spiked_sample(i) for i in df["individual"].to_numpy()[rows]), bool, len(rows))
+
+
+def direction_settings_at_train_cap(df, train_pool, train_cap, full_train_cap, hom_ref_locus_rows,
+                                    spiked_sample_weight, quota_by_motif_size_category=False, **weight_options):
+    """Returns ``(hom_ref_locus_rows, spiked_sample_weight)`` for a direction head fit on ``df``'s ``train_pool`` at
+    ``train_cap`` that keep the proportions of a fit with the given ones at ``full_train_cap``.
+
+    ``hom_ref_locus_rows`` (``direction_training_rows``) is scaled by ``train_cap / full_train_cap``. The spiked
+    samples' rows are rare quota cells that ``dataset.quota_sample`` keeps almost whole at any cap, so they make up a
+    larger share of the smaller fit's rows; ``spiked_sample_weight`` is scaled so that they carry the same share of the
+    head's total training weight (``direction_head_sample_weights`` with ``weight_options``) in both fits. It is kept
+    when the smaller fit has no spiked rows.
+    """
+    scaled_hom_ref_locus_rows = (None if hom_ref_locus_rows is None
+                                 else max(1, round(hom_ref_locus_rows * train_cap / full_train_cap)))
+    if spiked_sample_weight is None:
+        return scaled_hom_ref_locus_rows, None
+
+    def spiked_to_other_weight(cap, hom_ref_rows):
+        rows = direction_training_rows(df, train_pool, cap, hom_ref_rows, SEED, quota_by_motif_size_category)
+        # A spiked-sample weight of 1 leaves the other weights as they are and always returns an array.
+        weights = direction_head_sample_weights(df, rows, spiked_sample_weight=1, **weight_options)
+        spiked = _spiked_rows(df, rows)
+        return weights[spiked].sum() / weights[~spiked].sum()
+    at_train_cap = spiked_to_other_weight(train_cap, scaled_hom_ref_locus_rows)
+    return scaled_hom_ref_locus_rows, (
+        spiked_sample_weight * spiked_to_other_weight(full_train_cap, hom_ref_locus_rows) / at_train_cap
+        if at_train_cap else spiked_sample_weight)
 
 
 def _fit_direction_head(df, pool, seed, n_iter, branch, calib_rows, X_calib, train_cap, hom_ref_locus_rows=None,
@@ -511,9 +543,13 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
                           length_head_parquet_subdir=None, hom_ref_locus_direction_training_rows=None,
                           quota_by_motif_size_category=False, balance_too_long_and_too_short_by_called_size=False,
                           hom_ref_importance_weight="none", direction_calibration=None,
-                          spiked_sample_weight=None, exclude_chroms=()):
+                          spiked_sample_weight=None, exclude_chroms=(), full_train_cap=None):
     """Fits the q-median + direction heads for one genotyping_regime on its full real-data pool, or, with
     ``exclude_chroms`` (cross-validation), on its rows outside those chromosomes.
+
+    With ``full_train_cap`` (cross-validation's fits at a smaller ``train_cap``), the direction heads keep the
+    proportions of a fit at ``full_train_cap``: ``hom_ref_locus_direction_training_rows`` and ``spiked_sample_weight``
+    (the full-size settings) are scaled to ``train_cap`` by ``direction_settings_at_train_cap``.
 
     Holds out the calibration rows, mostly whole people (``_calib_mask``), then fits with ``fit_heads``
     on every chromosome at the regime's ``ITERATIONS_BY_REGIME``. Reads
@@ -600,6 +636,15 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
                                                    exclude_chroms)
             print("  [%s] q-median head rows from %s: pool rows=%d" % (
                 genotyping_regime, length_parquet, length_head_table[1].size), flush=True)
+    if full_train_cap is not None:
+        hom_ref_locus_direction_training_rows, spiked_sample_weight = direction_settings_at_train_cap(
+            df, train_pool, train_cap, full_train_cap, hom_ref_locus_direction_training_rows, spiked_sample_weight,
+            quota_by_motif_size_category,
+            balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
+            hom_ref_importance_weight=hom_ref_importance_weight, target_hom_to_var_ratio=target_hom_to_var_ratio)
+        print("  [%s] direction settings scaled from train cap %d to %d: hom-ref-locus rows %s, spiked-sample weight %s"
+              % (genotyping_regime, full_train_cap, train_cap, hom_ref_locus_direction_training_rows,
+                 spiked_sample_weight), flush=True)
     qreg, dmodel, names, Xca = fit_heads(
         df, train_pool, calib_rows, fold_groups, branch, train_cap,
         ITERATIONS_BY_REGIME[genotyping_regime], genotyping_regime, length_head_table=length_head_table,
@@ -719,7 +764,8 @@ def training_parquet_subdirs(settings_list):
     return {s for settings in settings_list for s in parquet_subdirs_of(settings) if s}
 
 
-def fit_genotyping_regime_from_settings(genotyping_regime, data_dir, train_cap, settings, exclude_chroms=()):
+def fit_genotyping_regime_from_settings(genotyping_regime, data_dir, train_cap, settings, exclude_chroms=(),
+                                        full_train_cap=None):
     """``fit_genotyping_regime`` with a regime's settings (``{RECIPE_DEFAULTS key: value}``); the
     full_nonspanning_balance_too_long_and_too_short_by_called_size setting applies to the full_nonspanning regime only.
     """
@@ -734,7 +780,8 @@ def fit_genotyping_regime_from_settings(genotyping_regime, data_dir, train_cap, 
             and genotyping_regime == features.GENOTYPING_REGIME_FULL_NONSPANNING),
         hom_ref_importance_weight=settings["hom_ref_importance_weight"],
         direction_calibration=settings["direction_calibration"],
-        spiked_sample_weight=settings["spiked_sample_direction_weight"], exclude_chroms=exclude_chroms)
+        spiked_sample_weight=settings["spiked_sample_direction_weight"], exclude_chroms=exclude_chroms,
+        full_train_cap=full_train_cap)
 
 
 def main():
