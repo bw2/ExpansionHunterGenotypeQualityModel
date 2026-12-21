@@ -57,8 +57,9 @@ import features
 
 # ExpansionHunter-bw2 (optimized-streaming) results on the TRExplorer v2.1 catalog (5.65M loci), one
 # folder per sample label: {EH_RESULTS_ROOT}/{sample_label}/json/<catalog name>.json.gz.
-# Re-genotyped on 2026-10-22 with ExpansionHunter-bw2 e90307c.
-EH_RESULTS_ROOT = "gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1_eh_e90307c"
+# Re-genotyped on 2026-12-20 with ExpansionHunter-bw2 c1013dc
+# (weisburd/str-analysis-with-expansion-hunter@sha256:8961550565a67ea2b17dc781686bc21bc1b38eadc08f469bd237d8c85855e9a0).
+EH_RESULTS_ROOT = "gs://tandem-repeat-explorer/tool_genotype_quality/expansion_hunter_v2.1_eh_c1013dc"
 # Tool-independent truth on the same catalog, built directly from the dipcall/long-read-assembly
 # pipeline, one file per sample (not per sample+coverage -- truth doesn't depend on short-read coverage).
 # Never tied to a specific EH run, so it cannot go stale relative to one. It is a copy of the
@@ -115,6 +116,10 @@ _EH_COMMITS_THAT_CHANGE_NO_FIELD_EH_JSON_READS = (
     "9d6ee75",  # RunInfo moved before the loci and its timing fields into a trailing RunStats record (Version stays)
     "19ccdeb",  # --sample-id capped at 10,000 characters
     "95979d6",  # the per-contig JSON merge reads one fixed 64 KB window at each end of a temp file
+    # Off-target region discovery as a per-variant list, the viewer's labels, and fixes for very short reads and
+    # non-ASCII purity input. c1013dc and e590a52 builds wrote identical LocusResults on 84 runs (HG002 chr22 20-30 Mb
+    # with the TRExplorer catalog's 22,076 loci, and 41 disease-loci minicrams and spiked samples, both analysis modes).
+    "b694ffc", "51205f5", "44b3607", "3c4a9a2", "4e9cd4d",
 )
 # JsonWriter.cpp and JsonWriter.hh also write the JSON, so they are excused only when every changed line is blank,
 # a // comment, or one of these, none of which changes a field eh_json reads: lines that hand the model its inputs
