@@ -1,6 +1,8 @@
 """Tests for train's held-out calibration rows and per-regime model sizes."""
 
 import contextlib
+import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -602,7 +604,6 @@ class RecipeTest(unittest.TestCase):
 class TrainingProvenanceTest(unittest.TestCase):
 
     def test_records_the_command_each_regimes_tables_and_the_code_version(self):
-        import hashlib
         # Each regime reads only its own branch's tables; parquet_all_loci/full.parquet is read by neither regime, so
         # it is not written and would fail the hashing if it were read.
         tables = ("parquet/quick.parquet", "parquet/full.parquet", "parquet_all_loci/quick.parquet")
@@ -623,7 +624,8 @@ class TrainingProvenanceTest(unittest.TestCase):
                          {"parquet/full.parquet": sha256["parquet/full.parquet"]})
         for record in provenance.values():
             self.assertEqual(record["command"], "train.py --recipe recipe.json")
-            self.assertEqual(record["data_dir"], os.path.abspath(data_dir))
+            self.assertEqual(record["data_dir"], os.path.basename(os.path.abspath(data_dir)))
+            self.assertNotIn(os.path.expanduser("~"), json.dumps(record))
             self.assertRegex(record["model_repo_commit"], "^[0-9a-f]{40}$")
             self.assertIn("model_repo_uncommitted_diff_sha256", record)
 

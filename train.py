@@ -693,7 +693,9 @@ def training_provenance(data_dir, settings_by_regime, training_args):
     Stored per regime under the model's ``training_provenance`` key (ExpansionHunter skips unknown top-level
     objects), so a shipped model can be traced back to, and retrained from, its exact inputs. Each table is hashed
     once, however many regimes train from it. The working tree's uncommitted changes are identified by the sha256 of
-    ``git diff HEAD``; commit them before training a model that will ship so the code can be recovered.
+    ``git diff HEAD``; commit them before training a model that will ship so the code can be recovered. The data
+    folder is recorded relative to this repo (or by its name alone when it is elsewhere), because the model ships in
+    ExpansionHunter and a local absolute path would name the machine it was trained on.
     """
     def git(*cmd):
         return subprocess.run(["git", "-C", HERE] + list(cmd), capture_output=True, text=True, check=True).stdout
@@ -706,7 +708,8 @@ def training_provenance(data_dir, settings_by_regime, training_args):
                        for table in sorted({t for tables in tables_by_regime.values() for t in tables})}
     return {regime: {
         "command": " ".join(["train.py"] + training_args),
-        "data_dir": os.path.abspath(data_dir),
+        "data_dir": (os.path.relpath(os.path.abspath(data_dir), HERE)
+                     if os.path.abspath(data_dir).startswith(HERE + os.sep) else os.path.basename(os.path.abspath(data_dir))),
         "training_table_sha256": {table: sha256_by_table[table] for table in tables_by_regime[regime]},
         "model_repo_commit": commit,
         "model_repo_uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
