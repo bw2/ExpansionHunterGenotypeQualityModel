@@ -1,0 +1,12 @@
+{
+  "regime": "quick",
+  "candidate": "all_loci_sqrt_ratio_spiked_x20",
+  "settings": {
+    "training_population": "all_loci",
+    "length_head_training_population": "variant_loci",
+    "hom_ref_locus_direction_training_rows": 500000,
+    "hom_ref_importance_weight": "sqrt_ratio",
+    "quota_by_motif_size_category": true,
+    "spiked_sample_direction_weight": 20
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "regime": "full_spanning",
+  "candidate": "variant_loci_full_logit",
+  "settings": {
+    "training_population": "variant_loci",
+    "quota_by_motif_size_category": true,
+    "direction_calibration": "full_logit"
+  }
+}
