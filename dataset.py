@@ -995,10 +995,13 @@ def _locus_hash_fraction(locus_id, individual):
 
     Salting with the individual makes each person contribute different hom-ref loci (with the LocusId alone,
     every source and held-out sample kept the same ~2% of the catalog), while one person's coverages
-    (HG002 at 10x, 20x and 31x) keep the same loci and every run is reproducible. The number is 48 bits of a BLAKE2b
-    digest of the whole key (exact in a float, so below 1), which makes different people's samples independent. A CRC
-    would not: it is linear in the key's bits, so for names and LocusIds of equal lengths two people's values at a
-    locus differ by the same XOR at every locus, and their samples overlap far more (or less) than by chance.
+    (HG002 at 10x, 20x and 31x) share each locus's number, and every run is reproducible. Their samples agree at
+    every locus whose keep rate is the same at each coverage; the rate depends on the locus's genotyping branch and
+    called sizes, which can differ between coverages, so a locus can be kept at one coverage and not at another.
+    The number is 48 bits of a BLAKE2b digest of the whole key (exact in a float, so below 1), which makes different
+    people's samples independent. A CRC would not: it is linear in the key's bits, so for names and LocusIds of equal
+    lengths two people's values at a locus differ by the same XOR at every locus, and their samples overlap far more
+    (or less) than by chance.
     ``HOM_REF_LOCI_SAMPLING`` names this hash, and must change whenever it does.
     """
     return int.from_bytes(hashlib.blake2b(("all-loci|%s|%s" % (individual, locus_id)).encode(),
@@ -1111,7 +1114,7 @@ def extract_rows_and_join_truth(json_paths, genotypes_tsv_path, high_confidence_
     if keep_hom_ref_loci and not row_sample_id:
         raise ValueError("%s: keep_hom_ref_loci needs row_sample_id, which names the individual the hom-ref loci "
                          "are sampled for" % source_desc)
-    # One person's coverages (HG002_10x / _20x / _31x) sample the same hom-ref loci.
+    # One person's coverages (HG002_10x / _20x / _31x) get the same _locus_hash_fraction at each locus.
     individual = _COVERAGE_SUFFIX_RE.sub("", row_sample_id) if keep_hom_ref_loci else None
     variant_chunks, hom_ref_chunks, json_locus_ids = [], [], set()
     variant_rows, hom_ref_rows = [], []

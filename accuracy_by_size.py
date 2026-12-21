@@ -67,7 +67,7 @@ def classify(d, n, drr_truth, drr_tool, is_ref_allele, is_hom_ref):
     (for the long-allele "Same" tolerance widening); ``drr_truth``/``drr_tool`` = each side's
     DiffFromRef (for Wrong Direction); ``is_ref_allele``/``is_hom_ref`` = the tool's ref-call flags.
     Override precedence (last wins): magnitude band -> Wrong Direction -> Het Ref -> Hom Ref; No Call
-    (NaN d) survives because the override conditions require non-NaN tool columns.
+    (NaN d) is assigned last, so it takes precedence over every other category.
     """
     d = np.asarray(d, dtype=float)
     n = np.asarray(n, dtype=float)

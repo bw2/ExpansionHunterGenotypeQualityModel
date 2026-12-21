@@ -209,34 +209,47 @@ class DefaultShipGatePathsTest(unittest.TestCase):
 
 
 class ClinicalShipGateTest(unittest.TestCase):
+    RUNS = [run for run, _, _, _ in compare_models.SHIP_GATE_RUNS]
+
+    def _evaluate(self, d, findings_runs, columns=("validated_size",)):
+        """Evaluates the gate on one case per run of ``findings_runs`` (P1's JSON of each under ``d``), called at a
+        pathogenic size (not an under-call) and not doubted by either model, with the optional findings ``columns``
+        (unmeasured); returns the gate and what it printed."""
+        findings = os.path.join(d, "findings.tsv")
+        pd.DataFrame([dict({"run": run, "sample_id": "P1", "locus_id": "DMPK", "finding": "expected expanded",
+                            "long_call": 100, "pathogenic_min": 50}, **{c: np.nan for c in columns})
+                      for run in findings_runs]).to_csv(findings, sep="\t", index=False)
+        with mock.patch.object(compare_models.eh_json, "extract_rows", return_value=[
+                    {"locus_id": "DMPK", "eh": 100, "has_own_quality_metrics": True}]), \
+                mock.patch.object(compare_models.M, "predict_proba_of_compiled",
+                                  side_effect=lambda df, compiled: np.tile([0.9, 0.05, 0.05], (len(df), 1))), \
+                mock.patch("builtins.print") as printed:
+            return compare_models.evaluate_clinical_ship_gate(None, None, findings, d), str(printed.call_args_list)
+
+    def _write_jsons(self, d):
+        """Writes an (empty) JSON of sample P1 under ``d`` for every ship-gate run; returns their paths by run."""
+        jsons = {run: os.path.join(d, run, "P1", "P1.json.gz") for run in self.RUNS}
+        for path in jsons.values():
+            os.makedirs(os.path.dirname(path))
+            open(path, "w").close()
+        return jsons
+
     def test_a_run_with_a_case_left_unscored_or_without_cases_fails_the_gate(self):
-        runs = [run for run, _, _, _ in compare_models.SHIP_GATE_RUNS]
         with tempfile.TemporaryDirectory() as d:
-            findings = os.path.join(d, "findings.tsv")
-            jsons = {run: os.path.join(d, run, "P1", "P1.json.gz") for run in runs}
-            for path in jsons.values():
-                os.makedirs(os.path.dirname(path))
-                open(path, "w").close()
-
-            def evaluate(findings_runs):
-                # One case per run, called at a pathogenic size (not an under-call) and not doubted by either model.
-                pd.DataFrame([{"run": run, "sample_id": "P1", "locus_id": "DMPK", "finding": "expected expanded",
-                               "long_call": 100, "pathogenic_min": 50, "validated_size": np.nan}
-                              for run in findings_runs]).to_csv(findings, sep="\t", index=False)
-                with mock.patch.object(compare_models.eh_json, "extract_rows", return_value=[
-                            {"locus_id": "DMPK", "eh": 100, "has_own_quality_metrics": True}]), \
-                        mock.patch.object(compare_models.M, "predict_proba_of_compiled",
-                                          side_effect=lambda df, compiled: np.tile([0.9, 0.05, 0.05], (len(df), 1))), \
-                        mock.patch("builtins.print") as printed:
-                    return compare_models.evaluate_clinical_ship_gate(None, None, findings, d), str(printed.call_args_list)
-
-            self.assertTrue(evaluate(runs)[0]["passed"])
+            jsons = self._write_jsons(d)
+            self.assertTrue(self._evaluate(d, self.RUNS)[0]["passed"])
             os.remove(jsons["seeking_on_minicram"])
-            gate, printed = evaluate(runs)
+            gate, printed = self._evaluate(d, self.RUNS)
             self.assertEqual(gate["failures"], ["ship gate seeking: cases scored (of 1 in the findings)"])
             self.assertIn("1 case(s) not scored, their JSON under %s missing or without the locus: P1 DMPK"
                           % os.path.join(d, "seeking_on_minicram"), printed)
-            self.assertEqual(evaluate(runs[1:])[0]["failures"], ["ship gate seeking: cases scored (of 0 in the findings)"])
+            self.assertEqual(self._evaluate(d, self.RUNS[1:])[0]["failures"],
+                             ["ship gate seeking: cases scored (of 0 in the findings)"])
+
+    def test_findings_without_a_validated_size_column_are_evaluated(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write_jsons(d)
+            self.assertTrue(self._evaluate(d, self.RUNS, columns=())[0]["passed"])
 
 
 class AllLociVerdictChecksTest(unittest.TestCase):

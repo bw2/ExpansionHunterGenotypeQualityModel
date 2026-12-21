@@ -1158,12 +1158,12 @@ def _violins_skipping_empty_bins(ax, data, colors, alpha, widths=0.85, showextre
     return vp
 
 
-def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fontsize, label_rotation, header):
+def _reduction_violin_panel(ax, title, data, colors, alpha, labels, label_fontsize, label_rotation, header):
     """Draws one genotyping regime's panel of error-reduction violins, one per array in ``data``.
 
     Adds the zero line, a 1-99th-percentile y-limit widened to every bin's median (``_violin_ylim``), ``labels`` as
-    the x ticks, the per-violin allele counts (``_violin_counts``, with its caption when ``header``), the regime as
-    title and the y-axis label.
+    the x ticks, the per-violin allele counts (``_violin_counts``, with its caption when ``header``), ``title`` as
+    the panel title and the y-axis label.
     """
     _violins_skipping_empty_bins(ax, data, colors, alpha)
     ax.axhline(0, color="k", lw=0.9, ls="--")
@@ -1171,7 +1171,7 @@ def _reduction_violin_panel(ax, regime, data, colors, alpha, labels, label_fonts
     ax.set_xticks(np.arange(1, len(data) + 1))
     ax.set_xticklabels(labels, fontsize=label_fontsize, rotation=label_rotation)
     _violin_counts(ax, [int(d.size) for d in data], header=header)
-    ax.set_title(regime, pad=_VIOLIN_COUNT_PAD)
+    ax.set_title(title, pad=_VIOLIN_COUNT_PAD)
     ax.set_ylabel(_REDUCTION_LABEL)
     ax.grid(axis="y", alpha=0.3)
 
@@ -1248,17 +1248,13 @@ def plot_violins_lcf(violin, out_png, pfx="", title_tag="non-homopolymer", datas
             ax = axes[i][j]
             cm = cmask(pok)
             data = [red[cm & (bin_idx == b)] for b in range(len(_LCF_BIN_LABELS))]
-            counts = [int(d.size) for d in data]
             row_ylim += [d for d in data if len(d)]
-            _violins_skipping_empty_bins(ax, data, _LCF_BIN_COLORS, 0.65)
-            ax.axhline(0, color="k", lw=0.9, ls="--")
-            ax.set_xticks(np.arange(1, len(_LCF_BIN_LABELS) + 1))
-            ax.set_xticklabels(_LCF_BIN_LABELS, fontsize=7)
-            _violin_counts(ax, counts, header=(i == 0 and j == 0))
-            ax.set_title("Alleles: %s genotype (%s)" % (r, ctitle), fontsize=10, pad=_VIOLIN_COUNT_PAD)
-            if j == 0:
-                ax.set_ylabel(_REDUCTION_LABEL)
-            ax.grid(axis="y", alpha=0.3)
+            _reduction_violin_panel(ax, "Alleles: %s genotype (%s)" % (r, ctitle), data, _LCF_BIN_COLORS, 0.65,
+                                    _LCF_BIN_LABELS, 7, 0, header=(i == 0 and j == 0))
+            ax.title.set_fontsize(10)
+            if j:
+                ax.set_ylabel("")  # the row's panels share column 0's y-axis label
+        # one full-data y-range per row, replacing each panel's percentile-clipped _violin_ylim
         if row_ylim:
             allv = np.concatenate(row_ylim)
             lo, hi = allv.min(), allv.max(); pad = max(0.5, 0.05 * (hi - lo))
@@ -1461,7 +1457,7 @@ def _eh_output_glossary():
     return "<table>%s</table>" % "".join(rows)
 
 
-# The per-allele quantities each regime model predicts: (output, head, meaning, range, use).
+# The per-allele quantities each regime model predicts: (output, head, meaning, range).
 # The tolerance tiers below restate features.tol_repeats, which defines OK / TOO_LONG / TOO_SHORT.
 _MODEL_OUTPUTS = (
     ("pOk", "direction predictor (calibrated 3-class classifier)",

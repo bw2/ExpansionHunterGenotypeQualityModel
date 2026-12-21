@@ -20,10 +20,11 @@ Subcommands, run in this order:
                      ``drawn_allele_structure``), in spiked samples of one genotype per locus
                      (``plan_spiked_samples``). Each of the locus's ``simulated_sizes_bp`` (those of
                      ``SIZES_BP`` no longer than the largest pathogenic allele reported there, plus the smallest and
-                     largest pathogenic sizes reported there and, where the smallest is under ``SIZES_BP[0]``, one
-                     between (``reported_pathogenic_sizes_bp``), plus, where the expanded motif is the reference one,
-                     ``pathogenic_min`` to ``NEAR_THRESHOLD_EXTRA_COPIES`` copies more (``near_threshold_sizes_bp``);
-                     all longer than the person's allele) goes once to a carrier, one
+                     largest pathogenic sizes reported there (the largest only where it is shorter than
+                     ``SIZES_BP[-1]``, which caps the simulated sizes) and, where the smallest is under
+                     ``SIZES_BP[0]``, one between (``reported_pathogenic_sizes_bp``), plus, where the expanded motif
+                     is the reference one, ``pathogenic_min`` to ``NEAR_THRESHOLD_EXTRA_COPIES`` copies more
+                     (``near_threshold_sizes_bp``); all longer than the person's allele) goes once to a carrier, one
                      simulated allele with the person's own, where both truth alleles are equal and the person's
                      short reads don't contradict them, and at autosomal recessive diseases' loci where both of the
                      person's alleles are shorter than ``SIZES_BP[0]`` (and the reads don't contradict them either),
@@ -134,11 +135,12 @@ OUTPUT_OF_AN_EARLIER_RUN_SUFFIX = ".of_an_earlier_run"
 # stop growing with the allele, and on to 24 kb, about the largest pathogenic allele reported at C9orf72 (CNBP's reach
 # 44 kb), as the patients of loci such as RFC1, C9orf72, CNBP, DMPK, NOP56 and ATXN10 mostly carry alleles of several
 # kb. A locus's sizes are these, except those not longer than the person's allele or longer than the largest
-# pathogenic allele reported there, plus the smallest and largest pathogenic sizes reported there and, where the
-# smallest is shorter than the first one, one between (reported_pathogenic_sizes_bp), plus, at loci whose expanded
-# motif is the reference one, pathogenic_min to NEAR_THRESHOLD_EXTRA_COPIES copies more (near_threshold_sizes_bp;
-# simulated_sizes_bp). Each goes into one spiked sample per genotype (simulated_genotypes): once as a carrier's
-# simulated allele, and at autosomal recessive diseases' loci once more as the longer of a patient's two.
+# pathogenic allele reported there, plus the smallest and largest pathogenic sizes reported there (the largest only
+# where it is shorter than the last one, which caps the simulated sizes) and, where the smallest is shorter than the
+# first one, one between (reported_pathogenic_sizes_bp), plus, at loci whose expanded motif is the reference one,
+# pathogenic_min to NEAR_THRESHOLD_EXTRA_COPIES copies more (near_threshold_sizes_bp; simulated_sizes_bp). Each goes
+# into one spiked sample per genotype (simulated_genotypes): once as a carrier's simulated allele, and at autosomal
+# recessive diseases' loci once more as the longer of a patient's two.
 SIZES_BP = (150, 225, 300, 450, 600, 900, 1500, 3000, 4500, 6000, 9000, 12000, 18000, 24000)
 # Copies above the locus's pathogenic_min also simulated, with pathogenic_min itself, at loci whose expanded motif is
 # the reference one (near_threshold_sizes_bp): most patients of loci such as PABPN1 and the polyalanine loci carry

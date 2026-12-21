@@ -34,19 +34,29 @@ def with_extraction_version(df):
     return df
 
 
-def write_contract_parquet(path, n_rows=1):
+def write_contract_parquet(path, n_rows=1, columns=None):
     """Writes a minimal parquet that satisfies the current feature contract (all columns, float64, the current
-    extraction version).
+    extraction version), or, with ``columns``, the same parquet holding only those feature columns.
 
     ``dataset._parquet_reusable`` / ``assert_parquets_up_to_date`` reject a parquet that is missing a
     contract column, holds float32 feature columns or records another extraction version, so a cache-hit fixture has
     to be contract-clean or it is (correctly) treated as needing a rebuild. Shared with ``heldout_tests``.
     """
-    stored = features.raw_columns_needed(features.FULL_FEATURES)
+    stored = features.raw_columns_needed(features.FULL_FEATURES) if columns is None else columns
     df = with_extraction_version(pd.DataFrame({c: np.ones(n_rows, dtype=np.float64) for c in stored}))
     df["has_own_quality_metrics"] = True  # not a feature, but part of what the extractor produces
     df.to_parquet(path, index=False)
     return df
+
+
+def contract_row(**overrides):
+    """Returns one row of a contract-clean ``dataset.assemble_branch`` part, as a dict, with ``overrides`` replacing
+    or adding values: every feature column at 1.0 (``assemble_branch`` refuses a part that predates the current
+    contract, which would concat to all-NaN for the missing feature), ``has_own_quality_metrics``, a 10-repeat truth
+    the short reads don't contradict, and a quick-path call of a 3 bp motif with 5 spanning reads at the called size."""
+    return {**{c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)},
+            "has_own_quality_metrics": True, "true": 10.0, "motif_size": 3, "genotyping_branch": "quick",
+            "spanning_at_called": 5, dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False, **overrides}
 
 
 def record_source_parquets(data_dir, df):
@@ -1149,21 +1159,10 @@ class AssembleBranchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src_dir = os.path.join(d, "src")
             os.makedirs(src_dir)
-            # Every feature column must be present -- assemble_branch refuses parts that predate
-            # the current contract (they would concat to all-NaN for the missing feature).
-            base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-            base["has_own_quality_metrics"] = True  # part of the contract, though not a feature
-            base[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN] = False  # checked against short reads
             with_extraction_version(pd.DataFrame([
-                dict(base, **{"locus_id": "1-1-2-A", "eh": 10.0,
-                              "true": 10.0, "motif_size": 3, "genotyping_branch": "quick",
-                              "spanning_at_called": 5}),
-                dict(base, **{"locus_id": "1-3-4-A", "eh": np.nan,
-                              "true": 10.0, "motif_size": 3, "genotyping_branch": "quick",
-                              "spanning_at_called": 5}),
-                dict(base, **{"locus_id": "2-1-2-A", "eh": 14.0,
-                              "true": 10.0, "motif_size": 3, "genotyping_branch": "full",
-                              "spanning_at_called": 0}),
+                contract_row(locus_id="1-1-2-A", eh=10.0),
+                contract_row(locus_id="1-3-4-A", eh=np.nan),
+                contract_row(locus_id="2-1-2-A", eh=14.0, genotyping_branch="full", spanning_at_called=0),
             ])).to_parquet(os.path.join(src_dir, "combo1.parquet"))
 
             dataset.assemble_branch(d, "quick", "src")
@@ -1181,12 +1180,8 @@ class AssembleBranchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src_dir = os.path.join(d, "src")
             os.makedirs(src_dir)
-            base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-            base.update({"has_own_quality_metrics": True, "true": 10.0,
-                         "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
-                         dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
             for name in ("a", "b"):
-                with_extraction_version(pd.DataFrame([dict(base, locus_id="1-%d-%d-A" % (i, i + 1), eh=10.0 + i)
+                with_extraction_version(pd.DataFrame([contract_row(locus_id="1-%d-%d-A" % (i, i + 1), eh=10.0 + i)
                                                       for i in range(5)])
                                         ).to_parquet(os.path.join(src_dir, "%s.parquet" % name))
             with mock.patch.object(dataset, "MAX_ALLELES_PER_SOURCE_PER_GENOTYPING_REGIME", 3):
@@ -1211,10 +1206,7 @@ class AssembleBranchTest(unittest.TestCase):
     def _all_loci_part(path, hom_ref_loci_sampling=dataset.HOM_REF_LOCI_SAMPLING):
         """An all-loci source: 2 representative hom-ref loci, 1 pool-only hom-ref locus, 1 variant locus in the
         pool and 1 variant locus outside it, sampled by the hash ``hom_ref_loci_sampling``."""
-        base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-        base.update({"has_own_quality_metrics": True, "true": 10.0, "eh": 10.0,
-                     "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5,
-                     "all_loci_keep_probability": 0.5, dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: False})
+        base = contract_row(eh=10.0, all_loci_keep_probability=0.5)
         rows = [dict(base, locus_id="1-1-2-A", variant_locus=False, in_all_loci_pool=True, all_loci_representative=True),
                 dict(base, locus_id="1-3-4-A", variant_locus=False, in_all_loci_pool=True, all_loci_representative=True),
                 dict(base, locus_id="1-5-6-A", variant_locus=False, in_all_loci_pool=True, all_loci_representative=False),
@@ -1318,12 +1310,11 @@ class AssembleBranchTest(unittest.TestCase):
             self.assertEqual(message.count("spike_in_expansions.py"), 2)
 
     def _part_with_one_contradicted_locus(self, path, with_the_column=True):
-        base = {c: 1.0 for c in features.raw_columns_needed(features.FULL_FEATURES)}
-        base.update({"has_own_quality_metrics": True, "true": 10.0, "eh": 12.0,
-                     "motif_size": 3, "genotyping_branch": "quick", "spanning_at_called": 5})
-        df = with_extraction_version(pd.DataFrame([dict(base, locus_id="1-1-2-A"), dict(base, locus_id="1-3-4-A")]))
-        if with_the_column:
-            df[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN] = [True, False]
+        df = with_extraction_version(pd.DataFrame([
+            contract_row(locus_id="1-1-2-A", eh=12.0, **{dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN: True}),
+            contract_row(locus_id="1-3-4-A", eh=12.0)]))
+        if not with_the_column:
+            del df[dataset.TRUTH_CONTRADICTED_BY_SHORT_READS_COLUMN]
         df.to_parquet(path)
 
     def test_leaves_out_rows_whose_truth_the_short_reads_contradict(self):
@@ -2077,16 +2068,10 @@ class FileChangedOnlyByCommitsThatChangeNoEhJsonFieldTest(unittest.TestCase):
 
 
 class AssertPartsShareFeatureContractTest(unittest.TestCase):
-    def _write(self, path, columns):
-        df = with_extraction_version(pd.DataFrame({c: np.ones(1, dtype=np.float64) for c in columns}))
-        df["has_own_quality_metrics"] = True   # part of the contract, though not a feature
-        df.to_parquet(path, index=False)
-
     def test_accepts_parts_carrying_the_full_contract(self):
-        cols = features.raw_columns_needed(features.FULL_FEATURES)
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "a.parquet")
-            self._write(p, cols)
+            write_contract_parquet(p)
             dataset._assert_parts_share_feature_contract([p])  # no raise
 
     def test_rejects_a_part_missing_a_new_feature_column(self):
@@ -2094,8 +2079,8 @@ class AssertPartsShareFeatureContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             good = os.path.join(d, "new.parquet")
             stale = os.path.join(d, "old.parquet")
-            self._write(good, cols + ["coverage"])
-            self._write(stale, cols)
+            write_contract_parquet(good, columns=cols + ["coverage"])
+            write_contract_parquet(stale, columns=cols)
             with self.assertRaises(RuntimeError) as ctx:
                 dataset._assert_parts_share_feature_contract([good, stale])
             self.assertIn("old.parquet", str(ctx.exception))
@@ -2109,7 +2094,7 @@ class AssertPartsShareFeatureContractTest(unittest.TestCase):
             os.makedirs(os.path.join(d, "tables"))
             stale = [os.path.join(d, "tables", "HG01106_spiked_%d.parquet" % i) for i in range(5)]
             for path in stale:
-                self._write(path, cols)
+                write_contract_parquet(path, columns=cols)
             with self.assertRaises(RuntimeError) as ctx:
                 dataset._assert_parts_share_feature_contract(stale)
             message = str(ctx.exception)

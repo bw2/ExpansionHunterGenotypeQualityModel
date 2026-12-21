@@ -197,6 +197,26 @@ def _training_table(table_marker, variant_locus_pattern, extra_people=()):
     return pd.DataFrame(rows)
 
 
+def _fit_heads_arguments(tables_by_subdir, train_cap=None, **fit_genotyping_regime_kwargs):
+    """Runs train.fit_genotyping_regime("quick", ...) at ``train_cap`` with ``fit_genotyping_regime_kwargs`` on a data
+    dir holding each table of ``tables_by_subdir`` (``{parquet subdir: table}``) as ``<subdir>/quick.parquet``, and
+    returns the arguments it calls fit_heads with: ``df``, ``train_pool``, ``calib_rows``, ``fold_groups`` and the
+    keyword arguments."""
+    captured = {}
+
+    def fake_fit_heads(df, train_pool, calib_rows, fold_groups, *args, **kwargs):
+        captured.update(df=df, train_pool=train_pool, calib_rows=calib_rows, fold_groups=fold_groups, **kwargs)
+        raise StopIteration
+
+    with tempfile.TemporaryDirectory() as d:
+        for subdir, table in tables_by_subdir.items():
+            os.makedirs(os.path.join(d, subdir))
+            table.to_parquet(os.path.join(d, subdir, "quick.parquet"))
+        with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), contextlib.suppress(StopIteration):
+            train.fit_genotyping_regime("quick", d, train_cap, **fit_genotyping_regime_kwargs)
+    return captured
+
+
 class ColumnsToReadTest(unittest.TestCase):
     def test_reads_the_feature_inputs_and_the_extra_columns_the_table_has_in_its_order(self):
         table = _training_table(0.0, (True,))
@@ -217,20 +237,10 @@ class LengthHeadTableOptionTest(unittest.TestCase):
         return _training_table(table_marker, (True,) * rows_per_person, extra_people).drop(columns="variant_locus")
 
     def test_q_median_rows_come_from_the_other_table_without_the_calibration_people(self):
-        captured = {}
-
-        def fake_fit_heads(df, train_pool, calib_rows, *args, **kwargs):
-            captured.update(df=df, train_pool=train_pool, **kwargs)
-            raise StopIteration
-
-        with tempfile.TemporaryDirectory() as d:
-            # The length table has extra people, so a fresh draw on it would hold out other people.
-            for subdir, marker, n, extra in (("parquet_all_loci", 0.0, 3, ()), ("parquet", 9.0, 2, ("S98", "S99"))):
-                os.makedirs(os.path.join(d, subdir))
-                self._rows(marker, n, extra).to_parquet(os.path.join(d, subdir, "quick.parquet"))
-            with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), self.assertRaises(StopIteration):
-                train.fit_genotyping_regime("quick", d, None, parquet_subdir="parquet_all_loci",
-                                            length_head_parquet_subdir="parquet")
+        # The length table has extra people, so a fresh draw on it would hold out other people.
+        captured = _fit_heads_arguments({"parquet_all_loci": self._rows(0.0, 3),
+                                         "parquet": self._rows(9.0, 2, ("S98", "S99"))},
+                                        parquet_subdir="parquet_all_loci", length_head_parquet_subdir="parquet")
         length_df, length_pool, length_groups = captured["length_head_table"]
         self.assertEqual(set(length_df["t"]), {9.0})                  # the variant-locus table's rows
         direction_df, direction_pool = captured["df"], captured["train_pool"]
@@ -245,17 +255,8 @@ class LengthHeadTableOptionTest(unittest.TestCase):
         self.assertEqual(len(length_groups), len(length_df))
 
     def test_the_same_table_for_both_heads_passes_no_length_table(self):
-        captured = {}
-
-        def fake_fit_heads(df, *args, **kwargs):
-            captured.update(kwargs)
-            raise StopIteration
-
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, "parquet"))
-            self._rows(0.0, 1).to_parquet(os.path.join(d, "parquet", "quick.parquet"))
-            with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), self.assertRaises(StopIteration):
-                train.fit_genotyping_regime("quick", d, None, parquet_subdir="parquet", length_head_parquet_subdir="parquet")
+        captured = _fit_heads_arguments({"parquet": self._rows(0.0, 1)}, parquet_subdir="parquet",
+                                        length_head_parquet_subdir="parquet")
         self.assertIsNone(captured["length_head_table"])
 
     def test_a_different_length_head_population_gets_its_own_default_output_name(self):
@@ -268,20 +269,10 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
     """--hom-ref-locus-direction-training-rows: the variant-locus recipe's direction rows plus hom-ref-locus rows."""
 
     def test_the_frame_holds_the_variant_table_then_hom_ref_rows_and_calibration_stays_on_all_loci(self):
-        captured = {}
-
-        def fake_fit_heads(df, train_pool, calib_rows, fold_groups, *args, **kwargs):
-            captured.update(df=df, train_pool=train_pool, calib_rows=calib_rows, fold_groups=fold_groups, **kwargs)
-            raise StopIteration
-
         all_loci, variant_loci = _training_table(0.0, (True, False, False)), _training_table(9.0, (True,))
-        with tempfile.TemporaryDirectory() as d:
-            for subdir, table in (("parquet_all_loci", all_loci), ("parquet", variant_loci)):
-                os.makedirs(os.path.join(d, subdir))
-                table.to_parquet(os.path.join(d, subdir, "quick.parquet"))
-            with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), self.assertRaises(StopIteration):
-                train.fit_genotyping_regime("quick", d, None, parquet_subdir="parquet_all_loci",
-                                            length_head_parquet_subdir="parquet", hom_ref_locus_direction_training_rows=7)
+        captured = _fit_heads_arguments({"parquet_all_loci": all_loci, "parquet": variant_loci},
+                                        parquet_subdir="parquet_all_loci", length_head_parquet_subdir="parquet",
+                                        hom_ref_locus_direction_training_rows=7)
         df, train_pool, calib_rows = captured["df"], captured["train_pool"], captured["calib_rows"]
         self.assertEqual(captured["hom_ref_locus_direction_training_rows"], 7)
         people = train._calibration_people(all_loci["individual"].to_numpy(object), all_loci["chrom"].to_numpy(object),
@@ -307,24 +298,15 @@ class HomRefLocusDirectionTrainingRowsTest(unittest.TestCase):
         np.testing.assert_array_equal(length_pool, variant_pool)
         self.assertIs(length_groups, captured["fold_groups"])
 
-    def test_with_a_full_train_cap_the_direction_heads_get_the_settings_scaled_to_the_train_cap(self):
-        captured = {}
-
-        def fake_fit_heads(*args, **kwargs):
-            captured.update(kwargs)
-            raise StopIteration
-
-        with tempfile.TemporaryDirectory() as d:
-            for subdir, table in (("parquet_all_loci", _training_table(0.0, (True, False, False))),
-                                  ("parquet", _training_table(9.0, (True,)))):
-                os.makedirs(os.path.join(d, subdir))
-                table.to_parquet(os.path.join(d, subdir, "quick.parquet"))
-            with mock.patch.object(train, "fit_heads", side_effect=fake_fit_heads), self.assertRaises(StopIteration):
-                train.fit_genotyping_regime("quick", d, 1000, parquet_subdir="parquet_all_loci",
-                                            length_head_parquet_subdir="parquet", hom_ref_locus_direction_training_rows=8,
-                                            spiked_sample_weight=20, full_train_cap=4000)
-        # No spiked rows here, so the weight stays; DirectionSettingsAtTrainCapTest scales it.
-        self.assertEqual((captured["hom_ref_locus_direction_training_rows"], captured["spiked_sample_weight"]), (2, 20))
+    def test_with_a_full_train_cap_fit_heads_gets_the_full_size_settings_and_the_full_train_cap(self):
+        captured = _fit_heads_arguments({"parquet_all_loci": _training_table(0.0, (True, False, False)),
+                                         "parquet": _training_table(9.0, (True,))}, train_cap=1000,
+                                        parquet_subdir="parquet_all_loci", length_head_parquet_subdir="parquet",
+                                        hom_ref_locus_direction_training_rows=8, spiked_sample_weight=20,
+                                        full_train_cap=4000)
+        # Each direction head scales them to its own pool (DirectionSettingsAtTrainCapTest).
+        self.assertEqual((captured["hom_ref_locus_direction_training_rows"], captured["spiked_sample_weight"],
+                          captured["full_train_cap"]), (8, 20, 4000))
 
     def test_variant_locus_rows_keep_their_own_cap_and_hom_ref_rows_get_theirs_in_every_direction_head(self):
         people = ["P%02d" % i for i in range(8)]
@@ -496,29 +478,65 @@ class SpikedSampleDirectionWeightTest(unittest.TestCase):
 
 class DirectionSettingsAtTrainCapTest(unittest.TestCase):
     # 1000 real variant-locus rows called 30 bp, 20 spiked rows called 300 bp (another quota cell), 600 hom-ref-locus
-    # rows. At 2000 + 600 rows every row trains; at 220 + 66 the quota sample keeps the 20 spiked rows and 200 others.
+    # rows. At 2000 + 600 rows every row trains; at 220 the quota sample keeps the 20 spiked rows and 200 others, plus
+    # 129 hom-ref-locus rows: the full-size fit's 600 per 1020 variant-locus rows.
     DF = pd.DataFrame({"individual": ["HG002"] * 1000 + ["HG002_spiked_7"] * 20 + ["HG002"] * 600,
                        "motif_size": 3.0, "eh": [10.0] * 1000 + [100.0] * 20 + [10.0] * 600,
                        "dir_code": features.OK, "variant_locus": [True] * 1020 + [False] * 600})
 
     def _settings(self, df, hom_ref_locus_rows, spiked_sample_weight):
-        return train.direction_settings_at_train_cap(df, np.arange(len(df)), 220, 2000, hom_ref_locus_rows,
+        return train.direction_settings_at_train_cap(df, np.arange(len(df)), train.SEED, 220, 2000, hom_ref_locus_rows,
                                                      spiked_sample_weight)
 
-    def test_spiked_rows_keep_their_share_of_the_training_weight_and_hom_ref_rows_scale_with_the_cap(self):
+    def test_spiked_rows_keep_their_share_of_the_training_weight_and_hom_ref_rows_their_ratio_to_variant_rows(self):
         hom_ref_locus_rows, weight = self._settings(self.DF, 600, 20)
-        self.assertEqual(hom_ref_locus_rows, 66)
-        self.assertAlmostEqual(20 * 20 / (20 * 20 + 1600), weight * 20 / (weight * 20 + 200 + 66))
+        self.assertEqual(hom_ref_locus_rows, round(600 * 220 / 1020))
+        self.assertAlmostEqual(20 * 20 / (20 * 20 + 1600), weight * 20 / (weight * 20 + 200 + 129))
 
     def test_without_hom_ref_locus_rows_the_whole_pool_is_one_quota_sample(self):
         hom_ref_locus_rows, weight = self._settings(self.DF[:1020].drop(columns="variant_locus"), None, 20)
         self.assertIsNone(hom_ref_locus_rows)
         self.assertAlmostEqual(weight, 20 * (20 / 1000) / (20 / 200))
 
-    def test_keeps_the_weight_without_spiked_rows_and_leaves_none_unset(self):
+    def test_an_unset_weight_is_scaled_as_a_weight_of_1_and_any_weight_is_kept_without_spiked_rows(self):
+        _, weight = self._settings(self.DF, 600, None)
+        self.assertAlmostEqual(20 / (20 + 1600), weight * 20 / (weight * 20 + 200 + 129))
         no_spiked = self.DF.assign(individual="HG002")
-        self.assertEqual(self._settings(no_spiked, 600, 20), (66, 20))
-        self.assertEqual(self._settings(self.DF, 600, None), (66, None))
+        self.assertEqual(self._settings(no_spiked, 600, 20), (129, 20))
+        self.assertEqual(self._settings(no_spiked, 600, None), (129, None))
+
+    def test_every_direction_head_keeps_the_proportions_of_a_full_size_fit_of_its_own_pool(self):
+        # 8 people, each with 30 real variant-locus rows called 30 bp, 15 hom-ref-locus rows and a spiked sample with
+        # 2 * i variant-locus rows called 300 bp, so the gating heads' halves have other spiked shares than the whole
+        # pool. At the full train cap every row of a pool trains; at 120 the quota sample keeps the spiked rows whole.
+        people = ["P%02d" % i for i in range(8)]
+        df = pd.DataFrame({
+            "individual": [p for p in people for _ in range(45)] + [p + "_spiked_0" for i, p in enumerate(people)
+                                                                   for _ in range(2 * i)],
+            "motif_size": 3.0, "eh": [10.0] * 360 + [100.0] * 56, "dir_code": features.OK, "t": 0.0,
+            "variant_locus": ([True] * 30 + [False] * 15) * 8 + [True] * 56})
+        pool, groups = np.arange(len(df)), train._persons_of_samples(df["individual"].to_numpy(object))
+        variant, spiked = df["variant_locus"].to_numpy(bool), df["individual"].str.contains("_spiked_").to_numpy()
+        for spiked_sample_weight, full_size_weight in ((20, 20), (None, 1)):
+            heads = []
+
+            def fake_train_direction(X, y, *args, **kwargs):
+                heads.append((X.index.to_numpy(), kwargs["sample_weight"]))
+
+            with _stubbed_fit_heads_collaborators(fake_train_direction), mock.patch("builtins.print"):
+                train.fit_heads(df, pool, pool[:4], groups, "quick", 120, (5, 5), "test",
+                                hom_ref_locus_direction_training_rows=10_000, spiked_sample_weight=spiked_sample_weight,
+                                full_train_cap=10_000)
+            full_size_spiked_shares = []
+            for rows, weights in heads:   # the exported head, then the two gating heads
+                head_pool = np.isin(groups, list(set(groups[rows])))
+                self.assertEqual((~variant[rows]).sum(), round((head_pool & ~variant).sum() * variant[rows].sum()
+                                                               / (head_pool & variant).sum()))
+                n_spiked = (head_pool & spiked).sum()
+                full_size_spiked_shares.append(full_size_weight * n_spiked / (
+                    full_size_weight * n_spiked + (head_pool & ~spiked).sum()))
+                self.assertAlmostEqual(weights[spiked[rows]].sum() / weights.sum(), full_size_spiked_shares[-1])
+            self.assertEqual(len(set(np.round(full_size_spiked_shares, 9))), 3)
 
 
 class RecipeTest(unittest.TestCase):

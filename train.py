@@ -284,48 +284,66 @@ def _spiked_rows(df, rows):
     return np.fromiter((dataset.is_spiked_sample(i) for i in df["individual"].to_numpy()[rows]), bool, len(rows))
 
 
-def direction_settings_at_train_cap(df, train_pool, train_cap, full_train_cap, hom_ref_locus_rows,
+def direction_settings_at_train_cap(df, pool, seed, train_cap, full_train_cap, hom_ref_locus_rows,
                                     spiked_sample_weight, quota_by_motif_size_category=False, **weight_options):
-    """Returns ``(hom_ref_locus_rows, spiked_sample_weight)`` for a direction head fit on ``df``'s ``train_pool`` at
-    ``train_cap`` that keep the proportions of a fit with the given ones at ``full_train_cap``.
+    """Returns ``(hom_ref_locus_rows, spiked_sample_weight)`` for a direction head fit on ``df``'s ``pool`` at
+    ``train_cap`` (``direction_training_rows`` seeded by ``seed``) that keep the proportions of a fit of the same pool
+    with the given ones at ``full_train_cap``.
 
-    ``hom_ref_locus_rows`` (``direction_training_rows``) is scaled by ``train_cap / full_train_cap``. The spiked
-    samples' rows are rare quota cells that ``dataset.quota_sample`` keeps almost whole at any cap, so they make up a
-    larger share of the smaller fit's rows; ``spiked_sample_weight`` is scaled so that they carry the same share of the
-    head's total training weight (``direction_head_sample_weights`` with ``weight_options``) in both fits. It is kept
-    when the smaller fit has no spiked rows.
+    Each fit takes the pool's variant-locus rows up to its cap and its other rows up to its ``hom_ref_locus_rows``
+    (``direction_training_rows``), so ``hom_ref_locus_rows`` becomes the full-size fit's hom-ref-locus rows times the
+    ratio of the two fits' variant-locus rows, and both fits have the same ratio of hom-ref-locus to variant-locus
+    rows. The spiked samples' rows are rare quota cells that ``dataset.quota_sample`` keeps almost whole at any cap, so
+    they make up a larger share of the smaller fit's rows; ``spiked_sample_weight`` (1 when None) is scaled so that
+    they carry the same share of the head's total training weight (``direction_head_sample_weights`` with
+    ``weight_options``) in both fits. It is kept when the smaller fit has no spiked rows.
     """
-    scaled_hom_ref_locus_rows = (None if hom_ref_locus_rows is None
-                                 else max(1, round(hom_ref_locus_rows * train_cap / full_train_cap)))
-    if spiked_sample_weight is None:
-        return scaled_hom_ref_locus_rows, None
+    scaled_hom_ref_locus_rows = None
+    if hom_ref_locus_rows is not None:
+        n_variant_locus = int(df["variant_locus"].to_numpy(bool)[pool].sum())
+        scaled_hom_ref_locus_rows = max(1, round(min(pool.size - n_variant_locus, hom_ref_locus_rows)
+                                                 * min(n_variant_locus, train_cap)
+                                                 / min(n_variant_locus, full_train_cap)))
 
     def spiked_to_other_weight(cap, hom_ref_rows):
-        rows = direction_training_rows(df, train_pool, cap, hom_ref_rows, SEED, quota_by_motif_size_category)
+        rows = direction_training_rows(df, pool, cap, hom_ref_rows, seed, quota_by_motif_size_category)
         # A spiked-sample weight of 1 leaves the other weights as they are and always returns an array.
         weights = direction_head_sample_weights(df, rows, spiked_sample_weight=1, **weight_options)
         spiked = _spiked_rows(df, rows)
         return weights[spiked].sum() / weights[~spiked].sum()
     at_train_cap = spiked_to_other_weight(train_cap, scaled_hom_ref_locus_rows)
     return scaled_hom_ref_locus_rows, (
-        spiked_sample_weight * spiked_to_other_weight(full_train_cap, hom_ref_locus_rows) / at_train_cap
+        (1 if spiked_sample_weight is None else spiked_sample_weight)
+        * spiked_to_other_weight(full_train_cap, hom_ref_locus_rows) / at_train_cap
         if at_train_cap else spiked_sample_weight)
 
 
 def _fit_direction_head(df, pool, seed, n_iter, branch, calib_rows, X_calib, train_cap, hom_ref_locus_rows=None,
                         quota_by_motif_size_category=False, balance_too_long_and_too_short_by_called_size=False,
                         hom_ref_importance_weight="none", target_hom_to_var_ratio=None, direction_calibration=None,
-                        spiked_sample_weight=None, label=None):
+                        spiked_sample_weight=None, full_train_cap=None, label=None):
     """Fits a direction head for ``n_iter`` iterations on ``df``'s ``pool`` and calibrates it on ``df``'s
     ``calib_rows`` (``X_calib``: their feature matrix), with ``fit_heads``' direction-head options.
 
     The head trains on ``direction_training_rows`` (seeded by ``seed``), weighted by ``direction_head_sample_weights``.
+    With ``full_train_cap``, ``hom_ref_locus_rows`` and ``spiked_sample_weight`` are first scaled from a fit of
+    ``pool`` at ``full_train_cap`` to one at ``train_cap`` (``direction_settings_at_train_cap``).
     With ``balance_too_long_and_too_short_by_called_size``, the TOO_LONG and TOO_SHORT calibrators' rows are weighted
     by ``too_long_too_short_balancing_weights`` too. With ``label`` (a prefix), prints the training rows and weights.
 
     Returns:
         ``(dmodel, feature_names)``.
     """
+    if full_train_cap is not None:
+        hom_ref_locus_rows, spiked_sample_weight = direction_settings_at_train_cap(
+            df, pool, seed, train_cap, full_train_cap, hom_ref_locus_rows, spiked_sample_weight,
+            quota_by_motif_size_category,
+            balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
+            hom_ref_importance_weight=hom_ref_importance_weight, target_hom_to_var_ratio=target_hom_to_var_ratio)
+        if label:
+            print("  [%s] direction settings scaled from train cap %d to %d: hom-ref-locus rows %s, spiked-sample "
+                  "weight %s" % (label, full_train_cap, train_cap, hom_ref_locus_rows, spiked_sample_weight),
+                  flush=True)
     y = df["dir_code"].to_numpy(int)
     rows = direction_training_rows(df, pool, train_cap, hom_ref_locus_rows, seed, quota_by_motif_size_category)
     weights = direction_head_sample_weights(
@@ -410,7 +428,8 @@ def direction_training_rows(df, train_pool, train_cap, hom_ref_locus_rows=None, 
 def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterations, label, length_head_table=None,
               hom_ref_locus_direction_training_rows=None, quota_by_motif_size_category=False,
               balance_too_long_and_too_short_by_called_size=False, hom_ref_importance_weight="none",
-              target_hom_to_var_ratio=None, direction_calibration=None, spiked_sample_weight=None):
+              target_hom_to_var_ratio=None, direction_calibration=None, spiked_sample_weight=None,
+              full_train_cap=None):
     """Fits one genotyping regime's direction + q-median heads.
 
     ``direction_calibration`` is passed to ``model.train_direction`` (None: its default).
@@ -459,6 +478,10 @@ def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterat
             so the q-median head's training rows) can still move, because the calibrated values are divided by their
             sum. The trees and calibrators are shared by calls of every size in the regime, so calls below 150 bp can
             move as well. How much is measured on held-out people, not guaranteed here. Default: unweighted.
+        full_train_cap: With a smaller ``train_cap`` (cross-validation), the cap of the full-size fit whose proportions
+            every direction head (exported and gating) keeps: each head scales ``hom_ref_locus_direction_training_rows``
+            and ``spiked_sample_weight`` (the full-size settings) from a fit of its own pool at ``full_train_cap`` to
+            one at ``train_cap`` (``direction_settings_at_train_cap``). Default: the settings as given.
 
     Returns:
         ``(qreg, dmodel, feature_names, X_calib)``.
@@ -469,7 +492,8 @@ def fit_heads(df, train_pool, calib_rows, fold_groups, branch, train_cap, iterat
         quota_by_motif_size_category=quota_by_motif_size_category,
         balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
         hom_ref_importance_weight=hom_ref_importance_weight, target_hom_to_var_ratio=target_hom_to_var_ratio,
-        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight)
+        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight,
+        full_train_cap=full_train_cap)
     dmodel, names = _fit_direction_head(df, train_pool, SEED, iterations[0], branch, calib_rows, Xca, label=label,
                                         **direction_head_options)
 
@@ -547,9 +571,10 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
     """Fits the q-median + direction heads for one genotyping_regime on its full real-data pool, or, with
     ``exclude_chroms`` (cross-validation), on its rows outside those chromosomes.
 
-    With ``full_train_cap`` (cross-validation's fits at a smaller ``train_cap``), the direction heads keep the
-    proportions of a fit at ``full_train_cap``: ``hom_ref_locus_direction_training_rows`` and ``spiked_sample_weight``
-    (the full-size settings) are scaled to ``train_cap`` by ``direction_settings_at_train_cap``.
+    With ``full_train_cap`` (cross-validation's fits at a smaller ``train_cap``), every direction head (exported and
+    gating) keeps the proportions of a fit of its own pool at ``full_train_cap``:
+    ``hom_ref_locus_direction_training_rows`` and ``spiked_sample_weight`` (the full-size settings) are scaled to its
+    pool at ``train_cap`` (``fit_heads``).
 
     Holds out the calibration rows, mostly whole people (``_calib_mask``), then fits with ``fit_heads``
     on every chromosome at the regime's ``ITERATIONS_BY_REGIME``. Reads
@@ -636,15 +661,6 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
                                                    exclude_chroms)
             print("  [%s] q-median head rows from %s: pool rows=%d" % (
                 genotyping_regime, length_parquet, length_head_table[1].size), flush=True)
-    if full_train_cap is not None:
-        hom_ref_locus_direction_training_rows, spiked_sample_weight = direction_settings_at_train_cap(
-            df, train_pool, train_cap, full_train_cap, hom_ref_locus_direction_training_rows, spiked_sample_weight,
-            quota_by_motif_size_category,
-            balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
-            hom_ref_importance_weight=hom_ref_importance_weight, target_hom_to_var_ratio=target_hom_to_var_ratio)
-        print("  [%s] direction settings scaled from train cap %d to %d: hom-ref-locus rows %s, spiked-sample weight %s"
-              % (genotyping_regime, full_train_cap, train_cap, hom_ref_locus_direction_training_rows,
-                 spiked_sample_weight), flush=True)
     qreg, dmodel, names, Xca = fit_heads(
         df, train_pool, calib_rows, fold_groups, branch, train_cap,
         ITERATIONS_BY_REGIME[genotyping_regime], genotyping_regime, length_head_table=length_head_table,
@@ -653,7 +669,8 @@ def fit_genotyping_regime(genotyping_regime, data_dir, train_cap, parquet_subdir
         balance_too_long_and_too_short_by_called_size=balance_too_long_and_too_short_by_called_size,
         hom_ref_importance_weight=hom_ref_importance_weight,
         target_hom_to_var_ratio=target_hom_to_var_ratio,
-        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight)
+        direction_calibration=direction_calibration, spiked_sample_weight=spiked_sample_weight,
+        full_train_cap=full_train_cap)
     # A seeded sample spans the calibration people and chromosomes; the first rows would be one
     # person's first loci and exercise few tree paths.
     return qreg, dmodel, branch, names, Xca.sample(min(5000, len(Xca)), random_state=SEED)

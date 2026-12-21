@@ -336,7 +336,8 @@ def evaluate_clinical_ship_gate(prev_compiled, new_compiled, findings_tsv, minic
         # only when certainly short, and one without a long_call or pathogenic_min is neither.
         long_call = pd.to_numeric(meta_df["long_call"], errors="coerce")
         pathogenic_min = pd.to_numeric(meta_df["pathogenic_min"], errors="coerce")
-        validated = pd.to_numeric(meta_df.get("validated_size", np.nan), errors="coerce")
+        validated = pd.to_numeric(meta_df.get("validated_size", pd.Series(np.nan, index=meta_df.index)),
+                                  errors="coerce")
         certainly_short = (long_call < pathogenic_min).to_numpy(bool)
         under_call = (certainly_short | (validated.notna() & (validated > long_call + 0.5)).to_numpy(bool))
 

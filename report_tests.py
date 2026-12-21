@@ -361,11 +361,11 @@ class PlotViolinsTest(unittest.TestCase):
     def test_binned_reduction_violins_write_a_png_even_with_an_empty_regime(self):
         rng = np.random.default_rng(0)
         violin = {"quick__red": rng.normal(size=50), "quick__pdiff": rng.uniform(-1, 1, 50),
-                  "quick__lcf": rng.uniform(0.1, 6, 50),
+                  "quick__lcf": rng.uniform(0.1, 6, 50), "quick__pok": rng.uniform(size=50),
                   "full_spanning__red": np.zeros(0), "full_spanning__pdiff": np.zeros(0),
-                  "full_spanning__lcf": np.zeros(0)}
+                  "full_spanning__lcf": np.zeros(0), "full_spanning__pok": np.zeros(0)}
         with tempfile.TemporaryDirectory() as d:
-            for plot in (R.plot_violins_pdiff, R.plot_violins_lcf_bins):
+            for plot in (R.plot_violins_pdiff, R.plot_violins_lcf_bins, R.plot_violins_lcf):
                 out_png = os.path.join(d, "%s.png" % plot.__name__)
                 plot(violin, out_png)
                 self.assertTrue(os.path.exists(out_png))
