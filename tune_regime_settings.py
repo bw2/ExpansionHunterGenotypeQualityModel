@@ -46,6 +46,9 @@ from simulated_expansions import analysis_modes
 FULL_TRAIN_CAP = 3_000_000
 MAE_TOLERANCE = 0.01          # selection_rule.md step 1: within 1% of the best candidate
 E_TIE_PERCENTAGE_POINTS = 0.5  # selection_rule.md step 2
+# selection_rule.md step 1b (added 2026-12-21): the ship rule's bound on correct reference-length full_spanning calls
+# with pOk < 0.5, which F measures in that regime.
+SHIP_MAX_F_FULL_SPANNING = 0.05
 
 
 def correctly_called_simulated_expansions(rows, manifest_tsvs):
@@ -161,12 +164,12 @@ def pooled_metrics(rows):
     }
 
 
-def choose(metrics, candidates):
-    """The candidate selection_rule.md picks, from ``{name: pooled metrics}`` and ``{name: recipe entry}``.
+def choose(metrics, candidates, regime):
+    """The candidate selection_rule.md picks for ``regime``, from ``{name: pooled metrics}`` and ``{name: recipe entry}``.
 
     Raises:
-        ValueError: when no candidate is within ``MAE_TOLERANCE`` of both the best M_nh and the best M_h, for which
-            the rule picks none.
+        ValueError: when no candidate is within ``MAE_TOLERANCE`` of both the best M_nh and the best M_h, or (for
+            full_spanning) none of those has F below ``SHIP_MAX_F_FULL_SPANNING``, for which the rule picks none.
     """
     best_nh = min(m["M_nh"] for m in metrics.values())
     best_h = min(m["M_h"] for m in metrics.values())
@@ -176,6 +179,13 @@ def choose(metrics, candidates):
         raise ValueError("no candidate is within %g%% of both the best M_nh (%g) and the best M_h (%g): %s"
                          % (100 * MAE_TOLERANCE, best_nh, best_h,
                             ", ".join("%s M_nh %g M_h %g" % (n, m["M_nh"], m["M_h"]) for n, m in metrics.items())))
+    if regime == "full_spanning":
+        kept_before = kept
+        kept = [n for n in kept if metrics[n]["F"] < SHIP_MAX_F_FULL_SPANNING]
+        if not kept:
+            raise ValueError("no full_spanning candidate within the MAE tolerance has F below %g: %s"
+                             % (SHIP_MAX_F_FULL_SPANNING,
+                                ", ".join("%s F %g" % (n, metrics[n]["F"]) for n in kept_before)))
     lowest_e = min(metrics[n]["E"] for n in kept)
     tied = [n for n in kept if metrics[n]["E"] * 100 <= lowest_e * 100 + E_TIE_PERCENTAGE_POINTS]
     return min(tied, key=lambda n: (metrics[n]["F"],
@@ -229,7 +239,7 @@ def main():
     pooled = {name: pooled_metrics(pd.concat(parts)) for name, parts in scored.items()}
     # Before choosing, so the folds' metrics are kept when the rule picks no candidate.
     pd.DataFrame(per_fold).to_csv(os.path.join(args.out_dir, "%s_cv_per_fold.tsv" % args.regime), sep="\t", index=False)
-    chosen = choose(pooled, candidates)
+    chosen = choose(pooled, candidates, args.regime)
     out = pd.DataFrame([{"regime": args.regime, "candidate": n, "chosen": n == chosen, "settings": json.dumps(candidates[n]),
                          **m} for n, m in pooled.items()])
     out.to_csv(os.path.join(args.out_dir, "%s_cv_pooled.tsv" % args.regime), sep="\t", index=False)

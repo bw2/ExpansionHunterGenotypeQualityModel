@@ -146,14 +146,14 @@ class ChooseTest(unittest.TestCase):
         metrics = {"plain": {"M_nh": 6.00, "M_h": 0.60, "E": 0.10, "F": 0.02},
                    "weighted": {"M_nh": 6.05, "M_h": 0.605, "E": 0.03, "F": 0.02},
                    "heavier": {"M_nh": 6.20, "M_h": 0.60, "E": 0.00, "F": 0.02}}  # 3.3% worse M_nh: out
-        self.assertEqual(tune.choose(metrics, self.CANDIDATES), "weighted")
+        self.assertEqual(tune.choose(metrics, self.CANDIDATES, "quick"), "weighted")
 
     def test_ties_in_doubt_rate_go_to_lower_flag_rate_then_fewer_settings(self):
         metrics = {"plain": {"M_nh": 6.0, "M_h": 0.6, "E": 0.030, "F": 0.02},
                    "weighted": {"M_nh": 6.0, "M_h": 0.6, "E": 0.028, "F": 0.02}}
-        self.assertEqual(tune.choose(metrics, self.CANDIDATES), "plain")
+        self.assertEqual(tune.choose(metrics, self.CANDIDATES, "quick"), "plain")
         metrics["weighted"]["F"] = 0.01
-        self.assertEqual(tune.choose(metrics, self.CANDIDATES), "weighted")
+        self.assertEqual(tune.choose(metrics, self.CANDIDATES, "quick"), "weighted")
 
     def test_the_last_tie_break_counts_only_the_settings_that_differ_from_the_defaults(self):
         candidates = {"two_changes": {"direction_calibration": "full_logit", "spiked_sample_direction_weight": 20},
@@ -161,13 +161,22 @@ class ChooseTest(unittest.TestCase):
                                                       "quota_by_motif_size_category": False,
                                                       "direction_calibration": "full_logit"}}
         metrics = {n: {"M_nh": 6.0, "M_h": 0.6, "E": 0.03, "F": 0.02} for n in candidates}
-        self.assertEqual(tune.choose(metrics, candidates), "one_change_and_two_defaults")
+        self.assertEqual(tune.choose(metrics, candidates, "quick"), "one_change_and_two_defaults")
+
+    def test_full_spanning_drops_candidates_that_flag_five_percent_or_more_of_correct_reference_length_calls(self):
+        metrics = {"plain": {"M_nh": 6.0, "M_h": 0.6, "E": 0.04, "F": 0.02},
+                   "weighted": {"M_nh": 6.0, "M_h": 0.6, "E": 0.02, "F": 0.35}}
+        self.assertEqual(tune.choose(metrics, self.CANDIDATES, "quick"), "weighted")
+        self.assertEqual(tune.choose(metrics, self.CANDIDATES, "full_spanning"), "plain")
+        metrics["plain"]["F"] = 0.05
+        with self.assertRaisesRegex(ValueError, "no full_spanning candidate"):
+            tune.choose(metrics, self.CANDIDATES, "full_spanning")
 
     def test_refuses_to_choose_when_no_candidate_is_within_one_percent_of_both_best_maes(self):
         metrics = {"plain": {"M_nh": 1.00, "M_h": 1.02, "E": 0.1, "F": 0.02},
                    "weighted": {"M_nh": 1.02, "M_h": 1.00, "E": 0.1, "F": 0.02}}
         with self.assertRaisesRegex(ValueError, "no candidate is within 1% of both the best M_nh"):
-            tune.choose(metrics, self.CANDIDATES)
+            tune.choose(metrics, self.CANDIDATES, "quick")
 
 
 class MainTest(unittest.TestCase):

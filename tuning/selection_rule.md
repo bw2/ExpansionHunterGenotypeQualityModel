@@ -18,6 +18,10 @@ Metrics, pooled over the five folds' test chromosomes:
 Rule, for each regime:
 
 1. Keep the candidates whose M_nh and M_h are each within 1% of the best candidate's.
+   1b. (Added 2026-12-21, after the full_spanning results, before choosing or training.) In full_spanning, also drop
+   candidates whose F is 5% or more: the ship rule requires under 5% of correct reference-length full_spanning calls
+   to get pOk < 0.5, so such a candidate cannot ship. Without this step the rule picked variant_loci_full_logit
+   (E 2.56%, F 35.2%) over the all-loci candidates (E 4.3%, F 2.2%). It uses only the training-people CV metrics.
 2. Among those, take the one with the lowest E; differences in E smaller than 0.5 percentage points count as ties.
 3. Break remaining ties by the lowest F, then by the fewest settings that differ from train.py's defaults.
 
