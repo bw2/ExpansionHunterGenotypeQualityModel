@@ -120,6 +120,13 @@ _EH_COMMITS_THAT_CHANGE_NO_FIELD_EH_JSON_READS = (
     # non-ASCII purity input. c1013dc and e590a52 builds wrote identical LocusResults on 84 runs (HG002 chr22 20-30 Mb
     # with the TRExplorer catalog's 22,076 loci, and 41 disease-loci minicrams and spiked samples, both analysis modes).
     "b694ffc", "51205f5", "44b3607", "3c4a9a2", "4e9cd4d",
+    # From b44b23a (the spiked samples' build) to c1013dc: a REViewer drawing refactor, seeking-mode far-away mate
+    # lookups, the image's libcurl, the bundled disease catalogs and off-target region discovery. The two builds wrote
+    # identical LocusResults on the same 84 runs.
+    "32e98ba", "db12597", "10f77f7", "63c39b3", "8ea072e",
+    "76111a1",  # catalogs/known_disease_loci.* only (FGF14 IntermediateRange); not the TRExplorer catalog
+    "a3f2e92",  # embedded the 20261221 genotype-quality model (GQ_MODEL_FILE), whose annotations eh_json doesn't read
+    "489d696",  # version 6.0.0: RunInfo gains ProgramVersion, which eh_json doesn't read
 )
 # JsonWriter.cpp and JsonWriter.hh also write the JSON, so they are excused only when every changed line is blank,
 # a // comment, or one of these, none of which changes a field eh_json reads: lines that hand the model its inputs
